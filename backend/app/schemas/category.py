@@ -18,4 +18,5 @@ class CategoryRead(BaseModel):
 
 class CategoryUpdate(BaseModel):
     name: str | None = None
+    kind: str | None = None
     active: bool | None = None

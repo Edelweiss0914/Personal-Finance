@@ -81,7 +81,7 @@ export function CategoriesManager() {
   function openCreate() { setEditTarget(null); form.resetFields(); setModalOpen(true); }
   function openEdit(c: ApiCategory) {
     setEditTarget(c);
-    form.setFieldsValue({ name: c.name });
+    form.setFieldsValue({ name: c.name, kind: c.kind });
     setModalOpen(true);
   }
 
@@ -89,7 +89,7 @@ export function CategoriesManager() {
     setSubmitting(true);
     try {
       if (editTarget) {
-        await api.patch(`/categories/${editTarget.id}`, { name: values.name });
+        await api.patch(`/categories/${editTarget.id}`, { name: values.name, kind: values.kind });
       } else {
         await createCategory(values);
       }
@@ -183,20 +183,14 @@ export function CategoriesManager() {
           <Form.Item name="name" label="카테고리명" rules={[{ required: true }]}>
             <Input placeholder="식비" />
           </Form.Item>
-          {!editTarget && (
-            <Form.Item name="kind" label="종류" rules={[{ required: true }]}>
-              <Input.Group>
-                <Form.Item name="kind" noStyle>
-                  <select style={{ width: '100%', padding: '4px 8px', border: '1px solid #d9d9d9', borderRadius: 6 }}>
-                    <option value="">선택</option>
-                    <option value="expense">지출</option>
-                    <option value="income">수입</option>
-                    <option value="transfer">이체</option>
-                  </select>
-                </Form.Item>
-              </Input.Group>
-            </Form.Item>
-          )}
+          <Form.Item name="kind" label="종류" rules={[{ required: !editTarget }]}>
+            <select style={{ width: '100%', padding: '4px 8px', border: '1px solid #d9d9d9', borderRadius: 6 }}>
+              <option value="">선택</option>
+              <option value="expense">지출</option>
+              <option value="income">수입</option>
+              <option value="transfer">이체</option>
+            </select>
+          </Form.Item>
         </Form>
       </Modal>
     </div>
