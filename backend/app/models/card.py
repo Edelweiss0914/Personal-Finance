@@ -1,0 +1,61 @@
+import enum
+from datetime import date, datetime
+from sqlalchemy import BigInteger, Date, DateTime, String, Integer, ForeignKey, Enum as SAEnum, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.database import Base
+
+
+class StatementStatus(str, enum.Enum):
+    pending = "pending"       # accumulating charges
+    billed = "billed"         # statement issued, awaiting payment
+    paid = "paid"             # fully paid
+    partial = "partial"       # partially paid
+
+
+class Card(Base):
+    __tablename__ = "cards"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    liability_account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id"))
+    settlement_account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id"))
+    payment_day: Mapped[int] = mapped_column(Integer)  # day of month, e.g. 13
+    active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    statements: Mapped[list["CardStatement"]] = relationship("CardStatement", back_populates="card")
+
+
+class CardStatement(Base):
+    __tablename__ = "card_statements"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    card_id: Mapped[int] = mapped_column(Integer, ForeignKey("cards.id"))
+    cycle_start: Mapped[date] = mapped_column(Date)
+    cycle_end: Mapped[date] = mapped_column(Date)
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    billed_amount: Mapped[int] = mapped_column(BigInteger, default=0)
+    paid_amount: Mapped[int] = mapped_column(BigInteger, default=0)
+    status: Mapped[StatementStatus] = mapped_column(SAEnum(StatementStatus), default=StatementStatus.pending)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    card: Mapped["Card"] = relationship("Card", back_populates="statements")
+    items: Mapped[list["CardStatementItem"]] = relationship("CardStatementItem", back_populates="statement")
+
+    @property
+    def remaining_amount(self) -> int:
+        return max(self.billed_amount - self.paid_amount, 0)
+
+
+class CardStatementItem(Base):
+    __tablename__ = "card_statement_items"
+    __table_args__ = (
+        UniqueConstraint("statement_id", "transaction_id", name="uq_stmt_item"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    statement_id: Mapped[int] = mapped_column(Integer, ForeignKey("card_statements.id"))
+    transaction_id: Mapped[int] = mapped_column(Integer, ForeignKey("transactions.id"))
+    amount: Mapped[int] = mapped_column(BigInteger)
+
+    statement: Mapped["CardStatement"] = relationship("CardStatement", back_populates="items")
