@@ -1,8 +1,9 @@
-import { ConfigProvider, Spin, Alert } from 'antd';
+import { ConfigProvider, Spin, Alert, Tabs } from 'antd';
 import koKR from 'antd/locale/ko_KR';
 import { Dashboard } from './components/Dashboard';
 import { ManagePanel } from './components/ManagePanel';
 import { ReviewQueue } from './components/ReviewQueue';
+import { ChartsPanel } from './components/ChartsPanel';
 import { useFinancialData } from './hooks/useFinancialData';
 import './index.css';
 
@@ -46,9 +47,32 @@ function App() {
             action={<a onClick={reload} style={{ cursor: 'pointer' }}>재시도</a>}
           />
         )}
-        <Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} />
-        <ReviewQueue />
-        <ManagePanel onChanged={reload} />
+        <Tabs
+          tabPosition="top"
+          type="line"
+          items={[
+            {
+              key: 'dashboard',
+              label: '대시보드',
+              children: (
+                <>
+                  <Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} />
+                  <ReviewQueue />
+                </>
+              ),
+            },
+            {
+              key: 'charts',
+              label: '차트',
+              children: <ChartsPanel state={state} currentPeriod={currentPeriod} />,
+            },
+            {
+              key: 'manage',
+              label: '데이터 관리',
+              children: <ManagePanel onChanged={reload} />,
+            },
+          ]}
+        />
       </div>
     </ConfigProvider>
   );

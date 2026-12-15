@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 import { getTransactions, createTransaction, updateTransaction, deleteTransaction, getAccounts, getCategories } from '../../api';
@@ -22,6 +22,10 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [accounts, setAccounts] = useState<ApiAccount[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
   const [loading, setLoading] = useState(true);
+  const [filterStart, setFilterStart] = useState('');
+  const [filterEnd, setFilterEnd] = useState('');
+  const [filterKind, setFilterKind] = useState<string | undefined>(undefined);
+  const [filterCategory, setFilterCategory] = useState<number | undefined>(undefined);
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ApiTransaction | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -90,6 +94,16 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const categoryMap = new Map(categories.map(c => [c.id, c.name]));
   const accountMap = new Map(accounts.map(a => [a.id, a.name]));
 
+  const filteredTransactions = useMemo(() => {
+    return transactions.filter(t => {
+      if (filterStart && t.occurred_on < filterStart) return false;
+      if (filterEnd && t.occurred_on > filterEnd) return false;
+      if (filterKind && t.kind !== filterKind) return false;
+      if (filterCategory !== undefined && t.category_id !== filterCategory) return false;
+      return true;
+    });
+  }, [transactions, filterStart, filterEnd, filterKind, filterCategory]);
+
   const needsAccount = kind === 'income' || kind === 'expense';
   const needsFromTo = kind === 'internal_transfer';
   const needsCard = kind === 'card_payment';
@@ -152,10 +166,53 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         </Button>
       </div>
 
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>
+        <Input
+          placeholder="시작일 (YYYY-MM-DD)"
+          value={filterStart}
+          onChange={e => setFilterStart(e.target.value)}
+          style={{ width: 160 }}
+          allowClear
+        />
+        <Input
+          placeholder="종료일 (YYYY-MM-DD)"
+          value={filterEnd}
+          onChange={e => setFilterEnd(e.target.value)}
+          style={{ width: 160 }}
+          allowClear
+        />
+        <Select
+          placeholder="종류 전체"
+          value={filterKind}
+          onChange={v => setFilterKind(v)}
+          allowClear
+          style={{ width: 120 }}
+        >
+          <Select.Option value="income">수입</Select.Option>
+          <Select.Option value="expense">지출</Select.Option>
+          <Select.Option value="internal_transfer">이체</Select.Option>
+          <Select.Option value="card_payment">카드결제</Select.Option>
+        </Select>
+        <Select
+          placeholder="카테고리 전체"
+          value={filterCategory}
+          onChange={v => setFilterCategory(v)}
+          allowClear
+          style={{ width: 160 }}
+        >
+          {categories.map(c => <Select.Option key={c.id} value={c.id}>{c.name}</Select.Option>)}
+        </Select>
+        <Button
+          onClick={() => { setFilterStart(''); setFilterEnd(''); setFilterKind(undefined); setFilterCategory(undefined); }}
+        >
+          초기화
+        </Button>
+      </div>
+
       <Table
         size="small"
         loading={loading}
-        dataSource={transactions.map(t => ({ ...t, key: t.id }))}
+        dataSource={filteredTransactions.map(t => ({ ...t, key: t.id }))}
         columns={columns}
         pagination={{ pageSize: 20, size: 'small' }}
         scroll={{ x: 'max-content' }}
