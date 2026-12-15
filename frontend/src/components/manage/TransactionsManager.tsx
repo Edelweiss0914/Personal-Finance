@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
-import { getTransactions, createTransaction, updateTransaction, deleteTransaction, getAccounts, getCategories } from '../../api';
+import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getAccounts, getCategories } from '../../api';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
 
 const { Text } = Typography;
@@ -82,6 +82,13 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     onChanged?.();
   }
 
+  async function handleReverse(id: number) {
+    const today = new Date().toISOString().slice(0, 10);
+    await reverseTransaction(id, { kind: 'expense', occurred_on: today });
+    await load();
+    onChanged?.();
+  }
+
   function openEdit(tx: ApiTransaction) {
     setEditTarget(tx);
     editForm.setFieldsValue({
@@ -139,6 +146,16 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       render: (_: unknown, record: ApiTransaction) => (
         <span style={{ display: 'flex', gap: 8 }}>
           <Button size="small" onClick={() => openEdit(record)}>편집</Button>
+          {record.status !== 'cancelled' && (
+            <Popconfirm
+              title="취소/환불 거래를 생성합니다. 원거래 잔액이 복구됩니다."
+              onConfirm={() => handleReverse(record.id)}
+              okText="취소/환불"
+              cancelText="아니오"
+            >
+              <Button size="small">취소/환불</Button>
+            </Popconfirm>
+          )}
           <Popconfirm
             title="거래를 삭제하시겠습니까? 잔액에 반영됩니다."
             onConfirm={() => handleDelete(record.id)}

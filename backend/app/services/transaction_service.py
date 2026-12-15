@@ -94,6 +94,38 @@ async def update_transaction(db: AsyncSession, tx: Transaction, data: Transactio
     return await _load_tx(db, tx.id)
 
 
+async def reverse_transaction(db: AsyncSession, tx_id: int, occurred_on: str, memo: str | None = None) -> Transaction:
+    """Create a reversal transaction with opposite ledger entries and mark original as cancelled."""
+    orig = await _load_tx(db, tx_id)
+    if not orig:
+        raise ValueError("Transaction not found")
+
+    from datetime import date as _date
+    rev = Transaction(
+        kind=orig.kind,
+        amount=orig.amount,
+        occurred_on=_date.fromisoformat(occurred_on),
+        category_id=orig.category_id,
+        merchant=orig.merchant,
+        memo=memo or f"취소/환불 — 원거래 #{tx_id}",
+        status=TransactionStatus.cancelled,
+        created_at=_now(),
+    )
+    db.add(rev)
+    await db.flush()
+
+    for entry in orig.ledger_entries:
+        db.add(LedgerEntry(
+            transaction_id=rev.id,
+            account_id=entry.account_id,
+            signed_amount=-entry.signed_amount,
+        ))
+
+    orig.status = TransactionStatus.cancelled
+    await db.commit()
+    return await _load_tx(db, rev.id)
+
+
 async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     tx = await _load_tx(db, tx_id)
     if not tx:

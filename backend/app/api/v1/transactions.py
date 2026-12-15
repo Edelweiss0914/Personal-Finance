@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.schemas.transaction import TransactionCreate, TransactionRead, TransactionUpdate, TransferCreate
@@ -33,3 +34,16 @@ async def delete_transaction(tx_id: int, db: AsyncSession = Depends(get_db)):
 @router.post("/transfers", response_model=TransactionRead, status_code=201)
 async def create_transfer(data: TransferCreate, db: AsyncSession = Depends(get_db)):
     return await transaction_service.create_transfer(db, data)
+
+
+class ReverseRequest(BaseModel):
+    occurred_on: str
+    memo: str | None = None
+
+
+@router.post("/transactions/{tx_id}/reverse", response_model=TransactionRead, status_code=201)
+async def reverse_transaction(tx_id: int, body: ReverseRequest, db: AsyncSession = Depends(get_db)):
+    try:
+        return await transaction_service.reverse_transaction(db, tx_id, body.occurred_on, body.memo)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))

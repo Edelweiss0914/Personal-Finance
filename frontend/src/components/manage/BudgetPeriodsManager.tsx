@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
-import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
+import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
 
 const { Text } = Typography;
@@ -148,6 +148,12 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     onChanged?.();
   }
 
+  async function handleClosePeriod(periodId: number) {
+    await closeBudgetPeriod(periodId);
+    await load();
+    onChanged?.();
+  }
+
   async function handleDeleteAlloc(allocId: number) {
     await deleteAllocation(allocId);
     await load();
@@ -169,6 +175,16 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       render: (_: unknown, record: ApiBudgetPeriod) => (
         <span style={{ display: 'flex', gap: 6 }}>
           <Button size="small" onClick={() => setDetailPeriod(record)}>상세 / 편집</Button>
+          {record.status !== 'closed' && (
+            <Popconfirm
+              title="예산 기간을 마감합니까? 이월 항목의 carry_out이 기록됩니다."
+              onConfirm={() => handleClosePeriod(record.id)}
+              okText="마감"
+              cancelText="취소"
+            >
+              <Button size="small">마감</Button>
+            </Popconfirm>
+          )}
           <Popconfirm
             title="예산 기간을 삭제하시겠습니까? 모든 배분이 함께 삭제됩니다."
             onConfirm={() => handleDeletePeriod(record.id)}

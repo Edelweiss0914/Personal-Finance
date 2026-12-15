@@ -32,6 +32,8 @@ export const createTransaction = (body: TransactionCreate) =>
 export const updateTransaction = (id: number, body: { merchant?: string; memo?: string; category_id?: number }) =>
   api.patch<ApiTransaction>(`/transactions/${id}`, body);
 export const deleteTransaction = (id: number) => api.delete(`/transactions/${id}`);
+export const reverseTransaction = (id: number, body: { kind: string; occurred_on: string; memo?: string }) =>
+  api.post<ApiTransaction>(`/transactions/${id}/reverse`, body);
 
 // Budget periods
 export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');
@@ -41,6 +43,7 @@ export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> 
   return open ?? (periods.length > 0 ? periods[periods.length - 1] : null);
 };
 export const deleteBudgetPeriod = (id: number) => api.delete(`/budget-periods/${id}`);
+export const closeBudgetPeriod = (id: number) => api.post<ApiBudgetPeriod>(`/budget-periods/${id}/close`, {});
 export const createBudgetPeriod = (body: {
   start_date: string;
   end_date: string;
