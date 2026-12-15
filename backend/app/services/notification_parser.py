@@ -25,8 +25,10 @@ def _md5_key(title: str, text: str) -> str:
 
 
 def _parse_amount(s: str) -> int | None:
-    """Extract first integer amount from string like '12,000원'."""
-    m = re.search(r"([\d,]+)원", s)
+    """Extract first integer amount from string like '12,000원' or '₩9,500'."""
+    m = re.search(r"₩([\d,]+)", s)
+    if not m:
+        m = re.search(r"([\d,]+)원", s)
     if not m:
         return None
     try:
@@ -55,8 +57,8 @@ def _parse_samsung(title: str, text: str) -> ParseResult:
       삼성카드(1234) 12,000원 승인\n스타벅스\n잔액한도 1,234,567원
       [삼성카드] 1234 12,000원 승인 스타벅스 24/12/15
     """
-    is_cancel = "취소" in text
-    amount = _parse_amount(text)
+    is_cancel = "취소" in text or "취소" in title
+    amount = _parse_amount(title) or _parse_amount(text)
     approved_at = _parse_date_suffix(text)
 
     # Approval number from card suffix like (1234) or standalone 4-digit after ]
@@ -67,13 +69,16 @@ def _parse_samsung(title: str, text: str) -> ParseResult:
     lines = [l.strip() for l in text.split("\n") if l.strip()]
     merchant: str | None = None
     if len(lines) >= 2:
-        # Second line is merchant; skip lines starting with 잔액
         for line in lines[1:]:
             if not line.startswith("잔액"):
-                merchant = line
+                merchant = line.rstrip(" /").strip()
                 break
-    else:
-        # Single line: grab token after 승인 or 취소
+    elif text.strip():
+        # Samsung Pay: text IS the merchant "현푸드&화전 /"
+        candidate = text.strip().rstrip(" /").strip()
+        if candidate:
+            merchant = candidate
+    if not merchant:
         m2 = re.search(r"(?:승인|취소)\s+([^\d\s][^\s]*)", text)
         if m2:
             merchant = m2.group(1)
@@ -217,8 +222,9 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
     pkg = app_package.lower()
     t = title.lower()
 
-    # Samsung Card
-    if "samsung" in pkg or "삼성카드" in title or "[삼성카드]" in title:
+    # Samsung Card / Samsung Pay
+    if ("samsung" in pkg or "삼성카드" in title or "[삼성카드]" in title
+            or ("₩" in title and ("결제" in title or "승인" in title))):
         return _parse_samsung(title, text)
 
     # Toss (bank or check)
