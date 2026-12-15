@@ -13,9 +13,9 @@ const STATUS_MAP: Record<string, { label: string; color: string }> = {
 };
 
 const POLICY_LABELS: Record<string, string> = {
-  spendable: '일반',
-  protect:   '보호',
-  carry:     '이월',
+  spendable:  '일반',
+  protected:  '보호',
+  carryover:  '이월',
 };
 
 const HELP = '예산 기간은 급여일 기준으로 설정합니다.\n• 시작일~종료일: 예) 12-10 ~ 01-09\n• 카테고리 배분: 각 지출 항목의 월 한도\n• 보호: 반드시 집행되는 고정 지출 (통신비 등)\n• 이월: 남은 금액이 다음 기간으로 넘어가는 항목';
@@ -214,8 +214,8 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
               <InputNumber style={{ flex: 1 }} placeholder="예산 (원)" min={0} value={a.allocated} onChange={v => updateRow(idx, 'allocated', v ?? 0)} />
               <Select style={{ width: 80 }} value={a.protection_policy} onChange={v => updateRow(idx, 'protection_policy', v)}>
                 <Select.Option value="spendable">일반</Select.Option>
-                <Select.Option value="protect">보호</Select.Option>
-                <Select.Option value="carry">이월</Select.Option>
+                <Select.Option value="protected">보호</Select.Option>
+                <Select.Option value="carryover">이월</Select.Option>
               </Select>
               <Button size="small" danger onClick={() => removeRow(idx)}>✕</Button>
             </div>
@@ -261,8 +261,8 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
           <Form.Item name="protection_policy" label="정책" initialValue="spendable">
             <Select>
               <Select.Option value="spendable">일반</Select.Option>
-              <Select.Option value="protect">보호</Select.Option>
-              <Select.Option value="carry">이월</Select.Option>
+              <Select.Option value="protected">보호</Select.Option>
+              <Select.Option value="carryover">이월</Select.Option>
             </Select>
           </Form.Item>
         </Form>
@@ -288,8 +288,8 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
               <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 4 }}>정책</div>
               <Select style={{ width: '100%' }} value={editAlloc.protection_policy} onChange={v => setEditAlloc(e => e ? { ...e, protection_policy: v } : null)}>
                 <Select.Option value="spendable">일반</Select.Option>
-                <Select.Option value="protect">보호</Select.Option>
-                <Select.Option value="carry">이월</Select.Option>
+                <Select.Option value="protected">보호</Select.Option>
+                <Select.Option value="carryover">이월</Select.Option>
               </Select>
             </div>
           </div>
