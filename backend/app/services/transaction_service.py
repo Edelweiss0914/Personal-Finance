@@ -1,10 +1,51 @@
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
 from app.models.ingestion import IngestionEvent
+from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
+
+
+async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
+    if tx.kind not in (TransactionKind.expense, TransactionKind.card_payment):
+        return
+    if tx.category_id is None:
+        return
+    result = await db.execute(
+        select(BudgetPeriod).where(
+            BudgetPeriod.start_date <= tx.occurred_on,
+            BudgetPeriod.end_date >= tx.occurred_on,
+            BudgetPeriod.status == BudgetPeriodStatus.open,
+        )
+    )
+    period = result.scalar_one_or_none()
+    if not period:
+        return
+    result = await db.execute(
+        select(BudgetAllocation).where(
+            BudgetAllocation.period_id == period.id,
+            BudgetAllocation.category_id == tx.category_id,
+        )
+    )
+    alloc = result.scalar_one_or_none()
+    if not alloc:
+        return
+    db.add(BudgetMovement(
+        allocation_id=alloc.id,
+        transaction_id=tx.id,
+        kind=BudgetMovementKind.usage,
+        amount=tx.amount,
+    ))
+
+
+async def _unlink_budget_movement(db: AsyncSession, tx_id: int) -> None:
+    await db.execute(
+        delete(BudgetMovement)
+        .where(BudgetMovement.transaction_id == tx_id)
+        .where(BudgetMovement.kind == BudgetMovementKind.usage)
+    )
 
 
 async def _load_tx(db: AsyncSession, tx_id: int) -> Transaction | None:
@@ -57,6 +98,7 @@ async def create_transaction(db: AsyncSession, data: TransactionCreate) -> Trans
     for e in entries:
         db.add(e)
 
+    await _link_budget_movement(db, tx)
     await db.commit()
     return await _load_tx(db, tx.id)
 
@@ -90,6 +132,8 @@ async def get_transaction(db: AsyncSession, tx_id: int) -> Transaction | None:
 async def update_transaction(db: AsyncSession, tx: Transaction, data: TransactionUpdate) -> Transaction:
     for field, value in data.model_dump(exclude_none=True).items():
         setattr(tx, field, value)
+    await _unlink_budget_movement(db, tx.id)
+    await _link_budget_movement(db, tx)
     await db.commit()
     return await _load_tx(db, tx.id)
 
@@ -122,6 +166,7 @@ async def reverse_transaction(db: AsyncSession, tx_id: int, occurred_on: str, me
         ))
 
     orig.status = TransactionStatus.cancelled
+    await _unlink_budget_movement(db, tx_id)
     await db.commit()
     return await _load_tx(db, rev.id)
 
@@ -130,6 +175,7 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     tx = await _load_tx(db, tx_id)
     if not tx:
         return
+    await _unlink_budget_movement(db, tx_id)
     # Clear FK reference in ingestion_events before deleting
     await db.execute(
         update(IngestionEvent)
