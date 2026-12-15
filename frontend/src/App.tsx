@@ -3,6 +3,7 @@ import { ConfigProvider } from 'antd';
 import koKR from 'antd/locale/ko_KR';
 import { Dashboard } from './components/Dashboard';
 import { EditPanel } from './components/EditPanel';
+import { ReviewQueue } from './components/ReviewQueue';
 import { syntheticState } from './data/synthetic';
 import type { FinancialState } from './types/finance';
 import './index.css';
@@ -28,6 +29,7 @@ function App() {
     <ConfigProvider locale={koKR} theme={theme}>
       <div className="app-layout">
         <Dashboard state={state} />
+        <ReviewQueue />
         <EditPanel state={state} onChange={setState} />
       </div>
     </ConfigProvider>
