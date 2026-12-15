@@ -17,7 +17,7 @@ async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
         select(BudgetPeriod).where(
             BudgetPeriod.start_date <= tx.occurred_on,
             BudgetPeriod.end_date >= tx.occurred_on,
-            BudgetPeriod.status == BudgetPeriodStatus.open,
+            BudgetPeriod.status.in_([BudgetPeriodStatus.open, BudgetPeriodStatus.closed]),
         )
     )
     period = result.scalar_one_or_none()
