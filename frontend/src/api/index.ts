@@ -40,6 +40,7 @@ export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> 
   const open = periods.find(p => p.status === 'open');
   return open ?? (periods.length > 0 ? periods[periods.length - 1] : null);
 };
+export const deleteBudgetPeriod = (id: number) => api.delete(`/budget-periods/${id}`);
 export const createBudgetPeriod = (body: {
   start_date: string;
   end_date: string;

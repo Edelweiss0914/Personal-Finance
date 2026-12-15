@@ -163,6 +163,22 @@ async def add_allocation(
     return await _load_period(db, period_id)
 
 
+async def delete_period(db: AsyncSession, period_id: int) -> None:
+    result = await db.execute(
+        select(BudgetPeriod)
+        .where(BudgetPeriod.id == period_id)
+        .options(selectinload(BudgetPeriod.allocations).selectinload(BudgetAllocation.movements))
+    )
+    period = result.scalar_one_or_none()
+    if period:
+        for alloc in period.allocations:
+            for m in alloc.movements:
+                await db.delete(m)
+            await db.delete(alloc)
+        await db.delete(period)
+        await db.commit()
+
+
 async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
     result = await db.execute(
         select(BudgetAllocation)

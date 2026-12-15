@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
-import { getBudgetPeriods, createBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
+import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
 
 const { Text } = Typography;
@@ -141,6 +141,12 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     } finally { setSubmitting(false); }
   }
 
+  async function handleDeletePeriod(periodId: number) {
+    await deleteBudgetPeriod(periodId);
+    await load();
+    onChanged?.();
+  }
+
   async function handleDeleteAlloc(allocId: number) {
     await deleteAllocation(allocId);
     await load();
@@ -160,7 +166,18 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     {
       title: '', key: 'detail',
       render: (_: unknown, record: ApiBudgetPeriod) => (
-        <Button size="small" onClick={() => setDetailPeriod(record)}>상세 / 편집</Button>
+        <span style={{ display: 'flex', gap: 6 }}>
+          <Button size="small" onClick={() => setDetailPeriod(record)}>상세 / 편집</Button>
+          <Popconfirm
+            title="예산 기간을 삭제하시겠습니까? 모든 배분이 함께 삭제됩니다."
+            onConfirm={() => handleDeletePeriod(record.id)}
+            okText="삭제"
+            cancelText="취소"
+            okButtonProps={{ danger: true }}
+          >
+            <Button size="small" danger>삭제</Button>
+          </Popconfirm>
+        </span>
       ),
     },
   ];

@@ -34,6 +34,11 @@ async def close_period(period_id: int, db: AsyncSession = Depends(get_db)):
     return await budget_service.close_period(db, period_id)
 
 
+@router.delete("/{period_id}", status_code=204)
+async def delete_period(period_id: int, db: AsyncSession = Depends(get_db)):
+    await budget_service.delete_period(db, period_id)
+
+
 class AllocationCreate(BaseModel):
     category_id: int
     allocated: int
