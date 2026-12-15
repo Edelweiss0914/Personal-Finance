@@ -14,6 +14,13 @@ def _now() -> datetime:
 
 
 async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPeriod:
+    # Auto-close any currently open periods
+    open_result = await db.execute(
+        select(BudgetPeriod).where(BudgetPeriod.status == BudgetPeriodStatus.open)
+    )
+    for open_period in open_result.scalars().all():
+        open_period.status = BudgetPeriodStatus.closed
+
     period = BudgetPeriod(
         start_date=data.start_date,
         end_date=data.end_date,
@@ -73,7 +80,7 @@ async def list_periods(db: AsyncSession) -> list[BudgetPeriod]:
             selectinload(BudgetPeriod.allocations)
             .selectinload(BudgetAllocation.movements)
         )
-        .order_by(BudgetPeriod.start_date.desc())
+        .order_by(BudgetPeriod.status.desc(), BudgetPeriod.start_date.desc())
     )
     return list(result.scalars().all())
 
