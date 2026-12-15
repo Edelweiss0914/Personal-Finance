@@ -40,7 +40,10 @@ export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-period
 export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => {
   const periods = await getBudgetPeriods();
   const open = periods.find(p => p.status === 'open');
-  return open ?? (periods.length > 0 ? periods[periods.length - 1] : null);
+  if (open) return open;
+  // No open period — return most recent pending, or null
+  const pending = periods.filter(p => p.status === 'pending');
+  return pending.length > 0 ? pending[pending.length - 1] : null;
 };
 export const deleteBudgetPeriod = (id: number) => api.delete(`/budget-periods/${id}`);
 export const closeBudgetPeriod = (id: number) => api.post<ApiBudgetPeriod>(`/budget-periods/${id}/close`, {});
