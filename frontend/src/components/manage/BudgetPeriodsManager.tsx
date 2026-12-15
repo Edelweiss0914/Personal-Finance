@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
-import { Info, PlusCircle, Zap } from 'lucide-react';
+import { Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
 import { getBudgetPeriods, createBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
 
@@ -52,6 +52,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   const [detailPeriod, setDetailPeriod] = useState<ApiBudgetPeriod | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [allocations, setAllocations] = useState<AllocationInput[]>([]);
+  const [showAllocations, setShowAllocations] = useState(false);
   const [form] = Form.useForm<{ start_date: string; end_date: string }>();
 
   // allocation editing state inside detail modal
@@ -78,6 +79,18 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     }
   }, [periods]);
 
+  function loadPreviousPeriod() {
+    if (periods.length === 0) return;
+    const sorted = [...periods].sort((a, b) => b.start_date.localeCompare(a.start_date));
+    const prev = sorted[0];
+    setAllocations(prev.allocations.map(a => ({
+      category_id: a.category_id,
+      allocated: a.allocated,
+      protection_policy: a.protection_policy,
+    })));
+    setShowAllocations(true);
+  }
+
   function addRow() { setAllocations(prev => [...prev, { category_id: 0, allocated: 0, protection_policy: 'spendable' }]); }
   function updateRow(idx: number, field: keyof AllocationInput, value: number | string) {
     setAllocations(prev => prev.map((a, i) => i === idx ? { ...a, [field]: value } : a));
@@ -95,6 +108,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       setCreateOpen(false);
       form.resetFields();
       setAllocations([]);
+      setShowAllocations(false);
       await load();
       onChanged?.();
     } finally { setSubmitting(false); }
@@ -205,11 +219,20 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
           </Form.Item>
         </Form>
         <div style={{ marginTop: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-            <Text strong>카테고리 배분</Text>
-            <Button size="small" onClick={addRow}>+ 추가</Button>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <Checkbox checked={showAllocations} onChange={e => setShowAllocations(e.target.checked)}>
+              <Text strong>고정지출 반영</Text>
+            </Checkbox>
+            {showAllocations && (
+              <span style={{ display: 'flex', gap: 6 }}>
+                <Button size="small" icon={<CopyPlus size={12} />} onClick={loadPreviousPeriod} disabled={periods.length === 0}>
+                  이전 기간 불러오기
+                </Button>
+                <Button size="small" onClick={addRow}>+ 추가</Button>
+              </span>
+            )}
           </div>
-          {allocations.map((a, idx) => (
+          {showAllocations && allocations.map((a, idx) => (
             <div key={idx} style={{ display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' }}>
               <Select style={{ flex: 2 }} placeholder="카테고리" value={a.category_id || undefined} onChange={v => updateRow(idx, 'category_id', v)}>
                 {categories.map(c => <Select.Option key={c.id} value={c.id}>{c.name}</Select.Option>)}
