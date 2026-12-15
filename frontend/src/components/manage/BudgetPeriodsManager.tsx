@@ -112,6 +112,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       setAddAllocOpen(false);
       addAllocForm.resetFields();
       await load();
+      onChanged?.();
     } finally { setSubmitting(false); }
   }
 
@@ -122,12 +123,14 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       await updateAllocation(editAlloc.id, { allocated: editAlloc.allocated, protection_policy: editAlloc.protection_policy });
       setEditAlloc(null);
       await load();
+      onChanged?.();
     } finally { setSubmitting(false); }
   }
 
   async function handleDeleteAlloc(allocId: number) {
     await deleteAllocation(allocId);
     await load();
+    onChanged?.();
   }
 
   const categoryMap = new Map(categories.map(c => [c.id, c.name]));
