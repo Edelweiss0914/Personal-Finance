@@ -4,3 +4,4 @@ from app.models.transaction import Transaction, LedgerEntry, TransactionKind, Tr
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetPeriodStatus, ProtectionPolicy, BudgetMovementKind  # noqa: F401
 from app.models.card import Card, CardStatement, CardStatementItem, StatementStatus  # noqa: F401
 from app.models.subscription import Subscription  # noqa: F401
+from app.models.purchase import PurchaseGoal, PurchaseGoalStatus  # noqa: F401
