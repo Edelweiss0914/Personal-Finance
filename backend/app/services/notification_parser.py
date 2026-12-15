@@ -60,6 +60,16 @@ def _parse_samsung(title: str, text: str) -> ParseResult:
     is_cancel = "취소" in text or "취소" in title
     amount = _parse_amount(title) or _parse_amount(text)
     approved_at = _parse_date_suffix(text)
+    # Kakao format: "12/15 19:51"
+    if not approved_at:
+        m_dt = re.search(r"(\d{2})/(\d{2})\s+(\d{2}):(\d{2})", text)
+        if m_dt:
+            try:
+                now = datetime.now(timezone.utc)
+                approved_at = datetime(now.year, int(m_dt.group(1)), int(m_dt.group(2)),
+                                       int(m_dt.group(3)), int(m_dt.group(4)), tzinfo=timezone.utc)
+            except ValueError:
+                pass
 
     # Approval number from card suffix like (1234) or standalone 4-digit after ]
     appr_m = re.search(r"[(\[]?\s*(\d{4})\s*[)\]]?", title + " " + text)
@@ -68,13 +78,19 @@ def _parse_samsung(title: str, text: str) -> ParseResult:
     # Merchant: line 2 in multiline, or word after 승인/취소 in single-line
     lines = [l.strip() for l in text.split("\n") if l.strip()]
     merchant: str | None = None
-    if len(lines) >= 2:
+
+    # Kakao format: "날짜 시간 가맹점" on one line, e.g. "12/15 19:51 현푸드&화전"
+    m_kakao = re.search(r"\d{2}/\d{2}\s+\d{2}:\d{2}\s+(.+)", text)
+    if m_kakao:
+        merchant = m_kakao.group(1).strip()
+
+    if not merchant and len(lines) >= 2:
         for line in lines[1:]:
-            if not line.startswith("잔액"):
+            if not line.startswith("잔액") and not line.startswith("알림톡") and not re.match(r"삼성\d+", line):
                 merchant = line.rstrip(" /").strip()
                 break
-    elif text.strip():
-        # Samsung Pay: text IS the merchant "현푸드&화전 /"
+    if not merchant and text.strip() and "\n" not in text:
+        # Samsung Pay: text IS the merchant
         candidate = text.strip().rstrip(" /").strip()
         if candidate:
             merchant = candidate
@@ -222,9 +238,10 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
     pkg = app_package.lower()
     t = title.lower()
 
-    # Samsung Card / Samsung Pay
+    # Samsung Card / Samsung Pay / KakaoTalk Samsung Card channel
     if ("samsung" in pkg or "삼성카드" in title or "[삼성카드]" in title
-            or ("₩" in title and ("결제" in title or "승인" in title))):
+            or ("₩" in title and ("결제" in title or "승인" in title))
+            or ("kakao" in pkg and "삼성" in text)):
         return _parse_samsung(title, text)
 
     # Toss (bank or check)
