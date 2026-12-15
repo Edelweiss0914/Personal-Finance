@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation } from '../types/finance';
 import {
   getAccounts, getCategories, getTransactions,
@@ -101,9 +101,10 @@ export function useFinancialData(): FinancialDataState {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [currentPeriod, setCurrentPeriod] = useState<ApiBudgetPeriod | null>(null);
+  const initialDone = useRef(false);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    if (!initialDone.current) setLoading(true);
     setError(null);
     try {
       const [accounts, categories, transactions, period, purposeFunds, obligations] = await Promise.all([
@@ -134,6 +135,7 @@ export function useFinancialData(): FinancialDataState {
     } catch (e) {
       setError(e instanceof Error ? e.message : '데이터 로드 실패');
     } finally {
+      initialDone.current = true;
       setLoading(false);
     }
   }, []);
