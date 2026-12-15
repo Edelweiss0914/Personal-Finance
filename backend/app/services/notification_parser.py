@@ -104,21 +104,26 @@ def _parse_toss(title: str, text: str) -> ParseResult:
       12,000원 입금\n홍길동\n잔액 1,234,567원
       12,000원 승인\n스타벅스\n잔액 1,234,567원  (체크카드)
     """
-    is_cancel = "취소" in text
-    is_income = "입금" in text or "이체받음" in text
+    is_cancel = "취소" in text or "취소" in title
+    is_income = "입금" in text or "입금" in title or "이체받음" in text
     is_check = "승인" in text or "체크" in title
 
-    amount = _parse_amount(text)
+    # Amount: try text first, then title (e.g. "1원 입금")
+    amount = _parse_amount(text) or _parse_amount(title)
 
     lines = [l.strip() for l in text.split("\n") if l.strip()]
     merchant: str | None = None
-    if len(lines) >= 2:
+    # "****  -> 내 토스뱅크 통장" or "**** → 내 토스뱅크 통장"
+    m_arrow = re.search(r"(.+?)\s*(?:->|→)\s*(.+)", text)
+    if m_arrow:
+        # sender -> receiver; for income, sender is merchant
+        merchant = m_arrow.group(1).strip() if is_income else m_arrow.group(2).strip()
+    elif len(lines) >= 2:
         for line in lines[1:]:
             if not line.startswith("잔액"):
                 merchant = line
                 break
     else:
-        # 홍길동님께 12,000원 이체 — sender/receiver before amount
         m2 = re.match(r"(.+?)님께\s+[\d,]+원", text)
         if m2:
             merchant = m2.group(1) + "님"
@@ -217,7 +222,7 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
         return _parse_samsung(title, text)
 
     # Toss (bank or check)
-    if "toss" in pkg or "republica" in pkg or "토스" in title:
+    if "toss" in pkg or "republica" in pkg or "토스" in title or "->" in text or "→" in text:
         return _parse_toss(title, text)
 
     # KB Bank
