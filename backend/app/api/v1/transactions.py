@@ -1,0 +1,30 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.database import get_db
+from app.schemas.transaction import TransactionCreate, TransactionRead, TransactionUpdate, TransferCreate
+from app.services import transaction_service
+
+router = APIRouter(tags=["transactions"])
+
+
+@router.get("/transactions", response_model=list[TransactionRead])
+async def list_transactions(limit: int = 100, offset: int = 0, db: AsyncSession = Depends(get_db)):
+    return await transaction_service.list_transactions(db, limit, offset)
+
+
+@router.post("/transactions", response_model=TransactionRead, status_code=201)
+async def create_transaction(data: TransactionCreate, db: AsyncSession = Depends(get_db)):
+    return await transaction_service.create_transaction(db, data)
+
+
+@router.patch("/transactions/{tx_id}", response_model=TransactionRead)
+async def update_transaction(tx_id: int, data: TransactionUpdate, db: AsyncSession = Depends(get_db)):
+    tx = await transaction_service.get_transaction(db, tx_id)
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return await transaction_service.update_transaction(db, tx, data)
+
+
+@router.post("/transfers", response_model=TransactionRead, status_code=201)
+async def create_transfer(data: TransferCreate, db: AsyncSession = Depends(get_db)):
+    return await transaction_service.create_transfer(db, data)

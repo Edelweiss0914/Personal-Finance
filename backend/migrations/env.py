@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from sqlalchemy import pool
 from alembic import context
 from app.core.database import Base
-from app.models import account  # noqa: F401 — registers models
+from app.models import account, category, transaction  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

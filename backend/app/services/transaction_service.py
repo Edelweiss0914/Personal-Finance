@@ -1,0 +1,93 @@
+from datetime import datetime, timezone
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
+from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
+
+
+async def _load_tx(db: AsyncSession, tx_id: int) -> Transaction | None:
+    result = await db.execute(
+        select(Transaction)
+        .where(Transaction.id == tx_id)
+        .options(selectinload(Transaction.ledger_entries))
+    )
+    return result.scalar_one_or_none()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+async def create_transaction(db: AsyncSession, data: TransactionCreate) -> Transaction:
+    tx = Transaction(
+        kind=data.kind,
+        amount=data.amount,
+        occurred_on=data.occurred_on,
+        category_id=data.category_id,
+        merchant=data.merchant,
+        memo=data.memo,
+        status=TransactionStatus.normal,
+        created_at=_now(),
+    )
+    db.add(tx)
+    await db.flush()  # get tx.id
+
+    entries: list[LedgerEntry] = []
+
+    if data.kind == TransactionKind.income:
+        # Cash account increases
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.account_id, signed_amount=data.amount))
+
+    elif data.kind == TransactionKind.expense:
+        # Cash account decreases (or card liability increases — same sign here, caller decides account)
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.account_id, signed_amount=-data.amount))
+
+    elif data.kind == TransactionKind.internal_transfer:
+        # From account decreases, to account increases
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.from_account_id, signed_amount=-data.amount))
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.to_account_id, signed_amount=data.amount))
+
+    elif data.kind == TransactionKind.card_payment:
+        # Cash account decreases, card liability account decreases (debt paid off)
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.from_account_id, signed_amount=-data.amount))
+        entries.append(LedgerEntry(transaction_id=tx.id, account_id=data.card_account_id, signed_amount=data.amount))
+
+    for e in entries:
+        db.add(e)
+
+    await db.commit()
+    return await _load_tx(db, tx.id)
+
+
+async def create_transfer(db: AsyncSession, data: TransferCreate) -> Transaction:
+    tc = TransactionCreate(
+        kind=TransactionKind.internal_transfer,
+        amount=data.amount,
+        occurred_on=data.occurred_on,
+        from_account_id=data.from_account_id,
+        to_account_id=data.to_account_id,
+        memo=data.memo,
+    )
+    return await create_transaction(db, tc)
+
+
+async def list_transactions(db: AsyncSession, limit: int = 100, offset: int = 0) -> list[Transaction]:
+    result = await db.execute(
+        select(Transaction)
+        .options(selectinload(Transaction.ledger_entries))
+        .order_by(Transaction.occurred_on.desc(), Transaction.id.desc())
+        .limit(limit).offset(offset)
+    )
+    return list(result.scalars().all())
+
+
+async def get_transaction(db: AsyncSession, tx_id: int) -> Transaction | None:
+    return await _load_tx(db, tx_id)
+
+
+async def update_transaction(db: AsyncSession, tx: Transaction, data: TransactionUpdate) -> Transaction:
+    for field, value in data.model_dump(exclude_none=True).items():
+        setattr(tx, field, value)
+    await db.commit()
+    return await _load_tx(db, tx.id)
