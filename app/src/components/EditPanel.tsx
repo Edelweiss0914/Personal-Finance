@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Alert, Collapse, Input, Table } from 'antd';
 import type { FinancialState, Account } from '../types/finance';
 
 interface Props {
@@ -7,8 +7,6 @@ interface Props {
 }
 
 export function EditPanel({ state, onChange }: Props) {
-  const [open, setOpen] = useState(false);
-
   function updateBalance(accountId: string, raw: string) {
     const trimmed = raw.trim();
     const balance = trimmed === '' || trimmed === '?' ? null : parseInt(trimmed.replace(/,/g, ''), 10);
@@ -20,50 +18,65 @@ export function EditPanel({ state, onChange }: Props) {
     onChange({ ...state, accounts: nextAccounts });
   }
 
-  return (
-    <div className="edit-panel">
-      <button className="toggle-btn" onClick={() => setOpen(o => !o)}>
-        {open ? '▲ 편집 패널 닫기' : '▼ 계좌 잔액 편집 (메모리 내 — 재시작 시 초기화)'}
-      </button>
+  const columns = [
+    { title: '계좌', dataIndex: 'name', key: 'name' },
+    {
+      title: '현재 잔액',
+      dataIndex: 'balance',
+      key: 'balance',
+      align: 'right' as const,
+      render: (v: number | null) =>
+        v === null
+          ? <span style={{ color: '#d97706' }}>미확인</span>
+          : <span style={{ fontVariantNumeric: 'tabular-nums' }}>{v.toLocaleString('ko-KR') + '원'}</span>,
+    },
+    {
+      title: '새 잔액 입력',
+      key: 'input',
+      render: (_: unknown, record: { id: string; balance: number | null }) => (
+        <Input
+          size="small"
+          style={{ width: 150 }}
+          placeholder="금액 (빈칸=미확인)"
+          defaultValue={record.balance === null ? '' : String(record.balance)}
+          onChange={e => updateBalance(record.id, e.target.value)}
+        />
+      ),
+    },
+  ];
 
-      {open && (
-        <div className="edit-body">
-          <p className="edit-note">
-            잔액을 직접 입력하면 계산이 즉시 갱신됩니다.
-            빈칸 또는 <code>?</code>를 입력하면 미확인으로 처리됩니다.
-          </p>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>계좌</th>
-                <th>현재 잔액</th>
-                <th>새 잔액 입력</th>
-              </tr>
-            </thead>
-            <tbody>
-              {state.accounts.map(acc => (
-                <tr key={acc.id}>
-                  <td>{acc.name}</td>
-                  <td className="num">
-                    {acc.balance === null
-                      ? <span className="unknown">미확인</span>
-                      : acc.balance.toLocaleString('ko-KR') + '원'}
-                  </td>
-                  <td>
-                    <input
-                      type="text"
-                      className="balance-input"
-                      placeholder="금액 (빈칸=미확인)"
-                      defaultValue={acc.balance === null ? '' : String(acc.balance)}
-                      onChange={e => updateBalance(acc.id, e.target.value)}
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
+  const dataSource = state.accounts.map(acc => ({
+    key: acc.id,
+    id: acc.id,
+    name: acc.name,
+    balance: acc.balance,
+  }));
+
+  return (
+    <Collapse
+      style={{ marginTop: 20 }}
+      items={[
+        {
+          key: 'edit',
+          label: '계좌 잔액 편집 (메모리 내 — 재시작 시 초기화)',
+          children: (
+            <div>
+              <Alert
+                type="info"
+                showIcon={false}
+                message="잔액을 직접 입력하면 계산이 즉시 갱신됩니다. 빈칸 또는 ?를 입력하면 미확인(unknown)으로 처리됩니다."
+                style={{ marginBottom: 16, fontSize: 12 }}
+              />
+              <Table
+                size="small"
+                pagination={false}
+                dataSource={dataSource}
+                columns={columns}
+              />
+            </div>
+          ),
+        },
+      ]}
+    />
   );
 }

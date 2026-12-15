@@ -1,4 +1,29 @@
-import { useMemo, Fragment } from 'react';
+import { useMemo } from 'react';
+import type { ReactNode } from 'react';
+import {
+  Alert,
+  Card,
+  Col,
+  Row,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+} from 'antd';
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Calendar,
+  CheckCircle,
+  Clock,
+  CreditCard,
+  Info,
+  Landmark,
+  Lock,
+  Shield,
+  TrendingUp,
+} from 'lucide-react';
 import type { FinancialState } from '../types/finance';
 import {
   totalBalance,
@@ -13,6 +38,8 @@ import {
 } from '../logic/calculations';
 import { PERIOD_START, PERIOD_END } from '../data/synthetic';
 
+const { Title, Text } = Typography;
+
 interface Props {
   state: FinancialState;
 }
@@ -23,6 +50,16 @@ function fmt(n: number): string {
 
 function fmtDate(d: Date): string {
   return d.toLocaleDateString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' });
+}
+
+function statusTag(status: string): ReactNode {
+  const map: Record<string, { color: string; label: string }> = {
+    demo:    { color: 'purple', label: 'demo' },
+    known:   { color: 'green',  label: 'known' },
+    unknown: { color: 'orange', label: 'unknown' },
+  };
+  const cfg = map[status] ?? { color: 'default', label: status };
+  return <Tag color={cfg.color}>{cfg.label}</Tag>;
 }
 
 export function Dashboard({ state }: Props) {
@@ -48,273 +85,368 @@ export function Dashboard({ state }: Props) {
     [state.transactions, state.referenceDate]
   );
 
-  const hasUnknown = state.accounts.some(a => a.balance === null) ||
-    state.purposeFunds.some(f => f.amount === null);
+  // ── Accounts tree table ───────────────────────────────────────────
+  type AccountRow = {
+    key: string;
+    name: ReactNode;
+    balance: ReactNode;
+    balanceAt: string;
+    status: ReactNode;
+    children?: AccountRow[];
+  };
+
+  const accountRows: AccountRow[] = state.accounts.map(acc => {
+    const funds = state.purposeFunds.filter(f => f.accountId === acc.id);
+    const children: AccountRow[] = funds.map(f => ({
+      key: f.id,
+      name: (
+        <span>
+          {f.purpose}
+          {f.isProtected && (
+            <Lock size={11} strokeWidth={1.5} color="#2563eb" style={{ marginLeft: 5, verticalAlign: 'middle', position: 'relative', top: -1 }} />
+          )}
+        </span>
+      ),
+      balance: f.amount === null
+        ? <Text type="warning">미확인</Text>
+        : <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(f.amount)}</span>,
+      balanceAt: '',
+      status: statusTag(f.status),
+    }));
+    return {
+      key: acc.id,
+      name: <span style={{ fontWeight: 500 }}>{acc.name}</span>,
+      balance: acc.balance === null
+        ? <Text type="warning">미확인</Text>
+        : <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(acc.balance)}</span>,
+      balanceAt: fmtDate(acc.balanceAt),
+      status: statusTag(acc.status),
+      children: children.length > 0 ? children : undefined,
+    };
+  });
+
+  const accountColumns = [
+    { title: '계좌', dataIndex: 'name', key: 'name' },
+    { title: '잔액', dataIndex: 'balance', key: 'balance', align: 'right' as const },
+    { title: '기준 시각', dataIndex: 'balanceAt', key: 'balanceAt' },
+    { title: '상태', dataIndex: 'status', key: 'status' },
+  ];
+
+  // ── Obligations table ─────────────────────────────────────────────
+  const obligationColumns = [
+    { title: '항목', dataIndex: 'description', key: 'description' },
+    {
+      title: '남은 금액',
+      dataIndex: 'remainingAmount',
+      key: 'remainingAmount',
+      align: 'right' as const,
+      render: (v: number) => <Text style={{ color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>,
+    },
+    {
+      title: '납부일',
+      dataIndex: 'dueDate',
+      key: 'dueDate',
+      render: (d: Date | null) => d
+        ? <span><Calendar size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 4 }} />{fmtDate(d)}</span>
+        : <Text type="secondary">미정</Text>,
+    },
+    { title: '출금 계좌', dataIndex: 'accountName', key: 'accountName' },
+    {
+      title: '예산 연결',
+      dataIndex: 'budgetCategory',
+      key: 'budgetCategory',
+      render: (v: string | null) => v ?? <Text type="warning">미연결</Text>,
+    },
+    { title: '상태', dataIndex: 'status', key: 'status', render: (v: string) => statusTag(v) },
+  ];
+
+  const obligationData = state.obligations.map(obl => ({
+    key: obl.id,
+    description: obl.description,
+    remainingAmount: obl.remainingAmount,
+    dueDate: obl.dueDate,
+    accountName: state.accounts.find(a => a.id === obl.accountId)?.name ?? obl.accountId,
+    budgetCategory: obl.budgetId
+      ? (state.budgets.find(b => b.id === obl.budgetId)?.category ?? null)
+      : null,
+    status: obl.status,
+  }));
+
+  // ── Budget table ──────────────────────────────────────────────────
+  const budgetColumns = [
+    { title: '분류', dataIndex: 'category', key: 'category' },
+    { title: '예산', dataIndex: 'targetAmount', key: 'targetAmount', align: 'right' as const, render: (v: number) => <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span> },
+    { title: '소비', dataIndex: 'recognizedExpense', key: 'recognizedExpense', align: 'right' as const, render: (v: number) => <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span> },
+    {
+      title: '남은 예산',
+      dataIndex: 'remaining',
+      key: 'remaining',
+      align: 'right' as const,
+      render: (v: number) => (
+        <Text style={{ color: v === 0 ? '#dc2626' : undefined, fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
+      ),
+    },
+    {
+      title: '초과',
+      dataIndex: 'overrun',
+      key: 'overrun',
+      align: 'right' as const,
+      render: (v: number) => v > 0
+        ? <Text style={{ color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
+        : <Text type="secondary">-</Text>,
+    },
+  ];
+
+  const budgetData = state.budgets.map(b => ({
+    key: b.id,
+    category: b.category,
+    targetAmount: b.targetAmount,
+    recognizedExpense: b.recognizedExpense,
+    remaining: Math.max(b.targetAmount - b.recognizedExpense, 0),
+    overrun: budgetOverrun(b),
+  }));
+
+  // ── Calc breakdown table ──────────────────────────────────────────
+  const calcColumns = [
+    { dataIndex: 'label', key: 'label' },
+    { dataIndex: 'value', key: 'value', align: 'right' as const },
+  ];
+
+  const fmtOrUnknown = (v: number | null) =>
+    v === null ? <Text type="warning">미확인</Text> : <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span>;
+
+  const calcData = [
+    { key: 'B', label: '계좌 잔액 합계 (B)', value: fmtOrUnknown(B) },
+    { key: 'P', label: <Text type="secondary">- 보호 자금 (P)</Text>, value: <Text style={{ color: '#dc2626' }}>{B !== null ? fmtOrUnknown(P) : fmtOrUnknown(null)}</Text> },
+    { key: 'U', label: <Text type="secondary">- 미결제 의무 (U)</Text>, value: <Text style={{ color: '#dc2626' }}>{fmtOrUnknown(U)}</Text> },
+    { key: 'E', label: <Text type="secondary">- 남은 예산 커버 필요액 (E)</Text>, value: <Text style={{ color: '#dc2626' }}>{fmtOrUnknown(E)}</Text> },
+    {
+      key: 'free',
+      label: '= 미배정 여유',
+      value: freeResult.isPending
+        ? <Text style={{ color: '#d97706', fontWeight: 700 }}>계산 보류</Text>
+        : <Text style={{ color: freeResult.amount !== null && freeResult.amount < 0 ? '#dc2626' : freeResult.amount !== null && freeResult.amount > 0 ? '#16a34a' : undefined, fontVariantNumeric: 'tabular-nums', fontWeight: 700 }}>{fmt(freeResult.amount as number)}</Text>,
+    },
+  ];
+
+  // ── 확인할 정보 ───────────────────────────────────────────────────
+  type CheckItem = { key: string; icon: ReactNode; text: string; color: string };
+  const checkItems: CheckItem[] = [];
+
+  state.accounts.filter(a => a.balance === null).forEach(a => {
+    checkItems.push({ key: `unk-acc-${a.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 잔액: ${a.name}`, color: '#d97706' });
+  });
+  state.purposeFunds.filter(f => f.amount === null).forEach(f => {
+    checkItems.push({ key: `unk-pf-${f.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 목적자금: ${f.purpose}`, color: '#d97706' });
+  });
+  state.transactions.filter(t => !t.budgetId && t.type === 'expense').forEach(t => {
+    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(t.amount)} (${fmtDate(t.date)})`, color: '#d97706' });
+  });
+  state.obligations.filter(o => !o.dueDate).forEach(o => {
+    checkItems.push({ key: `warn-obl-${o.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `납부일 미정: ${o.description}`, color: '#d97706' });
+  });
+  state.obligations.filter(o => !o.budgetId).forEach(o => {
+    checkItems.push({ key: `info-obl-${o.id}`, icon: <Info size={14} strokeWidth={1.5} />, text: `예산 미연결 의무: ${o.description} — 카드 소비 인식 후 중복 방지 처리됨`, color: '#2563eb' });
+  });
+  if (checkItems.length === 0) {
+    checkItems.push({ key: 'ok', icon: <CheckCircle size={14} strokeWidth={1.5} />, text: '확인 필요 항목 없음', color: '#16a34a' });
+  }
+
+  const sectionStyle = { marginBottom: 12 };
+  const cardBodyStyle = { padding: '0 24px 24px' };
 
   return (
-    <div className="dashboard">
+    <div>
       {/* Demo banner */}
-      <header className="demo-banner">
-        <span className="demo-label">데모 데이터</span>
-        <span className="demo-sub">실제 연동 없음 · 합성 데이터 · 재시작 시 초기화</span>
-      </header>
+      <Alert
+        className="demo-alert"
+        type="error"
+        banner
+        showIcon={false}
+        message="데모 데이터 · 실제 연동 없음 · 합성 데이터 · 재시작 시 초기화"
+        style={{ marginBottom: 24 }}
+      />
 
-      <h1 className="page-title">개인 재정 현황</h1>
-      <p className="ref-date">기준일: {fmtDate(state.referenceDate)}</p>
-      <p className="period-label">
-        기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}
-      </p>
+      {/* Page header */}
+      <Title level={3} style={{ marginBottom: 4 }}>개인 재정 현황</Title>
+      <Text type="secondary" style={{ display: 'block', marginBottom: 2 }}>기준일: {fmtDate(state.referenceDate)}</Text>
+      <Text type="secondary" style={{ display: 'block', marginBottom: 24 }}>기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}</Text>
 
       {/* Summary cards */}
-      <section className="summary-cards">
-        <SummaryCard
-          label="계좌 잔액 합계"
-          value={B}
-          note="목적자금 중복 없음"
-        />
-        <SummaryCard
-          label="보호 자금 (P)"
-          value={P}
-          note="저축·비상금"
-        />
-        <SummaryCard
-          label="미결제·예정 의무 (U)"
-          value={U}
-          note="카드대금 포함"
-          danger
-        />
-        <SummaryCard
-          label="미배정 여유"
-          value={freeResult.amount}
-          isPending={freeResult.isPending}
-          pendingReasons={freeResult.reasons}
-          highlight
-        />
-      </section>
+      <Row gutter={12} className="summary-cards">
+        <Col span={6}>
+          <Card size="small" style={{ height: '100%' }}>
+            <Statistic
+              title={<span><Landmark size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />계좌 잔액 합계</span>}
+              value={B !== null ? B : undefined}
+              formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
+              valueStyle={{ fontSize: 22, fontWeight: 700 }}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>목적자금 중복 없음</Text>
+          </Card>
+        </Col>
+        <Col span={6}>
+          <Card size="small" style={{ height: '100%' }}>
+            <Statistic
+              title={<span><Shield size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />보호 자금 (P)</span>}
+              value={P !== null ? P : undefined}
+              formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
+              valueStyle={{ fontSize: 22, fontWeight: 700 }}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>저축·비상금</Text>
+          </Card>
+        </Col>
+        <Col span={6}>
+          <Card size="small" style={{ height: '100%' }}>
+            <Statistic
+              title={<span><CreditCard size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미결제·예정 의무 (U)</span>}
+              value={U !== null ? U : undefined}
+              formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
+              valueStyle={{ fontSize: 22, fontWeight: 700, color: '#dc2626' }}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>카드대금 포함</Text>
+          </Card>
+        </Col>
+        <Col span={6}>
+          <Card
+            size="small"
+            className="card-highlight"
+            style={{ height: '100%', borderLeft: '3px solid #2563eb' }}
+          >
+            {freeResult.isPending ? (
+              <>
+                <div style={{ fontSize: 12, color: '#4b5565', marginBottom: 8 }}>
+                  <TrendingUp size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미배정 여유
+                </div>
+                <Text style={{ color: '#d97706', fontWeight: 700, fontSize: 22 }}>계산 보류</Text>
+                {freeResult.reasons.length > 0 && (
+                  <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
+                    {freeResult.reasons.join(', ')}
+                  </Text>
+                )}
+              </>
+            ) : (
+              <Statistic
+                title={<span><TrendingUp size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미배정 여유</span>}
+                value={freeResult.amount !== null ? freeResult.amount : undefined}
+                formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
+                valueStyle={{
+                  fontSize: 22,
+                  fontWeight: 700,
+                  color: freeResult.amount !== null && freeResult.amount < 0
+                    ? '#dc2626'
+                    : freeResult.amount !== null && freeResult.amount > 0
+                    ? '#2563eb'
+                    : undefined,
+                }}
+              />
+            )}
+          </Card>
+        </Col>
+      </Row>
 
-      <p className="disclaimer">※ 총 잔액은 자유소비 가능액이 아닙니다.</p>
+      <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 20 }}>
+        ※ 총 잔액은 자유소비 가능액이 아닙니다.
+      </Text>
 
       {/* Period summary */}
-      <section className="section">
-        <h2>이번 기간</h2>
-        <table className="data-table">
-          <tbody>
-            <tr><td>수입</td><td className="num">{fmt(income)}</td></tr>
-            <tr><td>소비</td><td className="num danger">{fmt(expense)}</td></tr>
-            <tr><td>오늘 소비 ({fmtDate(state.referenceDate)})</td><td className="num">{fmt(todayExp)}</td></tr>
-          </tbody>
-        </table>
-      </section>
+      <Card title="이번 기간" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <Table
+          size="small"
+          showHeader={false}
+          pagination={false}
+          dataSource={[
+            {
+              key: 'income',
+              label: <span><ArrowDownLeft size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />수입</span>,
+              value: <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(income)}</Text>,
+            },
+            {
+              key: 'expense',
+              label: <span><ArrowUpRight size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />소비</span>,
+              value: <Text style={{ color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmt(expense)}</Text>,
+            },
+            {
+              key: 'today',
+              label: <span><Clock size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />오늘 소비 ({fmtDate(state.referenceDate)})</span>,
+              value: <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(todayExp)}</Text>,
+            },
+          ]}
+          columns={[
+            { dataIndex: 'label', key: 'label' },
+            { dataIndex: 'value', key: 'value', align: 'right' },
+          ]}
+        />
+      </Card>
 
       {/* Accounts & purpose funds */}
-      <section className="section">
-        <h2>계좌·목적자금</h2>
-        {hasUnknown && (
-          <p className="unknown-warning">미확인 잔액이 있습니다. 계산이 보류될 수 있습니다.</p>
-        )}
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>계좌</th>
-              <th>잔액</th>
-              <th>기준 시각</th>
-              <th>상태</th>
-            </tr>
-          </thead>
-          <tbody>
-            {state.accounts.map(acc => {
-              const funds = state.purposeFunds.filter(f => f.accountId === acc.id);
-              return (
-                <Fragment key={acc.id}>
-                  <tr>
-                    <td>{acc.name}</td>
-                    <td className={`num ${acc.balance === null ? 'unknown' : ''}`}>
-                      {acc.balance === null ? '미확인' : fmt(acc.balance)}
-                    </td>
-                    <td>{fmtDate(acc.balanceAt)}</td>
-                    <td><span className={`status-badge status-${acc.status}`}>{acc.status}</span></td>
-                  </tr>
-                  {funds.map(f => (
-                    <tr key={f.id} className="purpose-fund-row">
-                      <td className="indent">└ {f.purpose}{f.isProtected ? <span className="protected-mark" title="보호 자금" /> : null}</td>
-                      <td className={`num ${f.amount === null ? 'unknown' : ''}`}>
-                        {f.amount === null ? '미확인' : fmt(f.amount)}
-                      </td>
-                      <td></td>
-                      <td><span className={`status-badge status-${f.status}`}>{f.status}</span></td>
-                    </tr>
-                  ))}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
-      </section>
+      <Card title="계좌·목적자금" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <Table
+          size="small"
+          pagination={false}
+          dataSource={accountRows}
+          columns={accountColumns}
+          rowClassName={row => {
+            // children rows are purpose funds
+            const isChild = state.purposeFunds.some(f => f.id === row.key);
+            return isChild ? 'purpose-row' : '';
+          }}
+        />
+      </Card>
 
       {/* Obligations */}
-      <section className="section">
-        <h2>앞으로 나갈 돈</h2>
+      <Card title="앞으로 나갈 돈" style={sectionStyle} styles={{ body: cardBodyStyle }}>
         {state.obligations.length === 0 ? (
-          <p className="empty">미결제 의무 없음</p>
+          <Text type="secondary">미결제 의무 없음</Text>
         ) : (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>항목</th>
-                <th>남은 금액</th>
-                <th>납부일</th>
-                <th>출금 계좌</th>
-                <th>예산 연결</th>
-                <th>상태</th>
-              </tr>
-            </thead>
-            <tbody>
-              {state.obligations.map(obl => {
-                const acc = state.accounts.find(a => a.id === obl.accountId);
-                const budget = obl.budgetId
-                  ? state.budgets.find(b => b.id === obl.budgetId)
-                  : null;
-                return (
-                  <tr key={obl.id}>
-                    <td>{obl.description}</td>
-                    <td className="num danger">{fmt(obl.remainingAmount)}</td>
-                    <td>{obl.dueDate ? fmtDate(obl.dueDate) : '미정'}</td>
-                    <td>{acc?.name ?? obl.accountId}</td>
-                    <td>{budget ? budget.category : <span className="unknown">미연결</span>}</td>
-                    <td><span className={`status-badge status-${obl.status}`}>{obl.status}</span></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <Table
+            size="small"
+            pagination={false}
+            dataSource={obligationData}
+            columns={obligationColumns}
+          />
         )}
-      </section>
+      </Card>
 
       {/* Budget vs actual */}
-      <section className="section">
-        <h2>분류별 소비</h2>
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>분류</th>
-              <th>예산</th>
-              <th>소비</th>
-              <th>남은 예산</th>
-              <th>초과</th>
-            </tr>
-          </thead>
-          <tbody>
-            {state.budgets.map(b => {
-              const remaining = Math.max(b.targetAmount - b.recognizedExpense, 0);
-              const overrun = budgetOverrun(b);
-              return (
-                <tr key={b.id} className={overrun > 0 ? 'overrun-row' : ''}>
-                  <td>{b.category}</td>
-                  <td className="num">{fmt(b.targetAmount)}</td>
-                  <td className="num">{fmt(b.recognizedExpense)}</td>
-                  <td className={`num ${remaining === 0 ? 'danger' : ''}`}>{fmt(remaining)}</td>
-                  <td className="num danger">{overrun > 0 ? fmt(overrun) : '-'}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </section>
+      <Card title="분류별 소비" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <Table
+          size="small"
+          pagination={false}
+          dataSource={budgetData}
+          columns={budgetColumns}
+          rowClassName={row => row.overrun > 0 ? 'overrun-row' : ''}
+        />
+      </Card>
 
       {/* Free amount breakdown */}
-      <section className="section">
-        <h2>여유 계산 상세</h2>
-        <table className="data-table calc-breakdown">
-          <tbody>
-            <tr>
-              <td>계좌 잔액 합계 (B)</td>
-              <td className="num">{B !== null ? fmt(B) : <span className="unknown">미확인</span>}</td>
-            </tr>
-            <tr>
-              <td className="indent">- 보호 자금 (P)</td>
-              <td className="num danger">{P !== null ? fmt(P) : <span className="unknown">미확인</span>}</td>
-            </tr>
-            <tr>
-              <td className="indent">- 미결제 의무 (U)</td>
-              <td className="num danger">{U !== null ? fmt(U) : <span className="unknown">미확인</span>}</td>
-            </tr>
-            <tr>
-              <td className="indent">- 남은 예산 커버 필요액 (E)</td>
-              <td className="num danger">{E !== null ? fmt(E) : <span className="unknown">미확인</span>}</td>
-            </tr>
-            <tr className="result-row">
-              <td>= 미배정 여유</td>
-              <td className={`num ${freeResult.amount !== null && freeResult.amount < 0 ? 'danger' : freeResult.amount !== null && freeResult.amount > 0 ? 'positive' : ''}`}>
-                {freeResult.isPending
-                  ? <span className="pending">계산 보류</span>
-                  : fmt(freeResult.amount as number)}
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <Card title="여유 계산 상세" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <Table
+          size="small"
+          showHeader={false}
+          pagination={false}
+          dataSource={calcData}
+          columns={calcColumns}
+          rowClassName={row => row.key === 'free' ? 'calc-result' : ''}
+        />
         {freeResult.isPending && freeResult.reasons.length > 0 && (
-          <ul className="pending-reasons">
-            {freeResult.reasons.map(r => <li key={r}>{r}</li>)}
-          </ul>
+          <div style={{ marginTop: 10, padding: '8px 12px', background: '#fffbeb', borderRadius: 8, fontSize: 12, color: '#d97706' }}>
+            {freeResult.reasons.map(r => <div key={r}>· {r}</div>)}
+          </div>
         )}
-      </section>
+      </Card>
 
-      {/* Items to check */}
-      <section className="section">
-        <h2>확인할 정보</h2>
-        <ul className="check-list">
-          {state.accounts.filter(a => a.balance === null).map(a => (
-            <li key={a.id} className="unknown">미확인 잔액: {a.name}</li>
+      {/* 확인할 정보 */}
+      <Card title="확인할 정보" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
+          {checkItems.map(item => (
+            <div key={item.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, color: item.color }}>
+              <span style={{ flexShrink: 0, marginTop: 1 }}>{item.icon}</span>
+              <span>{item.text}</span>
+            </div>
           ))}
-          {state.purposeFunds.filter(f => f.amount === null).map(f => (
-            <li key={f.id} className="unknown">미확인 목적자금: {f.purpose}</li>
-          ))}
-          {state.transactions.filter(t => !t.budgetId && t.type === 'expense').map(t => (
-            <li key={t.id} className="warn">예산 미연결 소비: {t.category} {fmt(t.amount)} ({fmtDate(t.date)})</li>
-          ))}
-          {state.obligations.filter(o => !o.dueDate).map(o => (
-            <li key={o.id} className="warn">납부일 미정: {o.description}</li>
-          ))}
-          {state.obligations.filter(o => !o.budgetId).map(o => (
-            <li key={o.id} className="info">예산 미연결 의무: {o.description} — 카드 소비 인식 후 중복 방지 처리됨</li>
-          ))}
-          {state.accounts.filter(a => a.balance === null).length === 0 &&
-           state.purposeFunds.filter(f => f.amount === null).length === 0 &&
-           state.transactions.filter(t => !t.budgetId && t.type === 'expense').length === 0 &&
-           state.obligations.filter(o => !o.dueDate).length === 0 && (
-            <li className="ok">확인 필요 항목 없음</li>
-          )}
-        </ul>
-      </section>
-    </div>
-  );
-}
-
-interface SummaryCardProps {
-  label: string;
-  value: number | null;
-  note?: string;
-  danger?: boolean;
-  highlight?: boolean;
-  isPending?: boolean;
-  pendingReasons?: string[];
-}
-
-function SummaryCard({ label, value, note, danger, highlight, isPending, pendingReasons }: SummaryCardProps) {
-  return (
-    <div className={`summary-card ${highlight ? 'highlight' : ''}`}>
-      <div className="card-label">{label}</div>
-      <div className={`card-value ${danger ? 'danger' : ''} ${highlight && value !== null && value > 0 ? 'positive' : ''} ${highlight && value !== null && value < 0 ? 'danger' : ''}`}>
-        {isPending
-          ? <span className="pending">계산 보류</span>
-          : value === null
-          ? <span className="unknown">미확인</span>
-          : value.toLocaleString('ko-KR') + '원'}
-      </div>
-      {note && <div className="card-note">{note}</div>}
-      {isPending && pendingReasons && pendingReasons.length > 0 && (
-        <div className="card-note pending">{pendingReasons.join(', ')}</div>
-      )}
+        </div>
+      </Card>
     </div>
   );
 }
