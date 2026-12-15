@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
+from app.models.ingestion import IngestionEvent
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
 
 
@@ -97,6 +98,12 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     tx = await _load_tx(db, tx_id)
     if not tx:
         return
+    # Clear FK reference in ingestion_events before deleting
+    await db.execute(
+        update(IngestionEvent)
+        .where(IngestionEvent.created_transaction_id == tx_id)
+        .values(created_transaction_id=None)
+    )
     for entry in tx.ledger_entries:
         await db.delete(entry)
     await db.delete(tx)
