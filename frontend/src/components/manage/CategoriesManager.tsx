@@ -57,7 +57,7 @@ function SortableRow({ children, id, ...props }: React.HTMLAttributes<HTMLTableR
   );
 }
 
-export function CategoriesManager() {
+export function CategoriesManager({ onChanged }: { onChanged?: () => void } = {}) {
   const [categories, setCategories] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -96,12 +96,14 @@ export function CategoriesManager() {
       setModalOpen(false);
       form.resetFields();
       await load();
+      onChanged?.();
     } finally { setSubmitting(false); }
   }
 
   async function handleDelete(c: ApiCategory) {
     await api.patch(`/categories/${c.id}`, { active: false });
     await load();
+    onChanged?.();
   }
 
   function handleDragEnd(event: DragEndEvent) {
