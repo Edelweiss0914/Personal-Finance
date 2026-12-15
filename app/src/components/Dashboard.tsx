@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, Fragment } from 'react';
 import type { FinancialState } from '../types/finance';
 import {
   totalBalance,
@@ -125,8 +125,8 @@ export function Dashboard({ state }: Props) {
             {state.accounts.map(acc => {
               const funds = state.purposeFunds.filter(f => f.accountId === acc.id);
               return (
-                <>
-                  <tr key={acc.id}>
+                <Fragment key={acc.id}>
+                  <tr>
                     <td>{acc.name}</td>
                     <td className={`num ${acc.balance === null ? 'unknown' : ''}`}>
                       {acc.balance === null ? '미확인' : fmt(acc.balance)}
@@ -136,7 +136,7 @@ export function Dashboard({ state }: Props) {
                   </tr>
                   {funds.map(f => (
                     <tr key={f.id} className="purpose-fund-row">
-                      <td className="indent">└ {f.purpose}{f.isProtected ? ' 🔒' : ''}</td>
+                      <td className="indent">└ {f.purpose}{f.isProtected ? <span className="protected-mark" title="보호 자금" /> : null}</td>
                       <td className={`num ${f.amount === null ? 'unknown' : ''}`}>
                         {f.amount === null ? '미확인' : fmt(f.amount)}
                       </td>
@@ -144,7 +144,7 @@ export function Dashboard({ state }: Props) {
                       <td><span className={`status-badge status-${f.status}`}>{f.status}</span></td>
                     </tr>
                   ))}
-                </>
+                </Fragment>
               );
             })}
           </tbody>
