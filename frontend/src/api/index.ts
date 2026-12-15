@@ -29,7 +29,7 @@ export const createTransaction = (body: TransactionCreate) =>
   api.post<ApiTransaction>('/transactions', body);
 
 // Budget periods
-export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budgets');
+export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');
 export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => {
   const periods = await getBudgetPeriods();
   const open = periods.find(p => p.status === 'open');
@@ -39,7 +39,7 @@ export const createBudgetPeriod = (body: {
   start_date: string;
   end_date: string;
   allocations?: { category_id: number; allocated: number; protection_policy?: string }[];
-}) => api.post<ApiBudgetPeriod>('/budgets', body);
+}) => api.post<ApiBudgetPeriod>('/budget-periods', body);
 
 // Purpose funds
 export const getPurposeFunds = (account_id?: number) =>
