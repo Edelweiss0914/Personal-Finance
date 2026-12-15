@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getAccounts, getCategories } from '../../api';
+import { TodayInput } from '../TodayInput';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
 
 const { Text } = Typography;
@@ -247,7 +248,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             </Select>
           </Form.Item>
           <Form.Item name="occurred_on" label="날짜 (YYYY-MM-DD)" rules={[{ required: true }]}>
-            <Input placeholder="2026-12-15" />
+            <TodayInput />
           </Form.Item>
           <Form.Item name="amount" label="금액 (원)" rules={[{ required: true }]}>
             <InputNumber style={{ width: '100%' }} min={1} />

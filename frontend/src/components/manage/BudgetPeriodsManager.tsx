@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { TodayInput } from '../TodayInput';
+import { Button, Checkbox, Form, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
 import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
@@ -246,10 +247,10 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       <Modal open={createOpen} title="예산 기간 추가" onCancel={() => setCreateOpen(false)} onOk={() => form.submit()} okText="추가" cancelText="취소" confirmLoading={submitting} width={560}>
         <Form form={form} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="start_date" label="시작일 (YYYY-MM-DD)" rules={[{ required: true }]}>
-            <Input placeholder="2027-01-10" />
+            <TodayInput />
           </Form.Item>
           <Form.Item name="end_date" label="종료일 (YYYY-MM-DD)" rules={[{ required: true }]}>
-            <Input placeholder="2027-02-09" />
+            <TodayInput />
           </Form.Item>
         </Form>
         <div style={{ marginTop: 12 }}>
