@@ -9,7 +9,7 @@ function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
 
 const STATUS_MAP: Record<string, { label: string; color: string }> = {
   open:    { label: '진행중', color: 'green'   },
-  pending: { label: '대기',   color: 'blue'    },
+  pending: { label: '예정',   color: 'blue'    },
   closed:  { label: '종료',   color: 'default' },
 };
 
