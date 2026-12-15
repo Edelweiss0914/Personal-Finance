@@ -1,0 +1,213 @@
+"""
+Parse raw Android notification text from Korean banks and cards.
+Supported sources: samsung_card, toss_bank, toss_check, kb_bank.
+"""
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+
+@dataclass
+class ParseResult:
+    source: str           # "samsung_card", "toss_bank", "toss_check", "kb_bank", "unknown"
+    external_key: str     # dedup key (approval number if found, else md5 of content)
+    merchant: str | None
+    amount: int | None    # positive KRW integer
+    is_income: bool       # True if 입금/이체받음
+    is_cancel: bool       # True if 취소
+    account_hint: str     # keyword to match account name in DB
+    approved_at: datetime | None
+
+
+def _md5_key(title: str, text: str) -> str:
+    return hashlib.md5(f"{title}|{text}".encode()).hexdigest()
+
+
+def _parse_amount(s: str) -> int | None:
+    """Extract first integer amount from string like '12,000원'."""
+    m = re.search(r"([\d,]+)원", s)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _parse_date_suffix(text: str) -> datetime | None:
+    """Parse trailing date like '24/12/15' into datetime (UTC)."""
+    m = re.search(r"(\d{2})/(\d{2})/(\d{2})", text)
+    if not m:
+        return None
+    try:
+        year = 2000 + int(m.group(1))
+        month = int(m.group(2))
+        day = int(m.group(3))
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_samsung(title: str, text: str) -> ParseResult:
+    """
+    Formats:
+      삼성카드(1234) 12,000원 승인\n스타벅스\n잔액한도 1,234,567원
+      [삼성카드] 1234 12,000원 승인 스타벅스 24/12/15
+    """
+    is_cancel = "취소" in text
+    amount = _parse_amount(text)
+    approved_at = _parse_date_suffix(text)
+
+    # Approval number from card suffix like (1234) or standalone 4-digit after ]
+    appr_m = re.search(r"[(\[]?\s*(\d{4})\s*[)\]]?", title + " " + text)
+    appr_num = appr_m.group(1) if appr_m else None
+
+    # Merchant: line 2 in multiline, or word after 승인/취소 in single-line
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    merchant: str | None = None
+    if len(lines) >= 2:
+        # Second line is merchant; skip lines starting with 잔액
+        for line in lines[1:]:
+            if not line.startswith("잔액"):
+                merchant = line
+                break
+    else:
+        # Single line: grab token after 승인 or 취소
+        m2 = re.search(r"(?:승인|취소)\s+([^\d\s][^\s]*)", text)
+        if m2:
+            merchant = m2.group(1)
+
+    # Build external key: prefer approval-number+amount, else md5
+    if appr_num and amount:
+        external_key = f"samsung_{appr_num}_{amount}"
+    else:
+        external_key = _md5_key(title, text)
+
+    return ParseResult(
+        source="samsung_card",
+        external_key=external_key,
+        merchant=merchant,
+        amount=amount,
+        is_income=False,
+        is_cancel=is_cancel,
+        account_hint="삼성카드",
+        approved_at=approved_at,
+    )
+
+
+def _parse_toss(title: str, text: str) -> ParseResult:
+    """
+    Formats:
+      12,000원 출금\n스타벅스\n잔액 1,234,567원
+      홍길동님께 12,000원 이체\n잔액 1,234,567원
+      12,000원 입금\n홍길동\n잔액 1,234,567원
+      12,000원 승인\n스타벅스\n잔액 1,234,567원  (체크카드)
+    """
+    is_cancel = "취소" in text
+    is_income = "입금" in text or "이체받음" in text
+    is_check = "승인" in text or "체크" in title
+
+    amount = _parse_amount(text)
+
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    merchant: str | None = None
+    if len(lines) >= 2:
+        for line in lines[1:]:
+            if not line.startswith("잔액"):
+                merchant = line
+                break
+    else:
+        # 홍길동님께 12,000원 이체 — sender/receiver before amount
+        m2 = re.match(r"(.+?)님께\s+[\d,]+원", text)
+        if m2:
+            merchant = m2.group(1) + "님"
+
+    source = "toss_check" if is_check else "toss_bank"
+    account_hint = "토스뱅크"
+
+    external_key = _md5_key(title, text)
+
+    return ParseResult(
+        source=source,
+        external_key=external_key,
+        merchant=merchant,
+        amount=amount,
+        is_income=is_income,
+        is_cancel=is_cancel,
+        account_hint=account_hint,
+        approved_at=None,
+    )
+
+
+def _parse_kb(title: str, text: str) -> ParseResult:
+    """
+    Formats:
+      홍길동 12,000원 출금 잔액 1,234,567원
+      12,000원 입금 홍길동 잔액 1,234,567원
+    """
+    is_cancel = "취소" in text
+    is_income = "입금" in text
+
+    amount = _parse_amount(text)
+
+    # Merchant: name before or after amount depending on format
+    merchant: str | None = None
+    # "홍길동 12,000원 출금 잔액 ..."
+    m1 = re.match(r"^([^\d]+?)\s+[\d,]+원", text)
+    if m1:
+        name = m1.group(1).strip()
+        if name:
+            merchant = name
+    else:
+        # "12,000원 입금 홍길동 잔액 ..."
+        m2 = re.search(r"[\d,]+원\s+(?:입금|출금)\s+([^\s]+)", text)
+        if m2:
+            merchant = m2.group(1)
+
+    external_key = _md5_key(title, text)
+
+    return ParseResult(
+        source="kb_bank",
+        external_key=external_key,
+        merchant=merchant,
+        amount=amount,
+        is_income=is_income,
+        is_cancel=is_cancel,
+        account_hint="국민",
+        approved_at=None,
+    )
+
+
+def parse_notification(title: str, text: str, app_package: str = "") -> ParseResult:
+    """
+    Detect source from app_package and title, then parse accordingly.
+    Falls back to source="unknown" with md5 external_key on no match.
+    """
+    pkg = app_package.lower()
+    t = title.lower()
+
+    # Samsung Card
+    if "samsung" in pkg or "삼성카드" in title or "[삼성카드]" in title:
+        return _parse_samsung(title, text)
+
+    # Toss (bank or check)
+    if "toss" in pkg or "republica" in pkg or "토스" in title:
+        return _parse_toss(title, text)
+
+    # KB Bank
+    if "kbstar" in pkg or "kbbank" in pkg or "국민은행" in title or "kb국민" in t:
+        return _parse_kb(title, text)
+
+    # Unknown — return skeleton with md5 key so it at least gets stored
+    amount = _parse_amount(text)
+    return ParseResult(
+        source="unknown",
+        external_key=_md5_key(title, text),
+        merchant=None,
+        amount=amount,
+        is_income=False,
+        is_cancel="취소" in text,
+        account_hint="",
+        approved_at=None,
+    )

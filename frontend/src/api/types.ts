@@ -140,3 +140,17 @@ export interface CategoryCreate {
   name: string;
   kind: string;
 }
+
+export interface ApiIngestionEvent {
+  id: number;
+  source: string;
+  external_key: string;
+  merchant: string | null;
+  amount: number | null;
+  approved_at: string | null;
+  is_cancel: boolean;
+  status: 'pending' | 'processed' | 'review' | 'failed' | 'duplicate';
+  created_transaction_id: number | null;
+  review_note: string | null;
+  received_at: string;
+}

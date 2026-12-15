@@ -3,7 +3,7 @@ import type {
   ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod,
   ApiPurposeFund, ApiObligation, ApiDashboard,
   AccountCreate, TransactionCreate, PurposeFundCreate,
-  ObligationCreate, CategoryCreate,
+  ObligationCreate, CategoryCreate, ApiIngestionEvent,
 } from './types';
 
 // Accounts
@@ -75,3 +75,13 @@ export const deleteAllocation = (allocId: number) =>
 
 // Dashboard
 export const getDashboard = () => api.get<ApiDashboard>('/dashboard');
+
+// Ingestion
+export const getIngestionEvents = (status?: string) =>
+  api.get<ApiIngestionEvent[]>(`/ingestion/notifications${status ? '?status=' + status : ''}`);
+export const ingestNotification = (body: {
+  source: string; external_key: string; merchant?: string | null;
+  amount?: number | null; approved_at?: string | null; is_cancel?: boolean; account_id: number;
+}) => api.post<ApiIngestionEvent>('/ingestion/notifications', body);
+export const ignoreIngestionEvent = (id: number) =>
+  api.patch<ApiIngestionEvent>(`/ingestion/notifications/${id}/ignore`, {});

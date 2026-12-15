@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from app.models.ingestion import IngestionEvent, IngestionStatus
+from app.models.account import Account
 from app.models.transaction import Transaction, TransactionKind, TransactionStatus, LedgerEntry
 from app.schemas.ingestion import NotificationIngest
 
@@ -97,3 +98,37 @@ async def list_events(db: AsyncSession, status: IngestionStatus | None = None) -
         q = q.where(IngestionEvent.status == status)
     result = await db.execute(q)
     return list(result.scalars().all())
+
+
+async def find_account_by_hint(db: AsyncSession, hint: str) -> int | None:
+    """
+    Return account.id where hint (lowercased) appears in account.name (lowercased).
+    Returns None if 0 or 2+ matches (ambiguous).
+    """
+    if not hint:
+        return None
+    result = await db.execute(select(Account).where(Account.active == True))
+    accounts = list(result.scalars().all())
+    h = hint.lower()
+    matches = [a for a in accounts if h in a.name.lower()]
+    if len(matches) == 1:
+        return matches[0].id
+    return None
+
+
+async def update_event_status(
+    db: AsyncSession,
+    event_id: int,
+    status: IngestionStatus,
+    review_note: str | None = None,
+) -> IngestionEvent | None:
+    result = await db.execute(select(IngestionEvent).where(IngestionEvent.id == event_id))
+    event = result.scalar_one_or_none()
+    if event is None:
+        return None
+    event.status = status
+    if review_note is not None:
+        event.review_note = review_note
+    await db.commit()
+    await db.refresh(event)
+    return event

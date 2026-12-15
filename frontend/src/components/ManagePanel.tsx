@@ -4,6 +4,7 @@ import { TransactionsManager } from './manage/TransactionsManager';
 import { CategoriesManager } from './manage/CategoriesManager';
 import { PurposeFundsManager } from './manage/PurposeFundsManager';
 import { BudgetPeriodsManager } from './manage/BudgetPeriodsManager';
+import { IngestionManager } from './manage/IngestionManager';
 
 interface Props {
   onChanged?: () => void;
@@ -16,6 +17,7 @@ export function ManagePanel({ onChanged }: Props) {
     { key: 'categories',    label: '카테고리', children: <CategoriesManager /> },
     { key: 'purpose-funds', label: '목적자금', children: <PurposeFundsManager onChanged={onChanged} /> },
     { key: 'budgets',       label: '예산 기간', children: <BudgetPeriodsManager onChanged={onChanged} /> },
+    { key: 'ingestion',     label: '알림 수신', children: <IngestionManager onChanged={onChanged} /> },
   ];
 
   return (

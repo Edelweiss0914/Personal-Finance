@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends
+import os
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.models.ingestion import IngestionStatus
 from app.schemas.ingestion import NotificationIngest, IngestionEventRead
 from app.services import ingestion_service
+from app.services.notification_parser import parse_notification
 
 router = APIRouter(prefix="/ingestion", tags=["ingestion"])
 
@@ -25,3 +28,49 @@ async def list_notifications(
     db: AsyncSession = Depends(get_db),
 ):
     return await ingestion_service.list_events(db, status)
+
+
+class RawNotification(BaseModel):
+    title: str
+    text: str
+    app_package: str = ""
+    token: str = ""
+
+
+@router.post("/raw", response_model=IngestionEventRead)
+async def ingest_raw_notification(body: RawNotification, db: AsyncSession = Depends(get_db)):
+    """
+    Accept raw Android notification text, parse it, auto-map account, and ingest.
+    If WEBHOOK_TOKEN env var is set, token must match. Empty WEBHOOK_TOKEN = dev mode (skip auth).
+    """
+    webhook_token = os.getenv("WEBHOOK_TOKEN", "")
+    if webhook_token and body.token != webhook_token:
+        raise HTTPException(status_code=401, detail="Invalid webhook token")
+
+    result = parse_notification(body.title, body.text, body.app_package)
+
+    account_id = await ingestion_service.find_account_by_hint(db, result.account_hint)
+
+    data = NotificationIngest(
+        source=result.source,
+        external_key=result.external_key,
+        merchant=result.merchant,
+        amount=result.amount,
+        approved_at=result.approved_at,
+        is_cancel=result.is_cancel,
+        account_id=account_id,
+    )
+
+    event, _ = await ingestion_service.ingest_notification(db, data)
+    return event
+
+
+@router.patch("/notifications/{event_id}/ignore", response_model=IngestionEventRead)
+async def ignore_notification(event_id: int, db: AsyncSession = Depends(get_db)):
+    """Mark an ingestion event as ignored (status=failed, review_note set)."""
+    event = await ingestion_service.update_event_status(
+        db, event_id, ingestion_service.IngestionStatus.failed, "ignored by user"
+    )
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event
