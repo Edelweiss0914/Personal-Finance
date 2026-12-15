@@ -1,6 +1,25 @@
 import { useEffect, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Typography } from 'antd';
-import { PlusCircle } from 'lucide-react';
+import { PlusCircle, Zap } from 'lucide-react';
+
+function getSalaryPeriod(): { start: string; end: string } {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth(); // 0-based
+  const day = now.getDate();
+  // If before the 10th, period started last month's 10th
+  const startMonth = day >= 10 ? month : month - 1;
+  const startYear = startMonth < 0 ? year - 1 : year;
+  const adjStartMonth = ((startMonth % 12) + 12) % 12;
+  const endMonth = adjStartMonth + 1;
+  const endYear = endMonth > 11 ? startYear + 1 : startYear;
+  const adjEndMonth = endMonth % 12;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    start: `${startYear}-${pad(adjStartMonth + 1)}-10`,
+    end:   `${endYear}-${pad(adjEndMonth + 1)}-09`,
+  };
+}
 import { getBudgetPeriods, createBudgetPeriod, getCategories } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
 
@@ -104,9 +123,20 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginBottom: 12 }}>
+        <Button
+          icon={<Zap size={14} />}
+          onClick={() => {
+            const { start, end } = getSalaryPeriod();
+            form.setFieldsValue({ start_date: start, end_date: end });
+            setAllocations([]);
+            setModalOpen(true);
+          }}
+        >
+          이번 급여 기간 자동
+        </Button>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { form.resetFields(); setAllocations([]); setModalOpen(true); }}>
-          예산 기간 추가
+          직접 추가
         </Button>
       </div>
       <Table size="small" loading={loading} dataSource={periods.map(p => ({ ...p, key: p.id }))} columns={columns} pagination={false} />
