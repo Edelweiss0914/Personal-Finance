@@ -1,10 +1,9 @@
 import { ConfigProvider, Spin, Alert } from 'antd';
 import koKR from 'antd/locale/ko_KR';
 import { Dashboard } from './components/Dashboard';
-import { EditPanel } from './components/EditPanel';
+import { ManagePanel } from './components/ManagePanel';
 import { ReviewQueue } from './components/ReviewQueue';
 import { useFinancialData } from './hooks/useFinancialData';
-import type { FinancialState } from './types/finance';
 import './index.css';
 
 const theme = {
@@ -23,7 +22,7 @@ const theme = {
 };
 
 function App() {
-  const { state, setState, loading, error, reload, currentPeriod } = useFinancialData();
+  const { state, loading, error, reload, currentPeriod } = useFinancialData();
 
   if (loading) {
     return (
@@ -49,7 +48,7 @@ function App() {
         )}
         <Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} />
         <ReviewQueue />
-        <EditPanel state={state} onChange={(next: FinancialState) => setState(next)} />
+        <ManagePanel onChanged={reload} />
       </div>
     </ConfigProvider>
   );
