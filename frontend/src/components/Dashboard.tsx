@@ -244,7 +244,7 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     checkItems.push({ key: `unk-pf-${f.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 목적자금: ${f.purpose}`, color: '#d97706' });
   });
   const budgetCategories = new Set(state.budgets.map(b => b.category));
-  state.transactions.filter(t => t.type === 'expense' && t.categoryId != null && !budgetCategories.has(t.category)).forEach(t => {
+  state.transactions.filter(t => t.type === 'expense' && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
     checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(t.amount)} (${fmtDate(t.date)})`, color: '#d97706' });
   });
   state.obligations.filter(o => !o.dueDate).forEach(o => {
