@@ -173,14 +173,15 @@ def _parse_kb(title: str, text: str) -> ParseResult:
       12,000원 입금 홍길동 잔액 1,234,567원
       [title: 출금 1원] [text: 정*현님 12/15 20:33 계좌번호 수취인 오픈뱅킹출금 1 잔액 3,248,153]
     """
-    is_cancel = "취소" in text or "취소" in title
-    is_income = "입금" in title or "입금" in text
+    combined = title + " " + text
+    is_cancel = "취소" in combined
+    is_income = "입금" in combined
 
-    # Amount: try title first (e.g. "출금 1원"), then text
+    # Amount: try title first (e.g. "출금 1원"), then text, then bare number in combined
     amount = _parse_amount(title) or _parse_amount(text)
     # Also handle bare number at end of text if no 원 (e.g. "오픈뱅킹출금 1 잔액 ...")
     if amount is None:
-        m_bare = re.search(r"(?:출금|입금)\s*([\d,]+)\s*잔액", text)
+        m_bare = re.search(r"(?:출금|입금)\s*([\d,]+)\s*잔액", combined)
         if m_bare:
             try:
                 amount = int(m_bare.group(1).replace(",", ""))
@@ -190,7 +191,7 @@ def _parse_kb(title: str, text: str) -> ParseResult:
     merchant: str | None = None
     # KB스타뱅킹 format: "정*현님 날짜 시간 계좌번호 수취인 오픈뱅킹출금 ..."
     # Merchant is the token just before 오픈뱅킹출금/오픈뱅킹입금
-    m_obank = re.search(r"(\S+)\s+(?:오픈뱅킹|전자금융|스마트폰)", text)
+    m_obank = re.search(r"(\S+)\s+(?:오픈뱅킹|전자금융|스마트폰)", combined)
     if m_obank:
         merchant = m_obank.group(1)
     else:
@@ -207,7 +208,7 @@ def _parse_kb(title: str, text: str) -> ParseResult:
 
     # Date from text "12/15 20:33" → MM/DD
     approved_at: datetime | None = None
-    m_date = re.search(r"(\d{2})/(\d{2})\s+(\d{2}):(\d{2})", text)
+    m_date = re.search(r"(\d{2})/(\d{2})\s+(\d{2}):(\d{2})", combined)
     if m_date:
         try:
             now = datetime.now(timezone.utc)
@@ -249,9 +250,10 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
         return _parse_toss(title, text)
 
     # KB Bank
-    if ("kbstar" in pkg or "kbbank" in pkg or "국민은행" in title or "kb국민" in t
-            or "오픈뱅킹" in text or "전자금융" in text or "스마트폰출금" in text or "스마트폰입금" in text
-            or ("잔액" in text and ("출금" in title or "입금" in title))):
+    combined = title + " " + text
+    if ("kbstar" in pkg or "kbbank" in pkg or "국민은행" in combined or "kb국민" in combined.lower()
+            or "오픈뱅킹" in combined or "전자금융" in combined or "스마트폰출금" in combined or "스마트폰입금" in combined
+            or ("잔액" in combined and ("출금" in combined or "입금" in combined))):
         return _parse_kb(title, text)
 
     # Unknown — return skeleton with md5 key so it at least gets stored
