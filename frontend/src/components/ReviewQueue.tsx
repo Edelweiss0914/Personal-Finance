@@ -240,8 +240,6 @@ export function ReviewQueue() {
                 <InputNumber
                   style={{ width: '100%' }}
                   min={1}
-                  formatter={v => v ? Number(v).toLocaleString('ko-KR') : ''}
-                  parser={v => Number(v?.replace(/,/g, '') ?? 0)}
                 />
               </Form.Item>
             </Form>
