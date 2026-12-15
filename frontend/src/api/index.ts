@@ -59,5 +59,13 @@ export const updateObligation = (id: number, body: Partial<{ description: string
   api.patch<ApiObligation>(`/obligations/${id}`, body);
 export const deleteObligation = (id: number) => api.delete(`/obligations/${id}`);
 
+// Budget allocations
+export const addAllocation = (periodId: number, body: { category_id: number; allocated: number; protection_policy?: string }) =>
+  api.post<ApiBudgetPeriod>(`/budget-periods/${periodId}/allocations`, body);
+export const updateAllocation = (allocId: number, body: { allocated?: number; protection_policy?: string }) =>
+  api.patch<unknown>(`/budget-periods/allocations/${allocId}`, body);
+export const deleteAllocation = (allocId: number) =>
+  api.delete(`/budget-periods/allocations/${allocId}`);
+
 // Dashboard
 export const getDashboard = () => api.get<ApiDashboard>('/dashboard');

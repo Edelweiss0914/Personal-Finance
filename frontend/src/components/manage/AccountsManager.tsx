@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, Modal, Select, Table, Tag, Typography } from 'antd';
-import { PlusCircle } from 'lucide-react';
+import { Button, Form, Input, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Info, PlusCircle } from 'lucide-react';
+
+const HELP = '계좌를 먼저 등록해야 거래를 입력할 수 있습니다.\n• 개설일: 실제 개설일 or 잔액 추적 시작일\n• 초기 잔액: 추적 시작 시점의 잔액\n• 카드 계좌: 신용카드 (카드결제 거래에 사용)\n• 비활성화: 삭제 대신 숨김 처리';
 import { getAccounts, createAccount, updateAccount } from '../../api';
 import type { ApiAccount, AccountCreate } from '../../api/types';
 
@@ -78,7 +80,12 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{HELP}</span>}>
+          <span style={{ color: '#6b7280', fontSize: 12, cursor: 'help', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Info size={13} /> 도움말
+          </span>
+        </Tooltip>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={openCreate}>계좌 추가</Button>
       </div>
       <Table size="small" loading={loading} dataSource={accounts.map(a => ({ ...a, key: a.id }))} columns={columns} pagination={false} />

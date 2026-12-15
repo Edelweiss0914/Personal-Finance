@@ -137,6 +137,46 @@ async def record_usage(
     return movement
 
 
+async def add_allocation(
+    db: AsyncSession,
+    period_id: int,
+    category_id: int,
+    allocated: int,
+    protection_policy: str = "spendable",
+) -> BudgetPeriod:
+    alloc = BudgetAllocation(
+        period_id=period_id,
+        category_id=category_id,
+        allocated=allocated,
+        carry_in=0,
+        protection_policy=protection_policy,
+    )
+    db.add(alloc)
+    await db.flush()
+    db.add(BudgetMovement(
+        allocation_id=alloc.id,
+        kind=BudgetMovementKind.allocation,
+        amount=allocated,
+        note="allocation added",
+    ))
+    await db.commit()
+    return await _load_period(db, period_id)
+
+
+async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
+    result = await db.execute(
+        select(BudgetAllocation)
+        .where(BudgetAllocation.id == allocation_id)
+        .options(selectinload(BudgetAllocation.movements))
+    )
+    alloc = result.scalar_one_or_none()
+    if alloc:
+        for m in alloc.movements:
+            await db.delete(m)
+        await db.delete(alloc)
+        await db.commit()
+
+
 async def update_allocation(
     db: AsyncSession,
     allocation_id: int,

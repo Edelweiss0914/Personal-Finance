@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Typography } from 'antd';
-import { PlusCircle } from 'lucide-react';
+import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Info, PlusCircle } from 'lucide-react';
+
+const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개 (카드 없이 직접 지출)\n• 이체: 출금 계좌 → 입금 계좌 (내 계좌 간 이동)\n• 카드결제: 현금 출금 계좌 + 카드 계좌 (청구서 결제 시)';
 import { getTransactions, createTransaction, getAccounts, getCategories } from '../../api';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
 
@@ -92,7 +94,12 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{HELP}</span>}>
+          <span style={{ color: '#6b7280', fontSize: 12, cursor: 'help', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Info size={13} /> 도움말
+          </span>
+        </Tooltip>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { form.resetFields(); setModalOpen(true); }}>
           거래 추가
         </Button>

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
+from pydantic import BaseModel
 from app.schemas.budget import BudgetPeriodCreate, BudgetPeriodRead, AllocationUpdate, BudgetAllocationRead
 from app.services import budget_service
 
@@ -31,6 +32,25 @@ async def close_period(period_id: int, db: AsyncSession = Depends(get_db)):
     if not period:
         raise HTTPException(status_code=404, detail="Period not found")
     return await budget_service.close_period(db, period_id)
+
+
+class AllocationCreate(BaseModel):
+    category_id: int
+    allocated: int
+    protection_policy: str = "spendable"
+
+
+@router.post("/{period_id}/allocations", response_model=BudgetPeriodRead, status_code=201)
+async def add_allocation(period_id: int, data: AllocationCreate, db: AsyncSession = Depends(get_db)):
+    period = await budget_service.get_period(db, period_id)
+    if not period:
+        raise HTTPException(status_code=404, detail="Period not found")
+    return await budget_service.add_allocation(db, period_id, data.category_id, data.allocated, data.protection_policy)
+
+
+@router.delete("/allocations/{allocation_id}", status_code=204)
+async def delete_allocation(allocation_id: int, db: AsyncSession = Depends(get_db)):
+    await budget_service.delete_allocation(db, allocation_id)
 
 
 @router.patch("/allocations/{allocation_id}", response_model=BudgetAllocationRead)

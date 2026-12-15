@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table, Tag, Typography } from 'antd';
-import { PlusCircle } from 'lucide-react';
+import { Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Info, PlusCircle } from 'lucide-react';
+
+const HELP = '목적자금은 계좌 잔액 내에서 별도로 관리하는 가상 봉투입니다.\n• 금액: 해당 목적으로 묶어둔 금액\n• 보호: 체크 시 "미배정 여유" 계산에서 차감됨\n  예) 비상금, 저축 → 보호 체크\n  예) 용돈, 생필품 → 미체크';
 import { getPurposeFunds, createPurposeFund, updatePurposeFund, deletePurposeFund, getAccounts } from '../../api';
 import type { ApiPurposeFund, ApiAccount, PurposeFundCreate } from '../../api/types';
 
@@ -78,7 +80,12 @@ export function PurposeFundsManager({ onChanged }: { onChanged?: () => void }) {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{HELP}</span>}>
+          <span style={{ color: '#6b7280', fontSize: 12, cursor: 'help', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Info size={13} /> 도움말
+          </span>
+        </Tooltip>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={openCreate}>목적자금 추가</Button>
       </div>
       <Table size="small" loading={loading} dataSource={funds.map(f => ({ ...f, key: f.id }))} columns={columns} pagination={false} />
