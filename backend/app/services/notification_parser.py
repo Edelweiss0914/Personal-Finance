@@ -154,7 +154,7 @@ def _parse_kb(title: str, text: str) -> ParseResult:
     amount = _parse_amount(title) or _parse_amount(text)
     # Also handle bare number at end of text if no 원 (e.g. "오픈뱅킹출금 1 잔액 ...")
     if amount is None:
-        m_bare = re.search(r"(?:출금|입금)\s+([\d,]+)\s+잔액", text)
+        m_bare = re.search(r"(?:출금|입금)\s*([\d,]+)\s*잔액", text)
         if m_bare:
             try:
                 amount = int(m_bare.group(1).replace(",", ""))
@@ -164,7 +164,7 @@ def _parse_kb(title: str, text: str) -> ParseResult:
     merchant: str | None = None
     # KB스타뱅킹 format: "정*현님 날짜 시간 계좌번호 수취인 오픈뱅킹출금 ..."
     # Merchant is the token just before 오픈뱅킹출금/오픈뱅킹입금
-    m_obank = re.search(r"(\S+)\s+오픈뱅킹", text)
+    m_obank = re.search(r"(\S+)\s+(?:오픈뱅킹|전자금융)", text)
     if m_obank:
         merchant = m_obank.group(1)
     else:
@@ -222,7 +222,7 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
 
     # KB Bank
     if ("kbstar" in pkg or "kbbank" in pkg or "국민은행" in title or "kb국민" in t
-            or "오픈뱅킹" in text
+            or "오픈뱅킹" in text or "전자금융" in text
             or ("잔액" in text and ("출금" in title or "입금" in title))):
         return _parse_kb(title, text)
 
