@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 
 const HELP = '계좌를 먼저 등록해야 거래를 입력할 수 있습니다.\n• 개설일: 실제 개설일 or 잔액 추적 시작일\n• 초기 잔액: 추적 시작 시점의 잔액\n• 카드 계좌: 신용카드 (카드결제 거래에 사용)\n• 비활성화: 삭제 대신 숨김 처리';
@@ -43,7 +43,7 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
     setSubmitting(true);
     try {
       if (editTarget) {
-        await updateAccount(editTarget.id, { name: values.name, note: values.note });
+        await updateAccount(editTarget.id, { name: values.name, note: values.note, opening_balance: values.opening_balance });
       } else {
         await createAccount(values);
       }
@@ -116,11 +116,11 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
               <Form.Item name="opening_date" label="개설일 (YYYY-MM-DD)" rules={[{ required: true }]}>
                 <Input placeholder="2026-01-01" />
               </Form.Item>
-              <Form.Item name="opening_balance" label="초기 잔액 (원)" initialValue={0}>
-                <Input type="number" />
-              </Form.Item>
             </>
           )}
+          <Form.Item name="opening_balance" label="초기 잔액 (원)" initialValue={0}>
+            <InputNumber style={{ width: '100%' }} />
+          </Form.Item>
           <Form.Item name="note" label="메모">
             <Input />
           </Form.Item>

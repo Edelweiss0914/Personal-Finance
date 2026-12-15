@@ -15,6 +15,7 @@ class AccountUpdate(BaseModel):
     name: str | None = None
     active: bool | None = None
     note: str | None = None
+    opening_balance: int | None = None
 
 
 class AccountRead(BaseModel):

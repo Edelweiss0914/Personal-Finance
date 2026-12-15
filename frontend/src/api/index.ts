@@ -9,7 +9,7 @@ import type {
 // Accounts
 export const getAccounts = () => api.get<ApiAccount[]>('/accounts');
 export const createAccount = (body: AccountCreate) => api.post<ApiAccount>('/accounts', body);
-export const updateAccount = (id: number, body: Partial<{ name: string; active: boolean; note: string }>) =>
+export const updateAccount = (id: number, body: Partial<{ name: string; active: boolean; note: string; opening_balance: number }>) =>
   api.patch<ApiAccount>(`/accounts/${id}`, body);
 
 // Categories
