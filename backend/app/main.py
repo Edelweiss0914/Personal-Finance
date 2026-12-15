@@ -1,9 +1,13 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from app.api.v1.router import router as v1_router
 from app.core.config import settings
+from app.core.auth import verify_api_key
 
 app = FastAPI(title="Personal Finance API", version="0.1.0")
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=verify_api_key)
 
 app.add_middleware(
     CORSMiddleware,
