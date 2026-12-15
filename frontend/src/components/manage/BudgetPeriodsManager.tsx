@@ -66,7 +66,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     try {
       const [ps, cats] = await Promise.all([getBudgetPeriods(), getCategories()]);
       setPeriods(ps);
-      setCategories(cats.filter((c: ApiCategory) => c.kind === 'expense' || c.kind === 'income'));
+      setCategories(cats);
     } finally { setLoading(false); }
   }
 
