@@ -24,6 +24,7 @@ export interface Transaction {
   type: 'income' | 'expense' | 'internal_transfer' | 'card_payment';
   amount: number;
   category: string;
+  categoryId?: number | null;
   accountId: string;
   cardId?: string;
   budgetId?: string;

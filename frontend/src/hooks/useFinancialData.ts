@@ -50,6 +50,7 @@ function mapTransaction(t: ApiTransaction, categoryMap: Map<number, string>): Tr
     type: typeMap[t.kind] ?? 'expense',
     amount: t.amount,
     category: t.category_id !== null ? (categoryMap.get(t.category_id) ?? '미분류') : (t.merchant ?? '미분류'),
+    categoryId: t.category_id,
     accountId: String(primary.account_id),
   };
 }
