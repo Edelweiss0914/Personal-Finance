@@ -25,6 +25,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { FinancialState } from '../types/finance';
+import type { ApiBudgetPeriod } from '../api/types';
 import {
   totalBalance,
   protectedAmount,
@@ -36,12 +37,13 @@ import {
   totalExpense,
   todayExpense,
 } from '../logic/calculations';
-import { PERIOD_START, PERIOD_END } from '../data/synthetic';
 
 const { Title, Text } = Typography;
 
 interface Props {
   state: FinancialState;
+  currentPeriod: ApiBudgetPeriod | null;
+  onReload: () => void;
 }
 
 function fmt(n: number): string {
@@ -62,7 +64,9 @@ function statusTag(status: string): ReactNode {
   return <Tag color={cfg.color}>{cfg.label}</Tag>;
 }
 
-export function Dashboard({ state }: Props) {
+export function Dashboard({ state, currentPeriod, onReload }: Props) {
+  const PERIOD_START = currentPeriod ? new Date(currentPeriod.start_date) : new Date();
+  const PERIOD_END = currentPeriod ? new Date(currentPeriod.end_date) : new Date();
   const B = useMemo(() => totalBalance(state.accounts), [state.accounts]);
   const P = useMemo(() => protectedAmount(state.purposeFunds), [state.purposeFunds]);
   const U = useMemo(() => totalObligations(state.obligations), [state.obligations]);
@@ -257,20 +261,32 @@ export function Dashboard({ state }: Props) {
 
   return (
     <div>
-      {/* Demo banner */}
-      <Alert
-        className="demo-alert"
-        type="error"
-        banner
-        showIcon={false}
-        message="데모 데이터 · 실제 연동 없음 · 합성 데이터 · 재시작 시 초기화"
-        style={{ marginBottom: 24 }}
-      />
+      {/* Period banner */}
+      {!currentPeriod && (
+        <Alert
+          type="warning"
+          showIcon
+          message="활성 예산 기간 없음 — 예산 기간을 등록하면 분류별 소비 현황이 표시됩니다."
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
       {/* Page header */}
-      <Title level={3} style={{ marginBottom: 4 }}>개인 재정 현황</Title>
-      <Text type="secondary" style={{ display: 'block', marginBottom: 2 }}>기준일: {fmtDate(state.referenceDate)}</Text>
-      <Text type="secondary" style={{ display: 'block', marginBottom: 24 }}>기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}</Text>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 24 }}>
+        <div>
+          <Title level={3} style={{ marginBottom: 4 }}>개인 재정 현황</Title>
+          <Text type="secondary" style={{ display: 'block', marginBottom: 2 }}>기준일: {fmtDate(state.referenceDate)}</Text>
+          {currentPeriod && (
+            <Text type="secondary" style={{ display: 'block' }}>기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}</Text>
+          )}
+        </div>
+        <button
+          onClick={onReload}
+          style={{ marginTop: 4, padding: '4px 12px', fontSize: 12, cursor: 'pointer', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff' }}
+        >
+          새로고침
+        </button>
+      </div>
 
       {/* Summary cards */}
       <Row gutter={12} className="summary-cards">

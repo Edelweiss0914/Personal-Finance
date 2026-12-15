@@ -1,10 +1,9 @@
-import { useState } from 'react';
-import { ConfigProvider } from 'antd';
+import { ConfigProvider, Spin, Alert } from 'antd';
 import koKR from 'antd/locale/ko_KR';
 import { Dashboard } from './components/Dashboard';
 import { EditPanel } from './components/EditPanel';
 import { ReviewQueue } from './components/ReviewQueue';
-import { syntheticState } from './data/synthetic';
+import { useFinancialData } from './hooks/useFinancialData';
 import type { FinancialState } from './types/finance';
 import './index.css';
 
@@ -24,13 +23,33 @@ const theme = {
 };
 
 function App() {
-  const [state, setState] = useState<FinancialState>(syntheticState);
+  const { state, setState, loading, error, reload, currentPeriod } = useFinancialData();
+
+  if (loading) {
+    return (
+      <ConfigProvider locale={koKR} theme={theme}>
+        <div className="app-layout" style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
+          <Spin size="large" tip="데이터 로딩 중..." />
+        </div>
+      </ConfigProvider>
+    );
+  }
+
   return (
     <ConfigProvider locale={koKR} theme={theme}>
       <div className="app-layout">
-        <Dashboard state={state} />
+        {error && (
+          <Alert
+            type="warning"
+            showIcon
+            message={`API 연결 실패 — ${error}`}
+            style={{ marginBottom: 16 }}
+            action={<a onClick={reload} style={{ cursor: 'pointer' }}>재시도</a>}
+          />
+        )}
+        <Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} />
         <ReviewQueue />
-        <EditPanel state={state} onChange={setState} />
+        <EditPanel state={state} onChange={(next: FinancialState) => setState(next)} />
       </div>
     </ConfigProvider>
   );

@@ -1,0 +1,63 @@
+import { api } from './client';
+import type {
+  ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod,
+  ApiPurposeFund, ApiObligation, ApiDashboard,
+  AccountCreate, TransactionCreate, PurposeFundCreate,
+  ObligationCreate, CategoryCreate,
+} from './types';
+
+// Accounts
+export const getAccounts = () => api.get<ApiAccount[]>('/accounts');
+export const createAccount = (body: AccountCreate) => api.post<ApiAccount>('/accounts', body);
+export const updateAccount = (id: number, body: Partial<{ name: string; active: boolean; note: string }>) =>
+  api.patch<ApiAccount>(`/accounts/${id}`, body);
+
+// Categories
+export const getCategories = (kind?: string) =>
+  api.get<ApiCategory[]>(kind ? `/categories?kind=${kind}` : '/categories');
+export const createCategory = (body: CategoryCreate) => api.post<ApiCategory>('/categories', body);
+
+// Transactions
+export const getTransactions = (params?: { limit?: number; offset?: number }) => {
+  const q = new URLSearchParams();
+  if (params?.limit) q.set('limit', String(params.limit));
+  if (params?.offset) q.set('offset', String(params.offset));
+  const qs = q.toString();
+  return api.get<ApiTransaction[]>(`/transactions${qs ? '?' + qs : ''}`);
+};
+export const createTransaction = (body: TransactionCreate) =>
+  api.post<ApiTransaction>('/transactions', body);
+
+// Budget periods
+export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budgets');
+export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => {
+  const periods = await getBudgetPeriods();
+  const open = periods.find(p => p.status === 'open');
+  return open ?? (periods.length > 0 ? periods[periods.length - 1] : null);
+};
+export const createBudgetPeriod = (body: {
+  start_date: string;
+  end_date: string;
+  allocations?: { category_id: number; allocated: number; protection_policy?: string }[];
+}) => api.post<ApiBudgetPeriod>('/budgets', body);
+
+// Purpose funds
+export const getPurposeFunds = (account_id?: number) =>
+  api.get<ApiPurposeFund[]>(account_id !== undefined ? `/purpose-funds?account_id=${account_id}` : '/purpose-funds');
+export const createPurposeFund = (body: PurposeFundCreate) =>
+  api.post<ApiPurposeFund>('/purpose-funds', body);
+export const updatePurposeFund = (id: number, body: Partial<{ purpose: string; is_protected: boolean; amount: number; active: boolean }>) =>
+  api.patch<ApiPurposeFund>(`/purpose-funds/${id}`, body);
+export const deletePurposeFund = (id: number) => api.delete(`/purpose-funds/${id}`);
+
+// Obligations
+export const getObligations = (settled = false) =>
+  api.get<ApiObligation[]>(`/obligations?settled=${settled}`);
+export const createObligation = (body: ObligationCreate) =>
+  api.post<ApiObligation>('/obligations', body);
+export const updateObligation = (id: number, body: Partial<{ description: string; remaining_amount: number; due_date: string; settled: boolean }>) =>
+  api.patch<ApiObligation>(`/obligations/${id}`, body);
+export const deleteObligation = (id: number) => api.delete(`/obligations/${id}`);
+
+// Dashboard
+export const getDashboard = () => api.get<ApiDashboard>('/dashboard');

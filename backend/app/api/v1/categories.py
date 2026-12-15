@@ -1,0 +1,38 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from app.core.database import get_db
+from app.models.category import Category
+from app.schemas.category import CategoryCreate, CategoryRead, CategoryUpdate
+
+router = APIRouter(prefix="/categories", tags=["categories"])
+
+
+@router.get("", response_model=list[CategoryRead])
+async def list_categories(kind: str | None = None, db: AsyncSession = Depends(get_db)):
+    q = select(Category).where(Category.active == True)
+    if kind:
+        q = q.where(Category.kind == kind)
+    result = await db.execute(q.order_by(Category.name))
+    return result.scalars().all()
+
+
+@router.post("", response_model=CategoryRead, status_code=201)
+async def create_category(body: CategoryCreate, db: AsyncSession = Depends(get_db)):
+    cat = Category(name=body.name, kind=body.kind)
+    db.add(cat)
+    await db.commit()
+    await db.refresh(cat)
+    return cat
+
+
+@router.patch("/{category_id}", response_model=CategoryRead)
+async def update_category(category_id: int, body: CategoryUpdate, db: AsyncSession = Depends(get_db)):
+    cat = await db.get(Category, category_id)
+    if not cat:
+        raise HTTPException(404, "category not found")
+    for field, val in body.model_dump(exclude_none=True).items():
+        setattr(cat, field, val)
+    await db.commit()
+    await db.refresh(cat)
+    return cat
