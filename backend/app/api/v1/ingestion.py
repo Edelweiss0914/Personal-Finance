@@ -50,6 +50,8 @@ async def ingest_raw_notification(body: RawNotification, db: AsyncSession = Depe
     result = parse_notification(body.title, body.text, body.app_package)
 
     account_id = await ingestion_service.find_account_by_hint(db, result.account_hint)
+    merchant_account_id = await ingestion_service.find_account_by_hint(db, result.merchant or "")
+    is_internal = bool(merchant_account_id and merchant_account_id != account_id)
 
     data = NotificationIngest(
         source=result.source,
@@ -58,6 +60,8 @@ async def ingest_raw_notification(body: RawNotification, db: AsyncSession = Depe
         amount=result.amount,
         approved_at=result.approved_at,
         is_cancel=result.is_cancel,
+        is_income=result.is_income,
+        is_internal_transfer=is_internal,
         account_id=account_id,
         raw_title=body.title,
         raw_text=body.text,

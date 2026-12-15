@@ -10,6 +10,8 @@ class NotificationIngest(BaseModel):
     amount: int | None = None      # KRW positive integer
     approved_at: datetime | None = None
     is_cancel: bool = False
+    is_income: bool = False
+    is_internal_transfer: bool = False
     account_id: int | None = None
     raw_title: str | None = None   # original notification title (for debugging)
     raw_text: str | None = None    # original notification text (for debugging)

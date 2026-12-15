@@ -46,8 +46,15 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
 
     # Auto-process if parseable
     if data.amount and data.account_id and not data.is_cancel:
+        kind = (
+            TransactionKind.internal_transfer if data.is_internal_transfer
+            else TransactionKind.income if data.is_income
+            else TransactionKind.expense
+        )
+        signed = data.amount if data.is_income else -data.amount
+
         tx = Transaction(
-            kind=TransactionKind.expense,
+            kind=kind,
             amount=data.amount,
             occurred_on=(data.approved_at or _now()).date(),
             merchant=data.merchant,
@@ -60,7 +67,7 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
         entry = LedgerEntry(
             transaction_id=tx.id,
             account_id=data.account_id,
-            signed_amount=-data.amount,
+            signed_amount=signed,
         )
         db.add(entry)
 
