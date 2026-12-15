@@ -78,15 +78,15 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
                 cx="50%"
                 cy="50%"
                 outerRadius={110}
-                label={({ name, value }) => `${name} ${fmt(value as number)}`}
+                label={({ name, value }: { name?: string; value?: number }) => `${name ?? ''} ${fmt(Number(value ?? 0))}`}
                 labelLine={false}
               >
                 {pieData.map((_, i) => (
                   <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />
                 ))}
               </Pie>
-              <Tooltip formatter={(v) => fmt(v as number)} />
-              <Legend formatter={(name, entry) => `${name} ${fmt((entry.payload as { value: number }).value)}`} />
+              <Tooltip formatter={(v) => fmt(Number(v ?? 0))} />
+              <Legend formatter={(name: string) => name} />
             </PieChart>
           </ResponsiveContainer>
         )}
@@ -103,7 +103,7 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="month" />
               <YAxis tickFormatter={(v: number) => v.toLocaleString('ko-KR') + '원'} width={90} />
-              <Tooltip formatter={(v) => fmt(v as number)} />
+              <Tooltip formatter={(v) => fmt(Number(v ?? 0))} />
               <Legend />
               <Bar dataKey="수입" fill="#16a34a" />
               <Bar dataKey="지출" fill="#dc2626" />
