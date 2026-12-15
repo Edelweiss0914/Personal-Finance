@@ -11,6 +11,7 @@ class CategoryRead(BaseModel):
     name: str
     kind: str
     active: bool
+    sort_order: int = 0
 
     model_config = {"from_attributes": True}
 

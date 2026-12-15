@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.database import get_db
@@ -8,13 +9,27 @@ from app.schemas.category import CategoryCreate, CategoryRead, CategoryUpdate
 router = APIRouter(prefix="/categories", tags=["categories"])
 
 
+class ReorderItem(BaseModel):
+    id: int
+    sort_order: int
+
+
 @router.get("", response_model=list[CategoryRead])
 async def list_categories(kind: str | None = None, db: AsyncSession = Depends(get_db)):
     q = select(Category).where(Category.active == True)
     if kind:
         q = q.where(Category.kind == kind)
-    result = await db.execute(q.order_by(Category.name))
+    result = await db.execute(q.order_by(Category.sort_order, Category.name))
     return result.scalars().all()
+
+
+@router.post("/reorder", status_code=204)
+async def reorder_categories(items: list[ReorderItem], db: AsyncSession = Depends(get_db)):
+    for item in items:
+        cat = await db.get(Category, item.id)
+        if cat:
+            cat.sort_order = item.sort_order
+    await db.commit()
 
 
 @router.post("", response_model=CategoryRead, status_code=201)

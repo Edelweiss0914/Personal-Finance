@@ -16,6 +16,8 @@ export const updateAccount = (id: number, body: Partial<{ name: string; active: 
 export const getCategories = (kind?: string) =>
   api.get<ApiCategory[]>(kind ? `/categories?kind=${kind}` : '/categories');
 export const createCategory = (body: CategoryCreate) => api.post<ApiCategory>('/categories', body);
+export const reorderCategories = (items: { id: number; sort_order: number }[]) =>
+  api.post<void>('/categories/reorder', items);
 
 // Transactions
 export const getTransactions = (params?: { limit?: number; offset?: number }) => {
