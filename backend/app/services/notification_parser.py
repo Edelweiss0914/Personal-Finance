@@ -145,25 +145,50 @@ def _parse_kb(title: str, text: str) -> ParseResult:
     Formats:
       홍길동 12,000원 출금 잔액 1,234,567원
       12,000원 입금 홍길동 잔액 1,234,567원
+      [title: 출금 1원] [text: 정*현님 12/15 20:33 계좌번호 수취인 오픈뱅킹출금 1 잔액 3,248,153]
     """
-    is_cancel = "취소" in text
-    is_income = "입금" in text
+    is_cancel = "취소" in text or "취소" in title
+    is_income = "입금" in title or "입금" in text
 
-    amount = _parse_amount(text)
+    # Amount: try title first (e.g. "출금 1원"), then text
+    amount = _parse_amount(title) or _parse_amount(text)
+    # Also handle bare number at end of text if no 원 (e.g. "오픈뱅킹출금 1 잔액 ...")
+    if amount is None:
+        m_bare = re.search(r"(?:출금|입금)\s+([\d,]+)\s+잔액", text)
+        if m_bare:
+            try:
+                amount = int(m_bare.group(1).replace(",", ""))
+            except ValueError:
+                pass
 
-    # Merchant: name before or after amount depending on format
     merchant: str | None = None
-    # "홍길동 12,000원 출금 잔액 ..."
-    m1 = re.match(r"^([^\d]+?)\s+[\d,]+원", text)
-    if m1:
-        name = m1.group(1).strip()
-        if name:
-            merchant = name
+    # KB스타뱅킹 format: "정*현님 날짜 시간 계좌번호 수취인 오픈뱅킹출금 ..."
+    # Merchant is the token just before 오픈뱅킹출금/오픈뱅킹입금
+    m_obank = re.search(r"(\S+)\s+오픈뱅킹", text)
+    if m_obank:
+        merchant = m_obank.group(1)
     else:
-        # "12,000원 입금 홍길동 잔액 ..."
-        m2 = re.search(r"[\d,]+원\s+(?:입금|출금)\s+([^\s]+)", text)
-        if m2:
-            merchant = m2.group(1)
+        # Classic format: "홍길동 12,000원 출금 ..."
+        m1 = re.match(r"^([^\d]+?)\s+[\d,]+원", text)
+        if m1:
+            name = m1.group(1).strip()
+            if name:
+                merchant = name
+        else:
+            m2 = re.search(r"[\d,]+원\s+(?:입금|출금)\s+([^\s]+)", text)
+            if m2:
+                merchant = m2.group(1)
+
+    # Date from text "12/15 20:33" → MM/DD
+    approved_at: datetime | None = None
+    m_date = re.search(r"(\d{2})/(\d{2})\s+(\d{2}):(\d{2})", text)
+    if m_date:
+        try:
+            now = datetime.now(timezone.utc)
+            approved_at = datetime(now.year, int(m_date.group(1)), int(m_date.group(2)),
+                                   int(m_date.group(3)), int(m_date.group(4)), tzinfo=timezone.utc)
+        except ValueError:
+            pass
 
     external_key = _md5_key(title, text)
 
@@ -175,7 +200,7 @@ def _parse_kb(title: str, text: str) -> ParseResult:
         is_income=is_income,
         is_cancel=is_cancel,
         account_hint="국민",
-        approved_at=None,
+        approved_at=approved_at,
     )
 
 
@@ -196,7 +221,9 @@ def parse_notification(title: str, text: str, app_package: str = "") -> ParseRes
         return _parse_toss(title, text)
 
     # KB Bank
-    if "kbstar" in pkg or "kbbank" in pkg or "국민은행" in title or "kb국민" in t:
+    if ("kbstar" in pkg or "kbbank" in pkg or "국민은행" in title or "kb국민" in t
+            or "오픈뱅킹" in text
+            or ("잔액" in text and ("출금" in title or "입금" in title))):
         return _parse_kb(title, text)
 
     # Unknown — return skeleton with md5 key so it at least gets stored
