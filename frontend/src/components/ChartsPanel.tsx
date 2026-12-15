@@ -19,26 +19,21 @@ interface Props {
 }
 
 export function ChartsPanel({ state, currentPeriod }: Props) {
-  const categoryMap = useMemo(() => {
-    const m = new Map<number, string>();
-    if (currentPeriod) {
-      currentPeriod.allocations.forEach((alloc, i) => {
-        const budget = state.budgets[i];
-        if (budget) m.set(alloc.category_id, budget.category);
-      });
-    }
-    return m;
-  }, [currentPeriod, state.budgets]);
-
   const pieData = useMemo(() => {
     if (!currentPeriod) return [];
-    return currentPeriod.allocations
-      .filter(a => a.recognized_expense > 0)
-      .map(a => ({
-        name: categoryMap.get(a.category_id) ?? `카테고리 #${a.category_id}`,
-        value: a.recognized_expense,
-      }));
-  }, [currentPeriod, categoryMap]);
+    const start = new Date(currentPeriod.start_date);
+    const end = new Date(currentPeriod.end_date);
+    const catMap = new Map<string, number>();
+    state.transactions.forEach(t => {
+      if (t.type !== 'expense' && t.type !== 'card_payment') return;
+      if (t.date < start || t.date > end) return;
+      const cat = t.category || '미분류';
+      catMap.set(cat, (catMap.get(cat) ?? 0) + t.amount);
+    });
+    return Array.from(catMap.entries())
+      .filter(([, v]) => v > 0)
+      .map(([name, value]) => ({ name, value }));
+  }, [currentPeriod, state.transactions]);
 
   const barData = useMemo(() => {
     const monthMap = new Map<string, { income: number; expense: number }>();
@@ -66,8 +61,10 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
       {/* Section A */}
       <div>
         <Title level={5} style={{ marginBottom: 16 }}>카테고리별 지출</Title>
-        {!currentPeriod || pieData.length === 0 ? (
+        {!currentPeriod ? (
           <span style={{ color: '#6b7280' }}>진행 중인 예산 기간 없음</span>
+        ) : pieData.length === 0 ? (
+          <span style={{ color: '#6b7280' }}>지출 내역 없음 (인식된 지출 0원)</span>
         ) : (
           <ResponsiveContainer width="100%" height={320}>
             <PieChart>
