@@ -274,7 +274,7 @@ export function Dashboard({ state }: Props) {
 
       {/* Summary cards */}
       <Row gutter={12} className="summary-cards">
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card size="small" style={{ height: '100%' }}>
             <Statistic
               title={<span><Landmark size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />계좌 잔액 합계</span>}
@@ -285,7 +285,7 @@ export function Dashboard({ state }: Props) {
             <Text type="secondary" style={{ fontSize: 12 }}>목적자금 중복 없음</Text>
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card size="small" style={{ height: '100%' }}>
             <Statistic
               title={<span><Shield size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />보호 자금 (P)</span>}
@@ -296,7 +296,7 @@ export function Dashboard({ state }: Props) {
             <Text type="secondary" style={{ fontSize: 12 }}>저축·비상금</Text>
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card size="small" style={{ height: '100%' }}>
             <Statistic
               title={<span><CreditCard size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미결제·예정 의무 (U)</span>}
@@ -307,7 +307,7 @@ export function Dashboard({ state }: Props) {
             <Text type="secondary" style={{ fontSize: 12 }}>카드대금 포함</Text>
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card
             size="small"
             className="card-highlight"
@@ -355,6 +355,7 @@ export function Dashboard({ state }: Props) {
           size="small"
           showHeader={false}
           pagination={false}
+          scroll={{ x: 'max-content' }}
           dataSource={[
             {
               key: 'income',
@@ -384,6 +385,7 @@ export function Dashboard({ state }: Props) {
         <Table
           size="small"
           pagination={false}
+          scroll={{ x: 'max-content' }}
           dataSource={accountRows}
           columns={accountColumns}
           rowClassName={row => {
@@ -402,6 +404,7 @@ export function Dashboard({ state }: Props) {
           <Table
             size="small"
             pagination={false}
+          scroll={{ x: 'max-content' }}
             dataSource={obligationData}
             columns={obligationColumns}
           />
@@ -413,6 +416,7 @@ export function Dashboard({ state }: Props) {
         <Table
           size="small"
           pagination={false}
+          scroll={{ x: 'max-content' }}
           dataSource={budgetData}
           columns={budgetColumns}
           rowClassName={row => row.overrun > 0 ? 'overrun-row' : ''}
@@ -425,6 +429,7 @@ export function Dashboard({ state }: Props) {
           size="small"
           showHeader={false}
           pagination={false}
+          scroll={{ x: 'max-content' }}
           dataSource={calcData}
           columns={calcColumns}
           rowClassName={row => row.key === 'free' ? 'calc-result' : ''}

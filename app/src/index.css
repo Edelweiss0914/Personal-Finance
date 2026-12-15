@@ -42,3 +42,22 @@ body {
 /* Korean typography */
 .ant-statistic-content-value { font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .ant-typography { letter-spacing: -0.01em; }
+
+/* ── Responsive ─────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+  #root { padding: 16px 12px 48px; }
+
+  /* Stat card value smaller on mobile */
+  .ant-statistic-content-value { font-size: 18px !important; }
+
+  /* Ant Design Card body padding */
+  .ant-card-body { padding: 16px !important; }
+
+  /* Page title */
+  h1.ant-typography, .ant-typography h1 { font-size: 22px !important; }
+}
+
+@media (max-width: 480px) {
+  #root { padding: 12px 8px 40px; }
+  .summary-cards .ant-col { margin-bottom: 8px; }
+}
