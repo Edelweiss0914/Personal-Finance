@@ -27,8 +27,8 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
     if existing is not None:
         return existing, False
 
-    # Build sanitized payload (no raw card numbers — only structured fields)
-    sanitized = f"source={data.source} merchant={data.merchant} amount={data.amount} key={data.external_key}"
+    # Build sanitized payload
+    sanitized = f"title={data.raw_title!r} text={data.raw_text!r} source={data.source} merchant={data.merchant} amount={data.amount}"
 
     event = IngestionEvent(
         source=data.source,

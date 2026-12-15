@@ -10,9 +10,9 @@ class NotificationIngest(BaseModel):
     amount: int | None = None      # KRW positive integer
     approved_at: datetime | None = None
     is_cancel: bool = False
-    # raw_payload intentionally NOT accepted from client — server constructs it
-    # account_id: if provided, auto-create transaction on this account
     account_id: int | None = None
+    raw_title: str | None = None   # original notification title (for debugging)
+    raw_text: str | None = None    # original notification text (for debugging)
 
 
 class IngestionEventRead(BaseModel):
@@ -26,5 +26,6 @@ class IngestionEventRead(BaseModel):
     status: IngestionStatus
     created_transaction_id: int | None
     review_note: str | None
+    raw_payload: str | None
     received_at: datetime
     model_config = {"from_attributes": True}

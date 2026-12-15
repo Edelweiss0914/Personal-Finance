@@ -59,6 +59,8 @@ async def ingest_raw_notification(body: RawNotification, db: AsyncSession = Depe
         approved_at=result.approved_at,
         is_cancel=result.is_cancel,
         account_id=account_id,
+        raw_title=body.title,
+        raw_text=body.text,
     )
 
     event, _ = await ingestion_service.ingest_notification(db, data)
