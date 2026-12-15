@@ -7,6 +7,8 @@ from app.api.v1 import cards
 from app.api.v1 import subscriptions
 from app.api.v1 import purchase_goals
 from app.api.v1 import dashboard
+from app.api.v1 import ingestion
+from app.api.v1 import export
 
 router = APIRouter()
 router.include_router(health.router, tags=["health"])
@@ -17,3 +19,5 @@ router.include_router(budgets.router)
 router.include_router(cards.router)
 router.include_router(subscriptions.router)
 router.include_router(purchase_goals.router)
+router.include_router(ingestion.router)
+router.include_router(export.router)

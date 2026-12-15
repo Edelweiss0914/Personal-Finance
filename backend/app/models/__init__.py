@@ -5,3 +5,4 @@ from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, Bu
 from app.models.card import Card, CardStatement, CardStatementItem, StatementStatus  # noqa: F401
 from app.models.subscription import Subscription  # noqa: F401
 from app.models.purchase import PurchaseGoal, PurchaseGoalStatus  # noqa: F401
+from app.models.ingestion import IngestionEvent, IngestionStatus  # noqa: F401
