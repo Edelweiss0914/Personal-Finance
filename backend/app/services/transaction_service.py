@@ -91,3 +91,13 @@ async def update_transaction(db: AsyncSession, tx: Transaction, data: Transactio
         setattr(tx, field, value)
     await db.commit()
     return await _load_tx(db, tx.id)
+
+
+async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
+    tx = await _load_tx(db, tx_id)
+    if not tx:
+        return
+    for entry in tx.ledger_entries:
+        await db.delete(entry)
+    await db.delete(tx)
+    await db.commit()

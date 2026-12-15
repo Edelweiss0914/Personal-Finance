@@ -25,6 +25,11 @@ async def update_transaction(tx_id: int, data: TransactionUpdate, db: AsyncSessi
     return await transaction_service.update_transaction(db, tx, data)
 
 
+@router.delete("/transactions/{tx_id}", status_code=204)
+async def delete_transaction(tx_id: int, db: AsyncSession = Depends(get_db)):
+    await transaction_service.delete_transaction(db, tx_id)
+
+
 @router.post("/transfers", response_model=TransactionRead, status_code=201)
 async def create_transfer(data: TransferCreate, db: AsyncSession = Depends(get_db)):
     return await transaction_service.create_transfer(db, data)

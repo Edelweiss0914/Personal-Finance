@@ -29,6 +29,9 @@ export const getTransactions = (params?: { limit?: number; offset?: number }) =>
 };
 export const createTransaction = (body: TransactionCreate) =>
   api.post<ApiTransaction>('/transactions', body);
+export const updateTransaction = (id: number, body: { merchant?: string; memo?: string; category_id?: number }) =>
+  api.patch<ApiTransaction>(`/transactions/${id}`, body);
+export const deleteTransaction = (id: number) => api.delete(`/transactions/${id}`);
 
 // Budget periods
 export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');

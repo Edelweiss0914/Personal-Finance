@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
-
-const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개 (카드 없이 직접 지출)\n• 이체: 출금 계좌 → 입금 계좌 (내 계좌 간 이동)\n• 카드결제: 현금 출금 계좌 + 카드 계좌 (청구서 결제 시)';
-import { getTransactions, createTransaction, getAccounts, getCategories } from '../../api';
+import { getTransactions, createTransaction, updateTransaction, deleteTransaction, getAccounts, getCategories } from '../../api';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
 
 const { Text } = Typography;
@@ -11,21 +9,25 @@ const { Text } = Typography;
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
 
 const KIND_LABELS: Record<string, { label: string; color: string }> = {
-  income:            { label: '수입',   color: 'green'  },
-  expense:           { label: '지출',   color: 'red'    },
-  internal_transfer: { label: '이체',   color: 'blue'   },
+  income:            { label: '수입',    color: 'green'  },
+  expense:           { label: '지출',    color: 'red'    },
+  internal_transfer: { label: '이체',    color: 'blue'   },
   card_payment:      { label: '카드결제', color: 'purple' },
 };
+
+const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드결제: 현금 출금 계좌 + 카드 계좌\n편집: 가맹점·메모·카테고리만 수정 가능';
 
 export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [transactions, setTransactions] = useState<ApiTransaction[]>([]);
   const [accounts, setAccounts] = useState<ApiAccount[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
   const [loading, setLoading] = useState(true);
-  const [modalOpen, setModalOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<ApiTransaction | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [form] = Form.useForm<TransactionCreate>();
-  const kind = Form.useWatch('kind', form);
+  const [createForm] = Form.useForm<TransactionCreate>();
+  const [editForm] = Form.useForm<{ merchant: string; memo: string; category_id: number }>();
+  const kind = Form.useWatch('kind', createForm);
 
   async function load() {
     setLoading(true);
@@ -38,28 +40,59 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       setTransactions(txs);
       setAccounts(accs.filter((a: ApiAccount) => a.active));
       setCategories(cats);
-    } finally {
-      setLoading(false);
-    }
+    } finally { setLoading(false); }
   }
 
   useEffect(() => { load(); }, []);
 
-  async function handleSubmit(values: TransactionCreate) {
+  async function handleCreate(values: TransactionCreate) {
     setSubmitting(true);
     try {
       await createTransaction(values);
-      setModalOpen(false);
-      form.resetFields();
+      setCreateOpen(false);
+      createForm.resetFields();
       await load();
       onChanged?.();
-    } finally {
-      setSubmitting(false);
-    }
+    } finally { setSubmitting(false); }
+  }
+
+  async function handleEdit(values: { merchant: string; memo: string; category_id: number }) {
+    if (!editTarget) return;
+    setSubmitting(true);
+    try {
+      await updateTransaction(editTarget.id, {
+        merchant: values.merchant || undefined,
+        memo: values.memo || undefined,
+        category_id: values.category_id || undefined,
+      });
+      setEditTarget(null);
+      editForm.resetFields();
+      await load();
+      onChanged?.();
+    } finally { setSubmitting(false); }
+  }
+
+  async function handleDelete(id: number) {
+    await deleteTransaction(id);
+    await load();
+    onChanged?.();
+  }
+
+  function openEdit(tx: ApiTransaction) {
+    setEditTarget(tx);
+    editForm.setFieldsValue({
+      merchant: tx.merchant ?? '',
+      memo: tx.memo ?? '',
+      category_id: tx.category_id ?? undefined,
+    });
   }
 
   const categoryMap = new Map(categories.map(c => [c.id, c.name]));
   const accountMap = new Map(accounts.map(a => [a.id, a.name]));
+
+  const needsAccount = kind === 'income' || kind === 'expense';
+  const needsFromTo = kind === 'internal_transfer';
+  const needsCard = kind === 'card_payment';
 
   const columns = [
     { title: '날짜', dataIndex: 'occurred_on', key: 'occurred_on', width: 100 },
@@ -80,17 +113,31 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     },
     {
       title: '계좌', dataIndex: 'ledger_entries', key: 'account',
-      render: (entries: { account_id: number }[]) => entries[0] ? (accountMap.get(entries[0].account_id) ?? `#${entries[0].account_id}`) : '-',
+      render: (entries: { account_id: number }[]) =>
+        entries[0] ? (accountMap.get(entries[0].account_id) ?? `#${entries[0].account_id}`) : '-',
     },
     {
       title: '가맹점', dataIndex: 'merchant', key: 'merchant',
       render: (v: string | null) => v ?? <Text type="secondary">-</Text>,
     },
+    {
+      title: '', key: 'actions',
+      render: (_: unknown, record: ApiTransaction) => (
+        <span style={{ display: 'flex', gap: 8 }}>
+          <Button size="small" onClick={() => openEdit(record)}>편집</Button>
+          <Popconfirm
+            title="거래를 삭제하시겠습니까? 잔액에 반영됩니다."
+            onConfirm={() => handleDelete(record.id)}
+            okText="삭제"
+            cancelText="취소"
+            okButtonProps={{ danger: true }}
+          >
+            <Button size="small" danger>삭제</Button>
+          </Popconfirm>
+        </span>
+      ),
+    },
   ];
-
-  const needsAccount = kind === 'income' || kind === 'expense';
-  const needsFromTo = kind === 'internal_transfer';
-  const needsCard = kind === 'card_payment';
 
   return (
     <div>
@@ -100,7 +147,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             <Info size={13} /> 도움말
           </span>
         </Tooltip>
-        <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { form.resetFields(); setModalOpen(true); }}>
+        <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { createForm.resetFields(); setCreateOpen(true); }}>
           거래 추가
         </Button>
       </div>
@@ -114,16 +161,9 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         scroll={{ x: 'max-content' }}
       />
 
-      <Modal
-        open={modalOpen}
-        title="거래 추가"
-        onCancel={() => setModalOpen(false)}
-        onOk={() => form.submit()}
-        okText="추가"
-        cancelText="취소"
-        confirmLoading={submitting}
-      >
-        <Form form={form} layout="vertical" onFinish={handleSubmit}>
+      {/* Create modal */}
+      <Modal open={createOpen} title="거래 추가" onCancel={() => setCreateOpen(false)} onOk={() => createForm.submit()} okText="추가" cancelText="취소" confirmLoading={submitting}>
+        <Form form={createForm} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="kind" label="종류" rules={[{ required: true }]}>
             <Select placeholder="선택">
               <Select.Option value="income">수입</Select.Option>
@@ -148,28 +188,20 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
           {needsFromTo && (
             <>
               <Form.Item name="from_account_id" label="출금 계좌" rules={[{ required: true }]}>
-                <Select placeholder="출금 계좌">
-                  {accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
-                </Select>
+                <Select>{accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}</Select>
               </Form.Item>
               <Form.Item name="to_account_id" label="입금 계좌" rules={[{ required: true }]}>
-                <Select placeholder="입금 계좌">
-                  {accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
-                </Select>
+                <Select>{accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}</Select>
               </Form.Item>
             </>
           )}
           {needsCard && (
             <>
               <Form.Item name="from_account_id" label="출금 계좌 (현금)" rules={[{ required: true }]}>
-                <Select placeholder="현금 계좌">
-                  {accounts.filter(a => a.kind !== 'card').map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
-                </Select>
+                <Select>{accounts.filter(a => a.kind !== 'card').map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}</Select>
               </Form.Item>
               <Form.Item name="card_account_id" label="카드 계좌" rules={[{ required: true }]}>
-                <Select placeholder="카드 계좌">
-                  {accounts.filter(a => a.kind === 'card').map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
-                </Select>
+                <Select>{accounts.filter(a => a.kind === 'card').map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}</Select>
               </Form.Item>
             </>
           )}
@@ -180,6 +212,23 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
           </Form.Item>
           <Form.Item name="merchant" label="가맹점">
             <Input placeholder="스타벅스" />
+          </Form.Item>
+          <Form.Item name="memo" label="메모">
+            <Input />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Edit modal */}
+      <Modal open={editTarget !== null} title="거래 편집" onCancel={() => setEditTarget(null)} onOk={() => editForm.submit()} okText="저장" cancelText="취소" confirmLoading={submitting}>
+        <Form form={editForm} layout="vertical" onFinish={handleEdit}>
+          <Form.Item name="category_id" label="카테고리">
+            <Select allowClear placeholder="선택">
+              {categories.map(c => <Select.Option key={c.id} value={c.id}>{c.name}</Select.Option>)}
+            </Select>
+          </Form.Item>
+          <Form.Item name="merchant" label="가맹점">
+            <Input />
           </Form.Item>
           <Form.Item name="memo" label="메모">
             <Input />
