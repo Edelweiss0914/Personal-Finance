@@ -8,8 +8,9 @@ const { Text } = Typography;
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
 
 const STATUS_MAP: Record<string, { label: string; color: string }> = {
-  open:   { label: '진행중', color: 'green'  },
-  closed: { label: '종료',   color: 'default' },
+  open:    { label: '진행중', color: 'green'   },
+  pending: { label: '대기',   color: 'blue'    },
+  closed:  { label: '종료',   color: 'default' },
 };
 
 const POLICY_LABELS: Record<string, string> = {

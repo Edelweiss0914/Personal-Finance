@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -13,18 +13,20 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPeriod:
-    # Auto-close any currently open periods
-    open_result = await db.execute(
-        select(BudgetPeriod).where(BudgetPeriod.status == BudgetPeriodStatus.open)
-    )
-    for open_period in open_result.scalars().all():
-        open_period.status = BudgetPeriodStatus.closed
+def _compute_status(start_date: date, end_date: date) -> BudgetPeriodStatus:
+    today = date.today()
+    if start_date <= today <= end_date:
+        return BudgetPeriodStatus.open
+    if start_date > today:
+        return BudgetPeriodStatus.pending
+    return BudgetPeriodStatus.closed
 
+
+async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPeriod:
     period = BudgetPeriod(
         start_date=data.start_date,
         end_date=data.end_date,
-        status=BudgetPeriodStatus.open,
+        status=_compute_status(data.start_date, data.end_date),
         created_at=_now(),
     )
     db.add(period)
@@ -80,9 +82,17 @@ async def list_periods(db: AsyncSession) -> list[BudgetPeriod]:
             selectinload(BudgetPeriod.allocations)
             .selectinload(BudgetAllocation.movements)
         )
-        .order_by(BudgetPeriod.status.desc(), BudgetPeriod.start_date.desc())
+        .order_by(BudgetPeriod.start_date.desc())
     )
-    return list(result.scalars().all())
+    periods = list(result.scalars().all())
+    # Recompute status from dates
+    for p in periods:
+        p.status = _compute_status(p.start_date, p.end_date)
+    # Sort: open first, then pending, then closed; within each group start_date desc
+    _order = {BudgetPeriodStatus.open: 0, BudgetPeriodStatus.pending: 1, BudgetPeriodStatus.closed: 2}
+    periods.sort(key=lambda p: p.start_date, reverse=True)       # secondary: start_date desc (stable)
+    periods.sort(key=lambda p: _order[p.status])                  # primary: status group
+    return periods
 
 
 async def get_period(db: AsyncSession, period_id: int) -> BudgetPeriod | None:

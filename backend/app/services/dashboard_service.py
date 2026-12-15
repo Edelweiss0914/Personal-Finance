@@ -4,7 +4,7 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
 from app.models.account import Account
 from app.models.transaction import Transaction, TransactionKind
-from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetPeriodStatus
+from app.models.budget import BudgetPeriod, BudgetAllocation
 from app.models.subscription import Subscription
 from app.models.purchase import PurchaseGoal, PurchaseGoalStatus
 from app.schemas.dashboard import DashboardResponse, AccountSummary, PeriodSummary
@@ -27,7 +27,6 @@ async def get_dashboard(db: AsyncSession) -> DashboardResponse:
     # Current open period
     period_result = await db.execute(
         select(BudgetPeriod)
-        .where(BudgetPeriod.status == BudgetPeriodStatus.open)
         .where(BudgetPeriod.start_date <= today)
         .where(BudgetPeriod.end_date >= today)
         .options(

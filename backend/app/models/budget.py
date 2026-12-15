@@ -8,6 +8,7 @@ from app.core.database import Base
 class BudgetPeriodStatus(str, enum.Enum):
     open = "open"
     closed = "closed"
+    pending = "pending"
 
 
 class ProtectionPolicy(str, enum.Enum):
