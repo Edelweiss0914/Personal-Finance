@@ -1,8 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from pydantic import BaseModel
-from app.schemas.budget import BudgetPeriodCreate, BudgetPeriodRead, AllocationUpdate, BudgetAllocationRead
+from app.schemas.budget import (
+    BudgetPeriodCreate, BudgetPeriodRead, AllocationUpdate, BudgetAllocationRead,
+    RolloverRequest, RolloverResult,
+)
 from app.services import budget_service
 
 router = APIRouter(prefix="/budget-periods", tags=["budgets"])
@@ -44,9 +47,24 @@ async def close_period(period_id: int, db: AsyncSession = Depends(get_db)):
     return await _guard(budget_service.close_period(db, period_id))
 
 
+@router.post("/{period_id}/rollover", response_model=RolloverResult, status_code=201)
+async def rollover_period(
+    period_id: int, data: RolloverRequest, response: Response, db: AsyncSession = Depends(get_db),
+):
+    """Close a finished salary period and create the next one with its carry-over in one save."""
+    source, nxt, replayed = await _guard(budget_service.rollover_period(db, period_id, data))
+    if replayed:
+        response.status_code = 200
+    return RolloverResult(
+        source_period=BudgetPeriodRead.model_validate(source),
+        next_period=BudgetPeriodRead.model_validate(nxt),
+        replayed=replayed,
+    )
+
+
 @router.delete("/{period_id}", status_code=204)
 async def delete_period(period_id: int, db: AsyncSession = Depends(get_db)):
-    await budget_service.delete_period(db, period_id)
+    await _guard(budget_service.delete_period(db, period_id))
 
 
 class AllocationCreate(BaseModel):

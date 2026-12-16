@@ -27,6 +27,9 @@ class BudgetMovementKind(str, enum.Enum):
 
 class BudgetPeriod(Base):
     __tablename__ = "budget_periods"
+    __table_args__ = (
+        UniqueConstraint("rollover_source_id", name="uq_budget_period_rollover_source"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -35,6 +38,14 @@ class BudgetPeriod(Base):
         SAEnum(BudgetPeriodStatus), default=BudgetPeriodStatus.open
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # M3: set only on a period created by the confirmed close-and-roll-over flow; points at the
+    # period it was rolled over from. NULL for every older/manual period (nothing is inferred).
+    # Unique: one source period can have at most one confirmed next period.
+    rollover_source_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("budget_periods.id", name="fk_budget_period_rollover_source"),
+        nullable=True,
+    )
 
     allocations: Mapped[list["BudgetAllocation"]] = relationship(
         "BudgetAllocation", back_populates="period"

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TodayInput } from '../TodayInput';
-import { Button, Checkbox, Form, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Checkbox, Form, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
-import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation } from '../../api';
+import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation, rolloverBudgetPeriod } from '../../api';
+import { ApiError } from '../../api/client';
 import type { ApiBudgetPeriod, ApiCategory } from '../../api/types';
 
 const { Text } = Typography;
@@ -46,6 +47,38 @@ function getSalaryPeriod(): { start: string; end: string } {
   };
 }
 
+interface RollRow {
+  category_id: number;
+  allocated: number;
+  protection_policy: string;
+  carry: number;      // 서버가 확정 때 계산할 받은 이월액(미리보기)
+  locked: boolean;    // 이월할 잔액이 있어 빼거나 정책을 바꿀 수 없는 분류
+}
+
+function addDays(iso: string, n: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+/** 급여 주기: 10일 ~ 다음 달 9일. start는 YYYY-MM-DD. */
+function cycleEnd(start: string): string {
+  const y = Number(start.slice(0, 4));
+  const m = Number(start.slice(5, 7));
+  const ny = m === 12 ? y + 1 : y;
+  const nm = m === 12 ? 1 : m + 1;
+  return `${ny}-${String(nm).padStart(2, '0')}-09`;
+}
+function errorDetail(e: unknown): string {
+  if (e instanceof ApiError) {
+    try {
+      const d = JSON.parse(e.message)?.detail;
+      if (typeof d === 'string') return d;
+    } catch { /* 본문이 JSON이 아니면 그대로 */ }
+  }
+  return e instanceof Error ? e.message : '저장하지 못했습니다.';
+}
+const isLinked = (p: ApiBudgetPeriod) => !!(p.rollover_source_id || p.rollover_next_period_id);
+
 export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) {
   const [periods, setPeriods] = useState<ApiBudgetPeriod[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
@@ -56,19 +89,32 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   const [allocations, setAllocations] = useState<AllocationInput[]>([]);
   const [showAllocations, setShowAllocations] = useState(false);
   const [form] = Form.useForm<{ start_date: string; end_date: string }>();
+  // 마감하고 다음 급여 예산 만들기
+  const [rollSource, setRollSource] = useState<ApiBudgetPeriod | null>(null);
+  const [rollRows, setRollRows] = useState<RollRow[]>([]);
+  const [rollError, setRollError] = useState<string | null>(null);
+  const [rollSubmitting, setRollSubmitting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const loadSeq = useRef(0);
 
   // allocation editing state inside detail modal
   const [editAlloc, setEditAlloc] = useState<{ id: number; allocated: number; protection_policy: string } | null>(null);
   const [addAllocOpen, setAddAllocOpen] = useState(false);
   const [addAllocForm] = Form.useForm<AllocationInput>();
 
-  async function load() {
+  /** 목록을 다시 읽는다. 실패해도 던지지 않고 false를 돌려준다(저장 결과와 분리해 알리기 위함). */
+  async function load(): Promise<boolean> {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const [ps, cats] = await Promise.all([getBudgetPeriods(), getCategories()]);
+      if (seq !== loadSeq.current) return true;   // 더 새 요청이 있으면 오래된 응답은 버린다
       setPeriods(ps);
       setCategories(cats);
-    } finally { setLoading(false); }
+      return true;
+    } catch {
+      return false;
+    } finally { if (seq === loadSeq.current) setLoading(false); }
   }
 
   useEffect(() => { load(); }, []);
@@ -91,6 +137,46 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       protection_policy: a.protection_policy,
     })));
     setShowAllocations(true);
+  }
+
+  function openRollover(src: ApiBudgetPeriod) {
+    setRollRows(src.allocations.map(a => {
+      const carry = a.protection_policy === 'carryover' && a.remaining > 0 ? a.remaining : 0;
+      return { category_id: a.category_id, allocated: a.allocated, protection_policy: a.protection_policy, carry, locked: carry > 0 };
+    }));
+    setRollError(null);
+    setRollSource(src);
+  }
+  function updateRoll(idx: number, patch: Partial<RollRow>) {
+    setRollRows(rows => rows.map((r, i) => i === idx ? { ...r, ...patch } : r));
+  }
+
+  async function handleRollover() {
+    if (!rollSource) return;
+    const start = addDays(rollSource.end_date, 1);
+    setRollSubmitting(true);
+    setRollError(null);
+    try {
+      await rolloverBudgetPeriod(rollSource.id, {
+        start_date: start,
+        end_date: cycleEnd(start),
+        allocations: rollRows.map(r => ({
+          category_id: r.category_id, allocated: r.allocated,
+          protection_policy: r.protection_policy, expected_carry_in: r.carry,
+        })),
+      });
+    } catch (e) {
+      // 저장 실패: 입력을 그대로 두고 사유를 보여준다. 목록·알림은 갱신하지 않는다.
+      setRollError(errorDetail(e));
+      setRollSubmitting(false);
+      return;
+    }
+    setRollSubmitting(false);
+    setRollSource(null);
+    setNotice(null);
+    // 저장은 끝났다. 새로 읽기 실패는 별도로 알리고 저장을 다시 보내지 않는다.
+    if (!(await load())) setNotice('저장은 완료되었지만 목록을 새로 읽지 못했습니다. 화면을 새로고침해 확인하세요. 저장을 다시 보내지는 않았습니다.');
+    onChanged?.();
   }
 
   function addRow() { setAllocations(prev => [...prev, { category_id: 0, allocated: 0, protection_policy: 'spendable' }]); }
@@ -172,6 +258,20 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     },
     { title: '배분 수', dataIndex: 'allocations', key: 'alloc_count', render: (a: unknown[]) => `${a.length}개` },
     {
+      title: '이월 연결', key: 'rollover',
+      render: (_: unknown, record: ApiBudgetPeriod) => (
+        <span style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+          {record.rollover_next_period_id ? <Tag color="blue">다음 기간 연결됨</Tag> : null}
+          {record.rollover_source_id ? <Tag color="purple">이월 받음</Tag> : null}
+          {record.rollover_eligible ? (
+            <Button size="small" type="primary" onClick={() => openRollover(record)}>마감하고 다음 급여 예산 만들기</Button>
+          ) : (!isLinked(record) && record.status === 'closed' && record.rollover_reason) ? (
+            <Text type="secondary" style={{ fontSize: 12 }}>{record.rollover_reason}</Text>
+          ) : null}
+        </span>
+      ),
+    },
+    {
       title: '', key: 'detail',
       render: (_: unknown, record: ApiBudgetPeriod) => (
         <span style={{ display: 'flex', gap: 6 }}>
@@ -193,7 +293,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
             cancelText="취소"
             okButtonProps={{ danger: true }}
           >
-            <Button size="small" danger>삭제</Button>
+            <Button size="small" danger disabled={isLinked(record)}>삭제</Button>
           </Popconfirm>
         </span>
       ),
@@ -202,7 +302,9 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
 
   const allocColumns = [
     { title: '카테고리', dataIndex: 'category_id', key: 'category_id', render: (v: number) => categoryMap.get(v) ?? `#${v}` },
-    { title: '예산', dataIndex: 'total_budget', key: 'total_budget', align: 'right' as const, render: (v: number) => fmt(v) },
+    { title: '새 배정', dataIndex: 'allocated', key: 'allocated', align: 'right' as const, render: (v: number) => fmt(v) },
+    { title: '받은 이월', dataIndex: 'carry_in', key: 'carry_in', align: 'right' as const, render: (v: number) => fmt(v) },
+    { title: '합계 예산', dataIndex: 'total_budget', key: 'total_budget', align: 'right' as const, render: (v: number) => fmt(v) },
     { title: '순사용 (환불 반영)', dataIndex: 'recognized_expense', key: 'recognized_expense', align: 'right' as const, render: (v: number) => <Text style={{ color: v < 0 ? '#2563eb' : undefined }}>{v < 0 ? `-${fmt(-v)}` : fmt(v)}</Text> },
     {
       title: '남은 예산', dataIndex: 'remaining', key: 'remaining', align: 'right' as const,
@@ -216,8 +318,8 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       title: '', key: 'actions',
       render: (_: unknown, record: { id: number; allocated: number; protection_policy: string }) => (
         <span style={{ display: 'flex', gap: 6 }}>
-          <Button size="small" onClick={() => setEditAlloc({ id: record.id, allocated: record.allocated, protection_policy: record.protection_policy })}>편집</Button>
-          <Button size="small" danger onClick={() => handleDeleteAlloc(record.id)}>삭제</Button>
+          <Button size="small" disabled={!!detailPeriod?.rollover_next_period_id} onClick={() => setEditAlloc({ id: record.id, allocated: record.allocated, protection_policy: record.protection_policy })}>편집</Button>
+          <Button size="small" danger disabled={!!detailPeriod && isLinked(detailPeriod)} onClick={() => handleDeleteAlloc(record.id)}>삭제</Button>
         </span>
       ),
     },
@@ -241,6 +343,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
         </span>
       </div>
 
+      {notice && <Alert type="warning" showIcon message={notice} style={{ marginBottom: 12 }} />}
       <Table size="small" loading={loading} dataSource={periods.map(p => ({ ...p, key: p.id }))} columns={periodColumns} pagination={false} />
 
       {/* Create modal */}
@@ -284,6 +387,59 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
         </div>
       </Modal>
 
+      {/* Close + create next salary budget */}
+      <Modal
+        open={rollSource !== null}
+        title="마감하고 다음 급여 예산 만들기"
+        onCancel={() => setRollSource(null)}
+        onOk={handleRollover}
+        okText="확정하고 다음 기간 만들기"
+        cancelText="취소"
+        confirmLoading={rollSubmitting}
+        okButtonProps={{ disabled: rollRows.some(r => !r.category_id) }}
+        width={640}
+        destroyOnClose
+      >
+        {rollSource && (() => {
+          const start = addDays(rollSource.end_date, 1);
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <Text strong>{`다음 급여 기간: ${start} ~ ${cycleEnd(start)}`}</Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                이월 정책 분류의 양수 잔액만 같은 분류의 ‘받은 이월’로 넘어갑니다. 일반·보호 분류와 초과액은 넘어가지 않으며, 거래·계좌 잔액·카드 채무는 바뀌지 않습니다.
+              </Text>
+              {rollRows.map((r, idx) => (
+                <div key={idx} data-rollover-row style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', borderBottom: '1px solid #f0f0f0', paddingBottom: 8 }}>
+                  {r.category_id && categoryMap.has(r.category_id) ? (
+                    <Text strong style={{ minWidth: 70 }}>{categoryMap.get(r.category_id)}</Text>
+                  ) : (
+                    <Select style={{ width: 130 }} placeholder="카테고리" value={r.category_id || undefined}
+                      onChange={v => updateRoll(idx, { category_id: v })}>
+                      {categories.filter(c => !rollRows.some(x => x.category_id === c.id)).map(c => <Select.Option key={c.id} value={c.id}>{c.name}</Select.Option>)}
+                    </Select>
+                  )}
+                  <span style={{ fontSize: 12, color: '#6b7280' }}>새 배정</span>
+                  <InputNumber aria-label={`새 배정 ${categoryMap.get(r.category_id) ?? ''}`} min={0} value={r.allocated} style={{ width: 130 }}
+                    onChange={v => updateRoll(idx, { allocated: v ?? 0 })} />
+                  <Select style={{ width: 80 }} value={r.protection_policy} disabled={r.locked} onChange={v => updateRoll(idx, { protection_policy: v })}>
+                    <Select.Option value="spendable">일반</Select.Option>
+                    <Select.Option value="protected">보호</Select.Option>
+                    <Select.Option value="carryover">이월</Select.Option>
+                  </Select>
+                  <Text>{`받은 이월 ${fmt(r.carry)}`}</Text>
+                  <Text strong>{`합계 ${fmt(r.allocated + r.carry)}`}</Text>
+                  <Button size="small" danger aria-label="제거" disabled={r.locked}
+                    title={r.locked ? '이월할 잔액이 있어 뺄 수 없습니다' : undefined}
+                    onClick={() => setRollRows(rows => rows.filter((_, i) => i !== idx))}>✕</Button>
+                </div>
+              ))}
+              <Button size="small" onClick={() => setRollRows(rows => [...rows, { category_id: 0, allocated: 0, protection_policy: 'spendable', carry: 0, locked: false }])}>+ 분류 추가</Button>
+              {rollError && <Alert type="error" showIcon message={rollError} />}
+            </div>
+          );
+        })()}
+      </Modal>
+
       {/* Detail / edit modal */}
       <Modal
         open={detailPeriod !== null}
@@ -294,6 +450,12 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
       >
         {detailPeriod && (
           <>
+            {isLinked(detailPeriod) && (
+              <Alert type="info" showIcon style={{ marginBottom: 10 }}
+                message={detailPeriod.rollover_next_period_id
+                  ? '이월을 확정한 기간입니다. 보낸 이월 기록이 있어 배정 수정·삭제가 잠겨 있습니다.'
+                  : '이전 기간에서 이월을 받은 기간입니다. 받은 이월은 새 배정과 따로 표시되며 직접 고칠 수 없습니다.'} />
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
               <Button size="small" icon={<PlusCircle size={12} />} onClick={() => { addAllocForm.resetFields(); setAddAllocOpen(true); }}>배분 추가</Button>
             </div>

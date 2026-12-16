@@ -323,3 +323,386 @@ async def test_M14_negative_usage_raises_remaining_carries_over_and_leaves_close
     outs = [m["amount"] for m in closed["allocations"][0]["movements"] if m["kind"] == "carry_out"]
     assert outs == [110_000]
     assert (await client.get(f"{BASE}/budget-periods/{p1['id']}")).json() == p1_before
+
+
+# ── M3-1: 급여 예산 마감·이월 연결 (고정 시계, 모두 합성 예시) ─────────────────────
+# 2026-12-10~2027-01-09 예산에 용돈 200,000원(이월) 배정, 12/31 50,000원·1/9 20,000원 지출.
+
+import asyncio
+from sqlalchemy import select, func
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """budget/dashboard 서비스의 오늘 날짜를 테스트가 정한다."""
+    from app.services import budget_service, dashboard_service
+    state = {"today": date(2026, 12, 10)}
+
+    class FakeDate(date):
+        @classmethod
+        def today(cls):
+            return state["today"]
+
+    monkeypatch.setattr(budget_service, "date", FakeDate)
+    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+
+    def set_today(d: date):
+        state["today"] = d
+    return set_today
+
+
+async def _m3_setup(client, db_session, clock, start="2026-12-10", end="2027-01-09", spend=True):
+    from app.models.category import Category
+    clock(date.fromisoformat(start))
+    ids = {}
+    for name in ("용돈", "식비", "적금", "교통"):
+        c = Category(name=name, kind="expense")
+        db_session.add(c)
+        await db_session.commit()
+        await db_session.refresh(c)
+        ids[name] = c.id
+    acc = (await client.post(f"{BASE}/accounts", json={
+        "name": "급여통장", "kind": "checking", "opening_balance": 1_000_000, "opening_date": "2026-01-01"})).json()["id"]
+    r = await client.post(f"{BASE}/budget-periods", json={
+        "start_date": start, "end_date": end, "allocations": [
+            {"category_id": ids["용돈"], "allocated": 200_000, "protection_policy": "carryover"},
+            {"category_id": ids["식비"], "allocated": 100_000, "protection_policy": "spendable"},
+            {"category_id": ids["적금"], "allocated": 50_000, "protection_policy": "protected"},
+            {"category_id": ids["교통"], "allocated": 10_000, "protection_policy": "carryover"},
+        ]})
+    assert r.status_code == 201, r.text
+    source = r.json()
+    if spend:
+        for on, amt, cat in (("2026-12-31", 50_000, "용돈"), ("2027-01-09", 20_000, "용돈"),
+                             ("2026-12-20", 30_000, "식비"), ("2026-12-25", 15_000, "교통")):
+            tr = await client.post(f"{BASE}/transactions", json={
+                "kind": "expense", "amount": amt, "occurred_on": on, "account_id": acc, "category_id": ids[cat]})
+            assert tr.status_code == 201, tr.text
+    return ids, acc, source
+
+
+def _rollover_body(ids, start="2027-01-10", end="2027-02-09", drop=(), policy_override=None, extra=None):
+    allocs = [
+        {"category_id": ids["용돈"], "allocated": 200_000, "protection_policy": "carryover"},
+        {"category_id": ids["식비"], "allocated": 100_000, "protection_policy": "spendable"},
+        {"category_id": ids["적금"], "allocated": 50_000, "protection_policy": "protected"},
+        {"category_id": ids["교통"], "allocated": 10_000, "protection_policy": "carryover"},
+    ]
+    allocs = [a for a in allocs if a["category_id"] not in [ids[d] for d in drop]]
+    for a in allocs:
+        if policy_override and a["category_id"] in policy_override:
+            a["protection_policy"] = policy_override[a["category_id"]]
+    return {"start_date": start, "end_date": end, "allocations": allocs + (extra or [])}
+
+
+async def _ledger_snapshot(client, db_session):
+    from app.models.transaction import Transaction, LedgerEntry
+    accounts = {a["id"]: a["balance"] for a in (await client.get(f"{BASE}/accounts")).json()}
+    tx_count = (await db_session.execute(select(func.count()).select_from(Transaction))).scalar()
+    entries = (await db_session.execute(select(func.count(), func.coalesce(func.sum(LedgerEntry.signed_amount), 0)).select_from(LedgerEntry))).one()
+    return accounts, tx_count, tuple(entries)
+
+
+async def _budget_snapshot(client):
+    return (await client.get(f"{BASE}/budget-periods")).json()
+
+
+async def _rollover(client, source_id, body):
+    return await client.post(f"{BASE}/budget-periods/{source_id}/rollover", json=body)
+
+
+def _alloc(period, category_id):
+    return next(a for a in period["allocations"] if a["category_id"] == category_id)
+
+
+# 묶음 1: 확정 가능일·이월 대상·새 배정/받은 이월 분리·원장 불변
+
+async def test_M3_confirm_carries_only_positive_carryover_balance(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    ledger_before = await _ledger_snapshot(client, db_session)
+
+    clock(date(2027, 1, 9))   # 종료일 당일: 아직 확정 불가
+    listed = {p["id"]: p for p in (await client.get(f"{BASE}/budget-periods")).json()}
+    assert listed[source["id"]]["rollover_eligible"] is False
+    assert "끝나지" in listed[source["id"]]["rollover_reason"]
+    r = await _rollover(client, source["id"], _rollover_body(ids))
+    assert r.status_code == 409, r.text
+    assert len((await client.get(f"{BASE}/budget-periods")).json()) == 1
+
+    clock(date(2027, 1, 10))  # 종료 다음 날: 확정 가능
+    listed = {p["id"]: p for p in (await client.get(f"{BASE}/budget-periods")).json()}
+    assert listed[source["id"]]["rollover_eligible"] is True
+    assert listed[source["id"]]["stored_status"] == "open"   # 저장 행 상태는 덮어쓰지 않는다
+
+    body = _rollover_body(ids)
+    body["allocations"][0]["expected_carry_in"] = 130_000
+    r = await _rollover(client, source["id"], body)
+    assert r.status_code == 201, r.text
+    out = r.json()
+    nxt, src = out["next_period"], out["source_period"]
+    assert out["replayed"] is False
+    assert (nxt["start_date"], nxt["end_date"]) == ("2027-01-10", "2027-02-09")
+    assert nxt["rollover_source_id"] == source["id"] and src["rollover_next_period_id"] == nxt["id"]
+
+    pocket = _alloc(nxt, ids["용돈"])
+    assert (pocket["allocated"], pocket["carry_in"], pocket["total_budget"]) == (200_000, 130_000, 330_000)
+    for name in ("식비", "적금", "교통"):
+        assert _alloc(nxt, ids[name])["carry_in"] == 0, name
+    # 보내는 기록은 이월 정책의 양수 잔액 한 건뿐 (일반·보호 양수 잔액, 초과액은 0)
+    outs = [(a["category_id"], m["amount"]) for a in src["allocations"] for m in a["movements"] if m["kind"] == "carry_out"]
+    assert outs == [(ids["용돈"], 130_000)]
+    assert _alloc(src, ids["용돈"])["recognized_expense"] == 70_000
+    assert _alloc(src, ids["교통"])["overrun"] == 5_000
+    assert src["stored_status"] == "closed"
+    ins = [m["amount"] for a in nxt["allocations"] for m in a["movements"] if m["kind"] == "carry_in"]
+    assert ins == [130_000]
+    # 거래·원장·계좌 잔액은 그대로
+    assert await _ledger_snapshot(client, db_session) == ledger_before
+
+
+async def test_M3_zero_carry_still_links_and_can_be_read_again(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock, spend=False)
+    for cat, amt in (("용돈", 200_000), ("교통", 10_000)):   # 전액 사용 → 이월 0원
+        tr = await client.post(f"{BASE}/transactions", json={
+            "kind": "expense", "amount": amt, "occurred_on": "2026-12-20", "account_id": acc, "category_id": ids[cat]})
+        assert tr.status_code == 201
+    clock(date(2027, 1, 10))
+    r = await _rollover(client, source["id"], _rollover_body(ids))
+    assert r.status_code == 201, r.text
+    nxt = r.json()["next_period"]
+    assert all(a["carry_in"] == 0 for a in nxt["allocations"])
+    again = {p["id"]: p for p in (await client.get(f"{BASE}/budget-periods")).json()}
+    assert again[source["id"]]["rollover_next_period_id"] == nxt["id"]
+    assert again[nxt["id"]]["rollover_source_id"] == source["id"]
+
+
+@pytest.mark.parametrize("start,end,today,next_end", [
+    ("2028-01-10", "2028-02-09", date(2028, 2, 10), "2028-03-09"),   # 윤년: 2/29 포함 주기
+    ("2027-01-10", "2027-02-09", date(2027, 2, 10), "2027-03-09"),   # 평년 2월 말
+    ("2026-12-10", "2027-01-09", date(2027, 1, 10), "2027-02-09"),   # 연말 경계
+])
+async def test_M3_cycle_boundaries(client: AsyncClient, db_session, clock, start, end, today, next_end):
+    ids, acc, source = await _m3_setup(client, db_session, clock, start=start, end=end, spend=False)
+    clock(today)
+    next_start = today.isoformat()
+    r = await _rollover(client, source["id"], _rollover_body(ids, start=next_start, end=next_end))
+    assert r.status_code == 201, r.text
+    assert r.json()["next_period"]["end_date"] == next_end
+
+
+async def test_M3_rejects_wrong_dates_and_non_standard_source(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    for start, end in (("2027-01-11", "2027-02-09"), ("2027-01-10", "2027-02-08"), ("2027-01-10", "2027-02-28")):
+        r = await _rollover(client, source["id"], _rollover_body(ids, start=start, end=end))
+        assert r.status_code == 409, (start, end, r.text)
+    assert len((await client.get(f"{BASE}/budget-periods")).json()) == 1
+    odd = (await client.post(f"{BASE}/budget-periods", json={"start_date": "2026-11-01", "end_date": "2026-11-30"})).json()
+    r = await _rollover(client, odd["id"], _rollover_body(ids, start="2026-12-01", end="2026-12-31"))
+    assert r.status_code == 409 and "10일" in r.json()["detail"]
+
+
+# 묶음 2: 재요청·충돌·누락 배정·실패 원복·연결 보호
+
+async def test_M3_resend_returns_same_linked_result_once(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    first = await _rollover(client, source["id"], _rollover_body(ids))
+    second = await _rollover(client, source["id"], _rollover_body(ids))
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json()["replayed"] is True
+    assert second.json()["next_period"]["id"] == first.json()["next_period"]["id"]
+    periods = (await client.get(f"{BASE}/budget-periods")).json()
+    assert len(periods) == 2
+    kinds = [m["kind"] for p in periods for a in p["allocations"] for m in a["movements"]]
+    assert kinds.count("carry_out") == 1 and kinds.count("carry_in") == 1
+
+
+async def test_M3_race_loser_gets_linked_result_via_unique_link(client: AsyncClient, db_session, clock, monkeypatch):
+    """두 요청이 모두 '아직 연결 없음'을 읽은 상황을 만든다: 유일 제약이 막고 한 세트만 남는다."""
+    from app.services import budget_service
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    assert (await _rollover(client, source["id"], _rollover_body(ids))).status_code == 201
+    real = budget_service._find_linked_next
+    calls = {"n": 0}
+
+    async def blind_once(db, source_id):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else await real(db, source_id)
+    monkeypatch.setattr(budget_service, "_find_linked_next", blind_once)
+    # 두 번째 요청은 사전 확인을 놓쳐도 겹침 검사 전 단계에서 걸러지거나 유일 연결이 막는다.
+    r = await _rollover(client, source["id"], _rollover_body(ids))
+    assert r.status_code in (200, 409), r.text
+    periods = (await client.get(f"{BASE}/budget-periods")).json()
+    assert len(periods) == 2
+    kinds = [m["kind"] for p in periods for a in p["allocations"] for m in a["movements"]]
+    assert kinds.count("carry_out") == 1 and kinds.count("carry_in") == 1
+
+
+async def test_M3_real_concurrent_confirm_on_file_sqlite(tmp_path, clock):
+    """파일 SQLite + 서로 다른 두 세션으로 동시에 확정. (PostgreSQL 동시성은 이 환경에서 검증하지 않는다.)"""
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from app.core.database import Base
+    from app.models.category import Category
+    from app.models.budget import BudgetMovement, BudgetMovementKind, BudgetPeriod
+    from app.schemas.budget import BudgetPeriodCreate, AllocationInput, RolloverRequest, RolloverAllocationInput
+    from app.services import budget_service
+    url = f"sqlite+aiosqlite:///{tmp_path}/m3.db"
+    engine = create_async_engine(url, connect_args={"timeout": 30})
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    clock(date(2026, 12, 10))
+    async with factory() as s:
+        c = Category(name="용돈", kind="expense")
+        s.add(c)
+        await s.commit()
+        cid = c.id
+        src = await budget_service.create_period(s, BudgetPeriodCreate(
+            start_date=date(2026, 12, 10), end_date=date(2027, 1, 9),
+            allocations=[AllocationInput(category_id=cid, allocated=200_000, protection_policy="carryover")]))
+        sid = src.id
+    clock(date(2027, 1, 10))
+    req = RolloverRequest(start_date=date(2027, 1, 10), end_date=date(2027, 2, 9),
+                          allocations=[RolloverAllocationInput(category_id=cid, allocated=200_000, protection_policy="carryover")])
+
+    async def one():
+        async with factory() as s:
+            return await budget_service.rollover_period(s, sid, req)
+    results = await asyncio.gather(one(), one(), return_exceptions=True)
+    oks = [r for r in results if not isinstance(r, Exception)]
+    assert oks, results
+    assert sorted(r[2] for r in oks) in ([False], [False, True])
+    async with factory() as s:
+        n_periods = (await s.execute(select(func.count()).select_from(BudgetPeriod))).scalar()
+        outs = (await s.execute(select(func.count()).select_from(BudgetMovement).where(BudgetMovement.kind == BudgetMovementKind.carry_out))).scalar()
+        ins = (await s.execute(select(func.count()).select_from(BudgetMovement).where(BudgetMovement.kind == BudgetMovementKind.carry_in))).scalar()
+    await engine.dispose()
+    assert (n_periods, outs, ins) == (2, 1, 1), results
+
+
+@pytest.mark.parametrize("case", ["already_next", "overlap", "missing_carry", "wrong_policy", "stale_preview", "duplicate", "skipped", "unknown_category"])
+async def test_M3_rejections_change_nothing(client: AsyncClient, db_session, clock, case):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    body = _rollover_body(ids)
+    expect = 409
+    if case == "already_next":
+        assert (await client.post(f"{BASE}/budget-periods", json={"start_date": "2027-01-10", "end_date": "2027-02-09"})).status_code == 201
+    elif case == "overlap":
+        assert (await client.post(f"{BASE}/budget-periods", json={"start_date": "2027-02-01", "end_date": "2027-02-28"})).status_code == 201
+    elif case == "missing_carry":
+        body = _rollover_body(ids, drop=("용돈",))
+    elif case == "wrong_policy":
+        body = _rollover_body(ids, policy_override={ids["용돈"]: "spendable"})
+    elif case == "stale_preview":
+        body["allocations"][0]["expected_carry_in"] = 120_000
+    elif case == "duplicate":
+        body["allocations"].append(dict(body["allocations"][1]))
+    elif case == "skipped":
+        clock(date(2027, 2, 10))
+    elif case == "unknown_category":
+        body["allocations"].append({"category_id": 99_999, "allocated": 1})
+        expect = 404
+    before_budget = await _budget_snapshot(client)
+    before_ledger = await _ledger_snapshot(client, db_session)
+    r = await _rollover(client, source["id"], body)
+    assert r.status_code == expect, r.text
+    assert r.json()["detail"]
+    assert await _budget_snapshot(client) == before_budget
+    assert await _ledger_snapshot(client, db_session) == before_ledger
+
+
+async def test_M3_midway_save_failure_rolls_everything_back(client: AsyncClient, db_session, clock, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    before = await _budget_snapshot(client)
+    real_commit = AsyncSession.commit
+
+    async def boom(self):
+        raise RuntimeError("저장 중 장애(합성)")
+    monkeypatch.setattr(AsyncSession, "commit", boom)
+    with pytest.raises(RuntimeError):
+        await _rollover(client, source["id"], _rollover_body(ids))
+    monkeypatch.setattr(AsyncSession, "commit", real_commit)
+    assert await _budget_snapshot(client) == before
+    # 장애 후 같은 요청을 다시 보내면 정상 확정된다
+    assert (await _rollover(client, source["id"], _rollover_body(ids))).status_code == 201
+
+
+async def test_M3_confirmed_link_cannot_be_cut_or_rewritten(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    out = (await _rollover(client, source["id"], _rollover_body(ids))).json()
+    nxt, src = out["next_period"], out["source_period"]
+    before = await _budget_snapshot(client)
+    assert (await client.delete(f"{BASE}/budget-periods/{source['id']}")).status_code == 409
+    assert (await client.delete(f"{BASE}/budget-periods/{nxt['id']}")).status_code == 409
+    assert (await client.delete(f"{BASE}/budget-periods/allocations/{_alloc(nxt, ids['용돈'])['id']}")).status_code == 409
+    assert (await client.delete(f"{BASE}/budget-periods/allocations/{_alloc(src, ids['용돈'])['id']}")).status_code == 409
+    assert (await client.patch(f"{BASE}/budget-periods/allocations/{_alloc(src, ids['용돈'])['id']}", json={"allocated": 1})).status_code == 409
+    assert (await client.post(f"{BASE}/budget-periods/{src['id']}/allocations", json={"category_id": ids["적금"], "allocated": 1})).status_code in (409,)
+    assert await _budget_snapshot(client) == before
+    # 새 기간의 새 배정액 편집은 허용되고 받은 이월액은 그대로
+    pid = _alloc(nxt, ids["용돈"])["id"]
+    r = await client.patch(f"{BASE}/budget-periods/allocations/{pid}", json={"allocated": 250_000})
+    assert r.status_code == 200 and r.json()["carry_in"] == 130_000 and r.json()["total_budget"] == 380_000
+
+
+async def test_M3_legacy_rows_and_manual_carry_stay_unlinked(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock, spend=False)
+    manual = await _make_period_manual(client, ids["용돈"])
+    assert manual["rollover_source_id"] is None and manual["rollover_next_period_id"] is None
+    assert manual["allocations"][0]["carry_in"] == 130_000      # 수동 이월 입력은 그대로 허용·보존
+    assert source["rollover_source_id"] is None
+
+
+async def _make_period_manual(client, cat_id):
+    r = await client.post(f"{BASE}/budget-periods", json={
+        "start_date": "2027-03-10", "end_date": "2027-04-09",
+        "allocations": [{"category_id": cat_id, "allocated": 200_000, "carry_in": 130_000, "protection_policy": "carryover"}]})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+# 묶음 3: 확정 후 환불 (1/12에 12/31 지출 10,000원 부분환불)
+
+async def test_M3_refund_after_confirm_lands_in_new_period_only(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    out = (await _rollover(client, source["id"], _rollover_body(ids))).json()
+    src_before = (await client.get(f"{BASE}/budget-periods/{source['id']}")).json()
+    clock(date(2027, 1, 12))
+    from app.models.transaction import Transaction
+    orig = (await db_session.execute(select(Transaction.id).where(Transaction.occurred_on == date(2026, 12, 31)))).scalar()
+    r = await client.post(f"{BASE}/transactions/{orig}/reverse", json={
+        "occurred_on": "2027-01-12", "amount": 10_000, "expected_remaining": 50_000})
+    assert r.status_code == 201, r.text
+    assert r.json().get("budget_applied") is True
+    assert (await client.get(f"{BASE}/budget-periods/{source['id']}")).json() == src_before   # 원기간·이월 불변
+    nxt = (await client.get(f"{BASE}/budget-periods/{out['next_period']['id']}")).json()
+    pocket = _alloc(nxt, ids["용돈"])
+    assert pocket["carry_in"] == 130_000 and pocket["recognized_expense"] == -10_000
+    assert pocket["total_budget"] == 330_000 and pocket["remaining"] == 340_000
+
+
+async def test_M3_refund_on_ended_source_date_keeps_m1_rejection_and_unassigned_note(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    # 다음 배정에서 일반 분류(식비)를 뺀다: 이월 대상이 아니므로 허용
+    out = (await _rollover(client, source["id"], _rollover_body(ids, drop=("식비",)))).json()
+    clock(date(2027, 1, 12))
+    from app.models.transaction import Transaction
+    food = (await db_session.execute(select(Transaction.id).where(Transaction.occurred_on == date(2026, 12, 20)))).scalar()
+    snap = await _budget_snapshot(client)
+    # M1 기존 정책 그대로: 이미 끝난 원기간 날짜의 환불은 거절
+    r = await client.post(f"{BASE}/transactions/{food}/reverse", json={"occurred_on": "2027-01-05", "amount": 5_000, "expected_remaining": 30_000})
+    assert r.status_code == 409
+    assert await _budget_snapshot(client) == snap
+    # 새 기간 날짜 환불인데 해당 분류 배정이 없으면 원장·소비는 기록, 예산 미반영 안내
+    r = await client.post(f"{BASE}/transactions/{food}/reverse", json={"occurred_on": "2027-01-12", "amount": 5_000, "expected_remaining": 30_000})
+    assert r.status_code == 201, r.text
+    assert r.json()["budget_applied"] is False and "예산" in r.json()["budget_note"]
+    assert await _budget_snapshot(client) == snap

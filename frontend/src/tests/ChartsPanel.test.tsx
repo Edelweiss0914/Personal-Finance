@@ -114,6 +114,58 @@ describe('ChartsPanel cross-period refunds (M1-4)', () => {
   });
 });
 
+// M3-1: 급여기간과 달력월을 서로 다른 이름으로 구분해 표시 (합성 예시: 12/31 50,000원, 1/9 20,000원)
+describe('ChartsPanel period vs calendar month labels (M3-1)', () => {
+  const p = period('2026-12-10', '2027-01-09');
+  const s = {
+    accounts: [], purposeFunds: [], budgets: [], obligations: [], referenceDate: new Date('2027-01-10'),
+    transactions: [
+      { id: 'a', type: 'expense', category: '용돈', categoryId: 1, accountId: 'a', date: new Date('2026-12-31'), amount: 50_000, netAmount: 50_000, periodAmount: 50_000 },
+      { id: 'b', type: 'expense', category: '용돈', categoryId: 1, accountId: 'a', date: new Date('2027-01-09'), amount: 20_000, netAmount: 20_000, periodAmount: 20_000 },
+    ],
+  } as unknown as FinancialState;
+
+  it('names the salary-period breakdown and the calendar-month spending separately with their own totals', () => {
+    render(<ChartsPanel state={s} currentPeriod={p} />);
+    expect(screen.getByText(/급여기간별 분류/)).toBeTruthy();
+    expect(screen.getByText(/2026-12-10 ~ 2027-01-09/)).toBeTruthy();
+    expect(screen.getByText(/순소비 70,000원/)).toBeTruthy();
+    expect(screen.getByText(/달력월 소비/)).toBeTruthy();
+    expect(screen.getByText(/12월 순소비 50,000원/)).toBeTruthy();
+    expect(screen.getByText(/1월 순소비 20,000원/)).toBeTruthy();
+  });
+
+  it('never substitutes another budget when there is no single in-progress period', () => {
+    render(<ChartsPanel state={s} currentPeriod={null} />);
+    expect(screen.getByText(/진행 중인 급여 예산 기간이 없거나 하나로 정할 수 없습니다/)).toBeTruthy();
+    expect(screen.queryByText(/순소비 70,000원/)).toBeNull();
+  });
+});
+
+describe('Dashboard period label (M3-1)', () => {
+  beforeAll(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: (q: string) => ({
+        matches: false, media: q, onchange: null,
+        addListener: () => {}, removeListener: () => {},
+        addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
+      }),
+    });
+  });
+  const base = { accounts: [], purposeFunds: [], obligations: [], budgets: [], transactions: [], referenceDate: new Date('2027-01-10T12:00:00') } as unknown as FinancialState;
+
+  it('labels the in-progress salary period', () => {
+    render(<Dashboard state={base} currentPeriod={period('2027-01-10', '2027-02-09')} onReload={() => {}} />);
+    expect(screen.getByText(/급여 예산 기간:/)).toBeTruthy();
+  });
+
+  it('without a single current period it points to the management screen instead of guessing', () => {
+    render(<Dashboard state={base} currentPeriod={null} onReload={() => {}} />);
+    expect(screen.getByText(/예정 기간은 예산 관리에서 확인/)).toBeTruthy();
+  });
+});
+
 // Dashboard의 이번 기간 요약·예산 미반영 안내 (정상 컴포넌트 렌더 검증, 합성 예시)
 describe('Dashboard cross-period refunds (M1-4)', () => {
   beforeAll(() => {

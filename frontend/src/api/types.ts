@@ -66,9 +66,29 @@ export interface ApiBudgetPeriod {
   id: number;
   start_date: string;
   end_date: string;
+  /** 날짜로 계산한 표시용 상태. 저장된 마감 상태는 stored_status. */
   status: string;
+  stored_status?: string | null;
   created_at: string;
   allocations: ApiBudgetAllocation[];
+  /** 확정한 이월 연결: 이 기간을 만든 원기간 / 이 기간에서 만들어진 다음 기간. 옛 기간·수동 이월은 둘 다 null. */
+  rollover_source_id?: number | null;
+  rollover_next_period_id?: number | null;
+  /** 지금 마감하고 다음 급여 예산을 만들 수 있는지, 안 되면 사유. */
+  rollover_eligible?: boolean;
+  rollover_reason?: string | null;
+}
+
+export interface RolloverBody {
+  start_date: string;
+  end_date: string;
+  allocations: { category_id: number; allocated: number; protection_policy: string; expected_carry_in?: number }[];
+}
+
+export interface RolloverResult {
+  source_period: ApiBudgetPeriod;
+  next_period: ApiBudgetPeriod;
+  replayed: boolean;
 }
 
 export interface ApiPurposeFund {

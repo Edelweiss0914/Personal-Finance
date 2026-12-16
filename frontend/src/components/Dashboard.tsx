@@ -296,7 +296,7 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
         <Alert
           type="warning"
           showIcon
-          message="활성 예산 기간 없음 — 예산 기간을 등록하면 분류별 소비 현황이 표시됩니다."
+          message="진행 중인 급여 예산 기간이 없거나 하나로 정할 수 없어 예산 현황을 표시하지 않습니다. 예정 기간은 예산 관리에서 확인하세요."
           style={{ marginBottom: 16 }}
         />
       )}
@@ -307,7 +307,7 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
           <Title level={3} style={{ marginBottom: 4 }}>개인 재정 현황</Title>
           <Text type="secondary" style={{ display: 'block', marginBottom: 2 }}>기준일: {fmtDate(state.referenceDate)}</Text>
           {currentPeriod && (
-            <Text type="secondary" style={{ display: 'block' }}>기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}</Text>
+            <Text type="secondary" style={{ display: 'block' }}>급여 예산 기간: {fmtDate(PERIOD_START)} ~ {fmtDate(PERIOD_END)}</Text>
           )}
         </div>
         <button

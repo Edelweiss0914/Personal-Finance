@@ -84,9 +84,14 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
       )}
       {/* Section A */}
       <div>
-        <Title level={5} style={{ marginBottom: 16 }}>카테고리별 순소비 (환불 반영)</Title>
+        <Title level={5} style={{ marginBottom: 4 }}>급여기간별 분류 순소비 (환불 반영)</Title>
+        {currentPeriod && periodRange !== 'invalid' && (
+          <div style={{ color: '#6b7280', fontSize: 13, marginBottom: 12 }}>
+            {`급여 예산 기간 ${currentPeriod.start_date} ~ ${currentPeriod.end_date} (10일~다음 달 9일 기준)`}
+          </div>
+        )}
         {!currentPeriod ? (
-          <span style={{ color: '#6b7280' }}>진행 중인 예산 기간 없음</span>
+          <span style={{ color: '#6b7280' }}>진행 중인 급여 예산 기간이 없거나 하나로 정할 수 없습니다. 예정 기간은 예산 관리에서 확인하세요.</span>
         ) : periodRange === 'invalid' ? (
           <span style={{ color: '#b45309' }}>예산 기간 날짜가 올바르지 않아 차트를 표시할 수 없음</span>
         ) : (breakdown?.rows ?? 0) === 0 && invalidDateCount > 0 ? (
@@ -137,7 +142,8 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
 
       {/* Section B */}
       <div>
-        <Title level={5} style={{ marginBottom: 16 }}>월별 수입 / 순소비 (환불은 받은 달에서 차감)</Title>
+        <Title level={5} style={{ marginBottom: 4 }}>달력월 소비 (1일~말일): 월별 수입 / 순소비</Title>
+        <div style={{ color: '#6b7280', fontSize: 13, marginBottom: 12 }}>급여기간과 별개로 달력 기준이며, 환불은 받은 달에서 차감합니다.</div>
         {barData.length === 0 && invalidDateCount > 0 ? (
           <span style={{ color: '#b45309' }}>표시할 수 있는 거래 없음 (날짜 오류 거래 {invalidDateCount}건 제외)</span>
         ) : barData.length === 0 ? (

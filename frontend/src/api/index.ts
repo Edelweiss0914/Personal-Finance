@@ -7,6 +7,7 @@ import type {
   ApiCard, ApiSubscription, ApiPurchaseGoal,
   CardCreate, SubscriptionCreate, PurchaseGoalCreate,
   ApiCardStatement, ApiStatementCandidates, StatementCreate, StatementPaymentBody,
+  RolloverBody, RolloverResult,
 } from './types';
 
 // Accounts
@@ -54,14 +55,15 @@ export const getAllTransactions = async (pageSize = 200, maxPages = 500): Promis
 
 // Budget periods
 export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');
+// 진행 중인 기간이 정확히 하나일 때만 현재 예산으로 쓴다. 없거나 겹쳐 하나로 정할 수 없으면
+// 예정 기간 등 다른 예산을 대신 보여주지 않는다 (예정은 예산 관리 화면에서 확인).
 export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => {
   const periods = await getBudgetPeriods();
-  const open = periods.find(p => p.status === 'open');
-  if (open) return open;
-  // No open period — return most recent pending, or null
-  const pending = periods.filter(p => p.status === 'pending');
-  return pending.length > 0 ? pending[pending.length - 1] : null;
+  const open = periods.filter(p => p.status === 'open');
+  return open.length === 1 ? open[0] : null;
 };
+export const rolloverBudgetPeriod = (id: number, body: RolloverBody) =>
+  api.post<RolloverResult>(`/budget-periods/${id}/rollover`, body);
 export const deleteBudgetPeriod = (id: number) => api.delete(`/budget-periods/${id}`);
 export const closeBudgetPeriod = (id: number) => api.post<ApiBudgetPeriod>(`/budget-periods/${id}/close`, {});
 export const createBudgetPeriod = (body: {
