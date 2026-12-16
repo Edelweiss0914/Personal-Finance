@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
-import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories } from '../../api';
+import { getAllTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories } from '../../api';
 import { TodayInput } from '../TodayInput';
 import { ApiError } from '../../api/client';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
@@ -98,7 +98,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     setLoading(true);
     try {
       const [txs, accs, cats] = await Promise.all([
-        getTransactions({ limit: 100 }),
+        getAllTransactions(200), // 모든 페이지를 읽는다. 일부 페이지 실패는 오류로 전파된다.
         getAccounts(),
         getCategories(),
       ]);

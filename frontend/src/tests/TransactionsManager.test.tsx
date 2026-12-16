@@ -2,16 +2,40 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vite
 import { StrictMode } from 'react';
 import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-library/react';
 
-vi.mock('../api', () => ({
-  getTransactions: vi.fn(),
-  createTransaction: vi.fn(),
-  updateTransaction: vi.fn(),
-  deleteTransaction: vi.fn(),
-  reverseTransaction: vi.fn(),
-  getTransactionRefunds: vi.fn(),
-  getAccounts: vi.fn(),
-  getCategories: vi.fn(),
-}));
+// 목록 조회 계약: 실제 getAllTransactions(실제 getTransactions → 실제 URL 조립)를 그대로 쓰고,
+// 맨 아래 fetch 계층(api.get)만 페이지 응답 함수(pageGet)로 바꾼다. pageGet은 {limit, offset}만 받는다.
+const pageGet = vi.hoisted(() => vi.fn());
+
+vi.mock('../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/client')>();
+  return {
+    ...actual,
+    api: {
+      get: (path: string) => {
+        const u = new URL(path, 'http://local');
+        if (u.pathname !== '/transactions') throw new Error(`unexpected GET ${path}`);
+        const l = u.searchParams.get('limit');
+        const o = u.searchParams.get('offset');
+        return pageGet({ ...(l ? { limit: Number(l) } : {}), ...(o ? { offset: Number(o) } : {}) });
+      },
+    },
+  };
+});
+
+vi.mock('../api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api')>();
+  return {
+    getTransactions: pageGet,
+    getAllTransactions: actual.getAllTransactions,
+    createTransaction: vi.fn(),
+    updateTransaction: vi.fn(),
+    deleteTransaction: vi.fn(),
+    reverseTransaction: vi.fn(),
+    getTransactionRefunds: vi.fn(),
+    getAccounts: vi.fn(),
+    getCategories: vi.fn(),
+  };
+});
 
 import * as api from '../api';
 import { ApiError } from '../api/client';
@@ -466,4 +490,119 @@ describe('TransactionsManager default dates use the browser-local today', () => 
       expect(m.reverseTransaction).toHaveBeenCalledWith(9, { occurred_on: local, expected_remaining: 5000 });
     });
   }
+});
+
+// ── 목록 완전성: 100건·200건을 넘는 가상 장부에서 오래된 수입 (모두 합성 예시) ─────────
+describe('TransactionsManager list completeness beyond one page (synthetic)', () => {
+  type Row = Record<string, unknown> & { id: number; occurred_on: string; kind: string };
+  const base = { category_id: null, memo: null, status: 'normal', original_id: null, created_at: '',
+    refunded_amount: 0, remaining_refundable: 0, net_amount: 0, refund_count: 0, unconfirmed_cancel: false };
+  // 최신 11월 지출 250건(id 1..250), 입력 순서상 나중이지만 날짜는 오래된 10월 수입(id 251)
+  const NOV: Row[] = Array.from({ length: 250 }, (_, i) => ({
+    ...base, id: i + 1, kind: 'expense', amount: 1000 + i, occurred_on: `2026-11-${String((i % 28) + 1).padStart(2, '0')}`,
+    merchant: `11월지출${i + 1}`, ledger_entries: [{ account_id: 1, signed_amount: -(1000 + i) }],
+  }));
+  const OCT_INCOME: Row = { ...base, id: 251, kind: 'income', amount: 3000000, occurred_on: '2026-10-05', category_id: 5,
+    merchant: '10월월급', ledger_entries: [{ account_id: 1, signed_amount: 3000000 }] };
+  const TOTAL = NOV.length + 1;
+  const NEWEST = '11월지출224'; // 최신 날짜(11-28) 중 id가 가장 큰 행 = API 정렬상 첫 행
+
+  let db: Row[];
+  /** 실제 API 계약: occurred_on desc, id desc 정렬 후 limit(기본 100)·offset(기본 0) 적용. */
+  function serve(p: { limit?: number; offset?: number } | undefined) {
+    const sorted = [...db].sort((a, b) => (a.occurred_on === b.occurred_on ? b.id - a.id : a.occurred_on < b.occurred_on ? 1 : -1));
+    const off = p?.offset ?? 0;
+    return Promise.resolve(sorted.slice(off, off + (p?.limit ?? 100)));
+  }
+  const balance = () => db.reduce((s, r) => s + (r.ledger_entries as { signed_amount: number }[]).reduce((a, e) => a + e.signed_amount, 0), 0);
+
+  beforeEach(() => {
+    db = [...NOV];
+    pageGet.mockImplementation(serve);
+    m.getCategories.mockResolvedValue([{ id: 5, name: '급여' }]);
+  });
+
+  function incomeOnlyRowShown() { return screen.queryByText('10월월급'); }
+  async function filterOctDates() {
+    fireEvent.change(screen.getByPlaceholderText('시작일 (YYYY-MM-DD)'), { target: { value: '2026-10-01' } });
+    fireEvent.change(screen.getByPlaceholderText('종료일 (YYYY-MM-DD)'), { target: { value: '2026-10-31' } });
+  }
+
+  it('user symptom: income typed after newer November rows is saved once, hits the balance, and is visible in the list', async () => {
+    m.createTransaction.mockImplementation(async (body: { amount: number; occurred_on: string; account_id: number }) => {
+      db.push({ ...OCT_INCOME, amount: body.amount, occurred_on: body.occurred_on });
+      return {};
+    });
+    const before = balance();
+    render(<TransactionsManager />);
+    await screen.findByText(NEWEST);
+    await waitFor(() => expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: /거래 추가/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.mouseDown(within(dialog).getAllByRole('combobox')[0]);
+    fireEvent.click(await screen.findByText('수입', { selector: '.ant-select-item-option-content' }));
+    fireEvent.change(within(dialog).getByPlaceholderText('YYYY-MM-DD'), { target: { value: '2026-10-05' } });
+    fireEvent.change(within(dialog).getByRole('spinbutton'), { target: { value: '3000000' } });
+    fireEvent.mouseDown(await within(dialog).findByLabelText('계좌'));
+    fireEvent.click(await screen.findByText('현금', { selector: '.ant-select-item-option-content' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /추\s*가/ }));
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(1));
+    // 저장·잔액 반영(영속성)은 목록 표시와 별개로 확인한다. 예산기간 API는 이 화면에서 쓰지 않는다(목에 없음).
+    expect(m.createTransaction.mock.calls[0][0]).toMatchObject({ kind: 'income', amount: 3000000, occurred_on: '2026-10-05', account_id: 1 });
+    expect(balance() - before).toBe(3000000);
+    await waitFor(() => expect(pageGet.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // 목록 표시: 10월 날짜 범위로 좁히면 방금 저장한 수입이 보여야 한다.
+    await filterOctDates();
+    expect(await screen.findByText('10월월급')).toBeTruthy();
+    expect(m.createTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads every page with explicit offsets (limit-sized steps), in order, with no gaps or repeats', async () => {
+    db = [...NOV, OCT_INCOME];
+    render(<TransactionsManager />);
+    await waitFor(() => expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(false));
+    const calls = pageGet.mock.calls.map(c => c[0] as { limit?: number; offset?: number });
+    expect(calls.length).toBe(Math.ceil(TOTAL / (calls[0].limit as number)));
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    calls.forEach((c, i) => { expect(c.limit).toBe(calls[0].limit); expect(c.offset ?? 0).toBe(i * (c.limit as number)); });
+    const seen = (await Promise.all(calls.map(c => serve(c)))).flat().map(r => r.id);
+    expect(seen.length).toBe(TOTAL);
+    expect(new Set(seen).size).toBe(TOTAL);
+    // 서버 정렬 계약: 가장 오래된 날짜의 수입은 마지막 위치
+    expect(seen[seen.length - 1]).toBe(251);
+  });
+
+  it('date, kind and category filters and table paging all include the old income beyond page one', async () => {
+    db = [...NOV, OCT_INCOME];
+    render(<TransactionsManager />);
+    await screen.findByText(NEWEST);
+    // 표 페이지 이동: 마지막 페이지(251건/20 = 13쪽)에 가장 오래된 수입이 있다
+    expect(incomeOnlyRowShown()).toBeNull();
+    fireEvent.click(screen.getByTitle('13').querySelector('a, button') ?? screen.getByTitle('13'));
+    expect(await screen.findByText('10월월급')).toBeTruthy();
+    // 날짜
+    cleanup(); render(<TransactionsManager />); await screen.findByText(NEWEST);
+    await filterOctDates();
+    expect(await screen.findByText('10월월급')).toBeTruthy();
+    // 종류
+    cleanup(); render(<TransactionsManager />); await screen.findByText(NEWEST);
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(await screen.findByText('수입', { selector: '.ant-select-item-option-content' }));
+    expect(await screen.findByText('10월월급')).toBeTruthy();
+    // 카테고리
+    cleanup(); render(<TransactionsManager />); await screen.findByText(NEWEST);
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(await screen.findByText('급여', { selector: '.ant-select-item-option-content' }));
+    expect(await screen.findByText('10월월급')).toBeTruthy();
+  });
+
+  it('a failing later page is an error, not a complete or empty ledger', async () => {
+    db = [...NOV, OCT_INCOME];
+    pageGet.mockImplementation((p: { limit?: number; offset?: number } | undefined) =>
+      (p?.offset ?? 0) > 0 ? Promise.reject(new ApiError(500, 'page2 down')) : serve(p));
+    render(<TransactionsManager />);
+    expect(await screen.findByText(/빈 장부가 아닙니다/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(NEWEST)).toBeNull();
+  });
 });
