@@ -1,6 +1,27 @@
-from datetime import datetime
-from pydantic import BaseModel
+from datetime import date, datetime
+from typing import Literal
+from pydantic import BaseModel, Field, model_validator
 from app.models.ingestion import IngestionStatus
+
+
+class TransferConfirm(BaseModel):
+    """내부이체 후보 확정 요청. mode=create: 새 이체 기록, mode=link: 기존 이체에 연결."""
+    from_account_id: int
+    to_account_id: int
+    amount: int = Field(gt=0)
+    occurred_on: date
+    mode: Literal["create", "link"] = "create"
+    existing_transaction_id: int | None = None   # mode=link 에서만 사용
+    allow_duplicate: bool = False                # mode=create: 같은 조건 이체가 있어도 별개 이체로 기록
+
+    @model_validator(mode="after")
+    def check_mode(self):
+        if self.mode == "link":
+            if self.existing_transaction_id is None:
+                raise ValueError("existing_transaction_id required for link")
+        elif self.existing_transaction_id is not None:
+            raise ValueError("existing_transaction_id only allowed for link")
+        return self
 
 
 class NotificationIngest(BaseModel):

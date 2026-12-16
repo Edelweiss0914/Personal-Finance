@@ -83,7 +83,9 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def create_transaction(db: AsyncSession, data: TransactionCreate) -> Transaction:
+async def create_transaction(db: AsyncSession, data: TransactionCreate, commit: bool = True) -> Transaction:
+    """commit=False: flush only, so the caller can save other rows (e.g. an ingestion
+    event link) in the same unit and commit/rollback once."""
     tx = Transaction(
         kind=data.kind,
         amount=data.amount,
@@ -121,11 +123,45 @@ async def create_transaction(db: AsyncSession, data: TransactionCreate) -> Trans
         db.add(e)
 
     await _link_budget_movement(db, tx)
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return await _load_tx(db, tx.id)
 
 
-async def create_transfer(db: AsyncSession, data: TransferCreate) -> Transaction:
+async def find_matching_transfers(
+    db: AsyncSession, from_account_id: int, to_account_id: int, amount: int, occurred_on
+) -> list[Transaction]:
+    """Normal internal transfers with the same direction, amount and date (both ledger entries verified)."""
+    result = await db.execute(
+        select(Transaction)
+        .where(
+            Transaction.kind == TransactionKind.internal_transfer,
+            Transaction.status == TransactionStatus.normal,
+            Transaction.amount == amount,
+            Transaction.occurred_on == occurred_on,
+        )
+        .options(selectinload(Transaction.ledger_entries))
+        .order_by(Transaction.id)
+    )
+    return [t for t in result.scalars().all() if is_transfer_match(t, from_account_id, to_account_id, amount, occurred_on)]
+
+
+def is_transfer_match(tx: Transaction, from_account_id: int, to_account_id: int, amount: int, occurred_on) -> bool:
+    if (
+        tx.kind != TransactionKind.internal_transfer
+        or tx.status != TransactionStatus.normal
+        or tx.amount != amount
+        or tx.occurred_on != occurred_on
+        or len(tx.ledger_entries) != 2
+    ):
+        return False
+    entries = {e.account_id: e.signed_amount for e in tx.ledger_entries}
+    return entries == {from_account_id: -amount, to_account_id: amount}
+
+
+async def create_transfer(db: AsyncSession, data: TransferCreate, commit: bool = True) -> Transaction:
     tc = TransactionCreate(
         kind=TransactionKind.internal_transfer,
         amount=data.amount,
@@ -134,7 +170,7 @@ async def create_transfer(db: AsyncSession, data: TransferCreate) -> Transaction
         to_account_id=data.to_account_id,
         memo=data.memo,
     )
-    return await create_transaction(db, tc)
+    return await create_transaction(db, tc, commit=commit)
 
 
 async def list_transactions(db: AsyncSession, limit: int = 100, offset: int = 0) -> list[Transaction]:

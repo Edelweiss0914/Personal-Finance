@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.models.ingestion import IngestionStatus
-from app.schemas.ingestion import NotificationIngest, IngestionEventRead
+from app.schemas.ingestion import NotificationIngest, IngestionEventRead, TransferConfirm
 from app.services import ingestion_service
 from app.services.notification_parser import parse_notification
 
@@ -74,9 +74,21 @@ async def ingest_raw_notification(body: RawNotification, db: AsyncSession = Depe
 @router.patch("/notifications/{event_id}/ignore", response_model=IngestionEventRead)
 async def ignore_notification(event_id: int, db: AsyncSession = Depends(get_db)):
     """Mark an ingestion event as ignored (status=failed, review_note set)."""
-    event = await ingestion_service.update_event_status(
-        db, event_id, ingestion_service.IngestionStatus.failed, "ignored by user"
-    )
+    try:
+        event = await ingestion_service.update_event_status(
+            db, event_id, ingestion_service.IngestionStatus.failed, "ignored by user"
+        )
+    except ingestion_service.TransferConfirmError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return event
+
+
+@router.post("/notifications/{event_id}/confirm-transfer", response_model=IngestionEventRead)
+async def confirm_transfer(event_id: int, data: TransferConfirm, db: AsyncSession = Depends(get_db)):
+    """내부이체 후보를 새 이체로 기록하거나 기존 이체에 연결하고 처리 완료로 바꾼다."""
+    try:
+        return await ingestion_service.confirm_transfer(db, event_id, data)
+    except ingestion_service.TransferConfirmError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)

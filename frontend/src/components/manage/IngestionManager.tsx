@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Button, Modal, Select, Table, Tag, Typography } from 'antd';
 import { getIngestionEvents, getAccounts, ingestNotification, ignoreIngestionEvent } from '../../api';
 import type { ApiIngestionEvent, ApiAccount } from '../../api/types';
+import { TransferReviewModal } from '../TransferReviewModal';
 
 const { Text } = Typography;
 
@@ -29,7 +30,7 @@ function fmtTime(iso: string) {
 
 // 서버가 review_note의 ';' 구분 항목으로 넣는 내부이체 후보 코드(정확히 일치할 때만 이체 후보).
 const INTERNAL_TRANSFER_CODE = 'internal_transfer_candidate';
-const TRANSFER_GUIDE = '내 계좌 간 이체로 보입니다. 출금·입금 계좌를 확인한 뒤 거래 관리에서 이체로 기록하세요.';
+const TRANSFER_GUIDE = '내 계좌 간 이체로 보입니다. 출금·입금 계좌를 확인한 뒤 이체 확정을 눌러 기록하세요.';
 
 function isTransferCandidate(note: string | null): boolean {
   return (note ?? '').split(';').some(p => p.trim() === INTERNAL_TRANSFER_CODE);
@@ -48,6 +49,7 @@ export function IngestionManager({ onChanged }: Props) {
   const [targetEvent, setTargetEvent] = useState<ApiIngestionEvent | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<number | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
+  const [transferEvent, setTransferEvent] = useState<ApiIngestionEvent | null>(null);
 
   async function load() {
     setLoading(true);
@@ -149,6 +151,9 @@ export function IngestionManager({ onChanged }: Props) {
           {!isTransferCandidate(record.review_note) && (
             <Button size="small" type="primary" onClick={() => openCreate(record)}>거래 생성</Button>
           )}
+          {isTransferCandidate(record.review_note) && !record.is_cancel && (
+            <Button size="small" type="primary" onClick={() => setTransferEvent(record)}>이체 확정</Button>
+          )}
           <Button size="small" danger onClick={() => handleIgnore(record)}>무시</Button>
         </span>
       ),
@@ -242,6 +247,19 @@ export function IngestionManager({ onChanged }: Props) {
           options={accounts.map(a => ({ value: a.id, label: a.name }))}
         />
       </Modal>
+
+      {transferEvent && (
+        <TransferReviewModal
+          event={transferEvent}
+          accounts={accounts}
+          onClose={() => setTransferEvent(null)}
+          onDone={async () => {
+            setTransferEvent(null);
+            await load();
+            onChanged?.();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -107,5 +107,18 @@ export const ingestNotification = (body: {
   source: string; external_key: string; merchant?: string | null;
   amount?: number | null; approved_at?: string | null; is_cancel?: boolean; account_id: number;
 }) => api.post<ApiIngestionEvent>('/ingestion/notifications', body);
+export interface ExistingTransferCandidate {
+  id: number; amount: number; occurred_on: string;
+  from_account_id: number; to_account_id: number;
+  merchant: string | null; memo: string | null;
+}
+export type TransferConfirmBody = {
+  from_account_id: number; to_account_id: number; amount: number; occurred_on: string;
+} & (
+  | { mode: 'create'; allow_duplicate: boolean }
+  | { mode: 'link'; existing_transaction_id: number }
+);
+export const confirmTransfer = (eventId: number, body: TransferConfirmBody) =>
+  api.post<ApiIngestionEvent>(`/ingestion/notifications/${eventId}/confirm-transfer`, body);
 export const ignoreIngestionEvent = (id: number) =>
   api.patch<ApiIngestionEvent>(`/ingestion/notifications/${id}/ignore`, {});

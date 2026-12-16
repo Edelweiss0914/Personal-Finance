@@ -57,7 +57,7 @@ function App() {
               children: (
                 <>
                   <Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} />
-                  <ReviewQueue />
+                  <ReviewQueue onChanged={reload} />
                 </>
               ),
             },
