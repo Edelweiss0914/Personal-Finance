@@ -6,6 +6,9 @@ import { CategoriesManager } from './manage/CategoriesManager';
 import { PurposeFundsManager } from './manage/PurposeFundsManager';
 import { BudgetPeriodsManager } from './manage/BudgetPeriodsManager';
 import { IngestionManager } from './manage/IngestionManager';
+import { CardsManager } from './manage/CardsManager';
+import { SubscriptionsManager } from './manage/SubscriptionsManager';
+import { PurchaseGoalsManager } from './manage/PurchaseGoalsManager';
 
 interface Props {
   onChanged?: () => void;
@@ -19,7 +22,10 @@ export function ManagePanel({ onChanged }: Props) {
     { key: 'categories',    label: '카테고리', children: <CategoriesManager onChanged={() => setCatVersion(v => v + 1)} /> },
     { key: 'purpose-funds', label: '목적자금', children: <PurposeFundsManager onChanged={onChanged} /> },
     { key: 'budgets',       label: '예산 기간', children: <BudgetPeriodsManager key={catVersion} onChanged={onChanged} /> },
-    { key: 'ingestion',     label: '알림 수신', children: <IngestionManager onChanged={onChanged} /> },
+    { key: 'ingestion',     label: '알림 수신',  children: <IngestionManager onChanged={onChanged} /> },
+    { key: 'cards',         label: '카드',       children: <CardsManager onChanged={onChanged} /> },
+    { key: 'subscriptions', label: '구독',       children: <SubscriptionsManager onChanged={onChanged} /> },
+    { key: 'purchase-goals',label: '구매 목표',  children: <PurchaseGoalsManager onChanged={onChanged} /> },
   ];
 
   return (

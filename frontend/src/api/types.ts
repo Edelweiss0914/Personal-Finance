@@ -141,6 +141,67 @@ export interface CategoryCreate {
   kind: string;
 }
 
+export interface ApiCard {
+  id: number;
+  name: string;
+  liability_account_id: number;
+  settlement_account_id: number;
+  payment_day: number;
+  active: boolean;
+  created_at: string;
+}
+
+export interface ApiSubscription {
+  id: number;
+  name: string;
+  expected_amount: number;
+  recurrence: string;
+  next_due: string | null;
+  payment_day: number | null;
+  account_id: number | null;
+  linked_transaction_id: number | null;
+  active: boolean;
+  note: string | null;
+  created_at: string;
+}
+
+export interface ApiPurchaseGoal {
+  id: number;
+  name: string;
+  price: number;
+  priority: number;
+  target_date: string | null;
+  note: string | null;
+  status: 'wishlist' | 'planned' | 'purchased' | 'cancelled';
+  purchased_transaction_id: number | null;
+  created_at: string;
+}
+
+export interface CardCreate {
+  name: string;
+  liability_account_id: number;
+  settlement_account_id: number;
+  payment_day: number;
+}
+
+export interface SubscriptionCreate {
+  name: string;
+  expected_amount: number;
+  recurrence?: string;
+  next_due?: string;
+  payment_day?: number;
+  account_id?: number;
+  note?: string;
+}
+
+export interface PurchaseGoalCreate {
+  name: string;
+  price: number;
+  priority?: number;
+  target_date?: string;
+  note?: string;
+}
+
 export interface ApiIngestionEvent {
   id: number;
   source: string;

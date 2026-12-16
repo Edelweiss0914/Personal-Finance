@@ -4,6 +4,8 @@ import type {
   ApiPurposeFund, ApiObligation, ApiDashboard,
   AccountCreate, TransactionCreate, PurposeFundCreate,
   ObligationCreate, CategoryCreate, ApiIngestionEvent,
+  ApiCard, ApiSubscription, ApiPurchaseGoal,
+  CardCreate, SubscriptionCreate, PurchaseGoalCreate,
 } from './types';
 
 // Accounts
@@ -78,6 +80,22 @@ export const updateAllocation = (allocId: number, body: { allocated?: number; pr
   api.patch<unknown>(`/budget-periods/allocations/${allocId}`, body);
 export const deleteAllocation = (allocId: number) =>
   api.delete(`/budget-periods/allocations/${allocId}`);
+
+// Cards
+export const getCards = () => api.get<ApiCard[]>('/cards');
+export const createCard = (body: CardCreate) => api.post<ApiCard>('/cards', body);
+
+// Subscriptions
+export const getSubscriptions = () => api.get<ApiSubscription[]>('/subscriptions');
+export const createSubscription = (body: SubscriptionCreate) => api.post<ApiSubscription>('/subscriptions', body);
+export const updateSubscription = (id: number, body: Partial<{ expected_amount: number; next_due: string; active: boolean; note: string }>) =>
+  api.patch<ApiSubscription>(`/subscriptions/${id}`, body);
+
+// Purchase Goals
+export const getPurchaseGoals = () => api.get<ApiPurchaseGoal[]>('/purchase-goals');
+export const createPurchaseGoal = (body: PurchaseGoalCreate) => api.post<ApiPurchaseGoal>('/purchase-goals', body);
+export const updatePurchaseGoal = (id: number, body: Partial<{ name: string; price: number; priority: number; target_date: string; note: string; status: string }>) =>
+  api.patch<ApiPurchaseGoal>(`/purchase-goals/${id}`, body);
 
 // Dashboard
 export const getDashboard = () => api.get<ApiDashboard>('/dashboard');
