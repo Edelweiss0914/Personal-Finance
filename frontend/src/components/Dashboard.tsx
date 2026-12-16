@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Alert,
@@ -30,8 +30,7 @@ import {
   totalBalance,
   protectedAmount,
   totalObligations,
-  remainingBudgetCoverage,
-  freeAmount,
+  spendableAmount,
   budgetOverrun,
   totalIncome,
   totalExpense,
@@ -41,8 +40,31 @@ import {
   spendingBreakdown,
   unconfirmedCancelCount,
 } from '../logic/calculations';
+import type { SpendableScope } from '../logic/calculations';
 
 const { Title, Text } = Typography;
+
+/** 화면 안에서만 쓰는 임시 선택값. 저장하지 않으며 새로고침하면 처음 상태로 돌아간다. */
+const EMPTY_SCOPE: SpendableScope = {
+  cashAccountIds: [],
+  essentialBudgetIds: [],
+  confirmNoProtected: false,
+  confirmNoEssential: false,
+  planDecisions: {},
+  obligationDecisions: {},
+  itemBudgets: {},
+  planSameAs: {},
+};
+
+function withKey<T>(rec: Record<string, T>, key: string, value: T | ''): Record<string, T> {
+  const next = { ...rec };
+  if (value === '') delete next[key]; else next[key] = value;
+  return next;
+}
+function toggle(list: string[], id: string, on: boolean): string[] {
+  const rest = list.filter(x => x !== id);
+  return on ? [...rest, id] : rest;
+}
 
 interface Props {
   state: FinancialState;
@@ -79,11 +101,12 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
   const B = useMemo(() => totalBalance(state.accounts), [state.accounts]);
   const P = useMemo(() => protectedAmount(state.purposeFunds), [state.purposeFunds]);
   const U = useMemo(() => totalObligations(state.obligations), [state.obligations]);
-  const E = useMemo(
-    () => remainingBudgetCoverage(state.budgets, state.obligations),
-    [state.budgets, state.obligations]
+  const [scope, setScope] = useState<SpendableScope>(EMPTY_SCOPE);
+  const periodRange = useMemo(
+    () => (currentPeriod ? { start: new Date(currentPeriod.start_date), end: new Date(currentPeriod.end_date) } : null),
+    [currentPeriod]
   );
-  const freeResult = useMemo(() => freeAmount(state), [state]);
+  const spend = useMemo(() => spendableAmount(state, periodRange, scope), [state, periodRange, scope]);
 
   const income = useMemo(
     () => totalIncome(state.transactions, PERIOD_START, PERIOD_END),
@@ -226,28 +249,52 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     overrun: budgetOverrun(b),
   }));
 
-  // ── Calc breakdown table ──────────────────────────────────────────
+  // ── 자유소비 가능액 상세: 같은 계산 결과(spend)로 요약과 상세를 그린다 ─────────────
   const calcColumns = [
     { dataIndex: 'label', key: 'label' },
     { dataIndex: 'value', key: 'value', align: 'right' as const },
   ];
-
-  const fmtOrUnknown = (v: number | null) =>
-    v === null ? <Text type="warning">미확인</Text> : <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span>;
-
+  const num = (v: number | undefined, color?: string) => (
+    v === undefined
+      ? <Text type="secondary">-</Text>
+      : <Text style={{ color, fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
+  );
+  const parts = spend.parts ?? undefined;
   const calcData = [
-    { key: 'B', label: '계좌 잔액 합계 (B)', value: fmtOrUnknown(B) },
-    { key: 'P', label: <Text type="secondary">- 보호 자금 (P)</Text>, value: <Text style={{ color: '#dc2626' }}>{B !== null ? fmtOrUnknown(P) : fmtOrUnknown(null)}</Text> },
-    { key: 'U', label: <Text type="secondary">- 미결제 의무 (U)</Text>, value: <Text style={{ color: '#dc2626' }}>{fmtOrUnknown(U)}</Text> },
-    { key: 'E', label: <Text type="secondary">- 남은 예산 커버 필요액 (E)</Text>, value: <Text style={{ color: '#dc2626' }}>{fmtOrUnknown(E)}</Text> },
+    { key: 'cash', label: <span>포함 현금 잔액</span>, value: num(parts?.cash) },
+    { key: 'protected', label: <span><Text type="secondary">− </Text>보호 자금</span>, value: num(parts?.protectedTotal, '#dc2626') },
+    { key: 'card', label: <span><Text type="secondary">− </Text>카드 채무</span>, value: num(parts?.cardDebt, '#dc2626') },
+    { key: 'obl', label: <span><Text type="secondary">− </Text>수동 의무</span>, value: num(parts?.obligations, '#dc2626') },
+    { key: 'plans', label: <span><Text type="secondary">− </Text>납부 예정(M4)</span>, value: num(parts?.plans, '#dc2626') },
+    { key: 'budget', label: <span><Text type="secondary">− </Text>남은 필수예산 (추가 확보분)</span>, value: num(parts?.budgetReserve, '#dc2626') },
     {
       key: 'free',
-      label: '= 미배정 여유',
-      value: freeResult.isPending
+      label: <span>{spend.shortfall !== null ? '= 부족액 (자유소비 가능액이 마이너스)' : '= 자유소비 가능액'}</span>,
+      value: spend.status === 'pending'
         ? <Text style={{ color: '#d97706', fontWeight: 700 }}>계산 보류</Text>
-        : <Text style={{ color: freeResult.amount !== null && freeResult.amount < 0 ? '#dc2626' : freeResult.amount !== null && freeResult.amount > 0 ? '#16a34a' : undefined, fontVariantNumeric: 'tabular-nums', fontWeight: 700 }}>{fmt(freeResult.amount as number)}</Text>,
+        : <Text style={{ color: spend.shortfall !== null ? '#dc2626' : '#16a34a', fontVariantNumeric: 'tabular-nums', fontWeight: 700 }}>{fmtSigned(spend.amount as number)}</Text>,
     },
   ];
+  const deductLines = spend.lines.filter(l => l.kind === 'deduct');
+  const otherLines = spend.lines.filter(l => l.kind !== 'deduct');
+
+  // ── 범위 선택(화면 안 임시값) ────────────────────────────────────────
+  const cashChoices = state.accounts.filter(a => a.kind !== 'card');
+  const pendingPlans = (state.paymentPlans ?? []).filter(p => spend.review.plans.includes(p.id));
+  const selectStyle = { fontSize: 12, marginLeft: 6, maxWidth: 220 };
+  const protectedInScope = state.purposeFunds.some(f => f.isProtected && scope.cashAccountIds.includes(f.accountId));
+  const budgetOptions = state.budgets.filter(b => scope.essentialBudgetIds.includes(b.id));
+  const budgetSelect = (key: string, name: string) => (
+    <select
+      aria-label={`필수예산 안 ${name}`}
+      style={selectStyle}
+      value={scope.itemBudgets[key] ?? ''}
+      onChange={e => setScope(s => ({ ...s, itemBudgets: withKey(s.itemBudgets, key, e.target.value) }))}
+    >
+      <option value="">필수예산 밖/모름</option>
+      {budgetOptions.map(b => <option key={b.id} value={b.id}>{b.category} 안</option>)}
+    </select>
+  );
 
   // ── 확인할 정보 ───────────────────────────────────────────────────
   type CheckItem = { key: string; icon: ReactNode; text: string; color: string };
@@ -350,7 +397,7 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
               formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
               valueStyle={{ fontSize: 22, fontWeight: 700, color: '#dc2626' }}
             />
-            <Text type="secondary" style={{ fontSize: 12 }}>카드대금 포함</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>수동 등록 의무 (카드 채무는 자유소비 가능액에서 별도 공제)</Text>
           </Card>
         </Col>
         <Col xs={24} sm={12} lg={6}>
@@ -359,34 +406,32 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
             className="card-highlight"
             style={{ height: '100%', borderLeft: '3px solid #2563eb' }}
           >
-            {freeResult.isPending ? (
-              <>
-                <div style={{ fontSize: 12, color: '#4b5565', marginBottom: 8 }}>
-                  <TrendingUp size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미배정 여유
-                </div>
-                <Text style={{ color: '#d97706', fontWeight: 700, fontSize: 22 }}>계산 보류</Text>
-                {freeResult.reasons.length > 0 && (
-                  <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-                    {freeResult.reasons.join(', ')}
-                  </Text>
-                )}
-              </>
-            ) : (
-              <Statistic
-                title={<span><TrendingUp size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />미배정 여유</span>}
-                value={freeResult.amount !== null ? freeResult.amount : undefined}
-                formatter={v => v !== undefined ? fmt(v as number) : <Text type="warning">미확인</Text>}
-                valueStyle={{
-                  fontSize: 22,
-                  fontWeight: 700,
-                  color: freeResult.amount !== null && freeResult.amount < 0
-                    ? '#dc2626'
-                    : freeResult.amount !== null && freeResult.amount > 0
-                    ? '#2563eb'
-                    : undefined,
-                }}
-              />
-            )}
+            <div data-testid="spendable-headline">
+              <div style={{ fontSize: 12, color: '#4b5565', marginBottom: 8 }}>
+                <TrendingUp size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />자유소비 가능액
+              </div>
+              {spend.status === 'pending' ? (
+                <>
+                  <Text style={{ color: '#d97706', fontWeight: 700, fontSize: 22 }}>계산 보류</Text>
+                  <div style={{ fontSize: 12, marginTop: 4, color: '#6b7280' }}>
+                    {spend.reasons.slice(0, 3).map(r => <div key={r}>· {r}</div>)}
+                    {spend.reasons.length > 3 && <div>외 {spend.reasons.length - 3}건 (아래 상세 참고)</div>}
+                  </div>
+                </>
+              ) : spend.shortfall !== null ? (
+                <>
+                  <Text style={{ color: '#dc2626', fontWeight: 700, fontSize: 12, display: 'block' }}>부족액</Text>
+                  <Text style={{ color: '#dc2626', fontWeight: 700, fontSize: 22, fontVariantNumeric: 'tabular-nums' }}>{fmt(spend.shortfall)}</Text>
+                </>
+              ) : (
+                <Text style={{ color: (spend.amount as number) > 0 ? '#2563eb' : undefined, fontWeight: 700, fontSize: 22, fontVariantNumeric: 'tabular-nums' }}>
+                  {fmt(spend.amount as number)}
+                </Text>
+              )}
+              <Text type="secondary" style={{ fontSize: 11, display: 'block', marginTop: 6 }}>
+                선택한 범위 기준 · 화면에서만 확인, 저장하지 않음
+              </Text>
+            </div>
           </Card>
         </Col>
       </Row>
@@ -394,6 +439,120 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
       <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 20 }}>
         ※ 총 잔액은 자유소비 가능액이 아닙니다.
       </Text>
+
+      {/* 자유소비 가능액 범위: 화면 안에서만 쓰는 임시 선택(저장 없음) */}
+      <Card title="자유소비 가능액 확인 범위" size="small" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+          아래 선택은 이 화면에서만 쓰며 저장하지 않습니다. 고르지 않은 항목은 0원으로 보지 않고 계산을 보류합니다.
+        </Text>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+          <div>
+            <strong>현금으로 볼 계좌</strong>
+            {cashChoices.length === 0 && <Text type="secondary"> 선택할 수 있는 계좌 없음</Text>}
+            {cashChoices.map(a => (
+              <label key={a.id} style={{ marginLeft: 12 }}>
+                <input
+                  type="checkbox"
+                  aria-label={`포함 계좌 ${a.name}`}
+                  checked={scope.cashAccountIds.includes(a.id)}
+                  onChange={e => setScope(s => ({ ...s, cashAccountIds: toggle(s.cashAccountIds, a.id, e.target.checked) }))}
+                /> {a.name}
+              </label>
+            ))}
+            {scope.cashAccountIds.length > 0 && !protectedInScope && (
+              <label style={{ marginLeft: 12, color: '#d97706' }}>
+                <input
+                  type="checkbox"
+                  aria-label="보호자금 없음 확인"
+                  checked={scope.confirmNoProtected}
+                  onChange={e => setScope(s => ({ ...s, confirmNoProtected: e.target.checked }))}
+                /> 선택한 계좌에 보호자금이 없음을 확인
+              </label>
+            )}
+          </div>
+          <div>
+            <strong>필수 예산</strong>
+            {state.budgets.length === 0 && <Text type="secondary"> 이번 기간 예산 없음</Text>}
+            {state.budgets.map(b => (
+              <label key={b.id} style={{ marginLeft: 12 }}>
+                <input
+                  type="checkbox"
+                  aria-label={`필수 예산 ${b.category}`}
+                  checked={scope.essentialBudgetIds.includes(b.id)}
+                  onChange={e => setScope(s => ({ ...s, essentialBudgetIds: toggle(s.essentialBudgetIds, b.id, e.target.checked) }))}
+                /> {b.category}
+              </label>
+            ))}
+            {scope.essentialBudgetIds.length === 0 && (
+              <label style={{ marginLeft: 12, color: '#d97706' }}>
+                <input
+                  type="checkbox"
+                  aria-label="필수 예산 없음 확인"
+                  checked={scope.confirmNoEssential}
+                  onChange={e => setScope(s => ({ ...s, confirmNoEssential: e.target.checked }))}
+                /> 필수 예산이 없음을 확인
+              </label>
+            )}
+          </div>
+          {state.obligations.length > 0 && (
+            <div>
+              <strong>수동 의무</strong>
+              {state.obligations.map(o => (
+                <div key={o.id} style={{ marginLeft: 12, marginTop: 2 }}>
+                  {o.description} {Number.isFinite(o.remainingAmount) ? fmt(o.remainingAmount) : '금액 미확인'}
+                  {spend.review.obligations[o.id] && (
+                    <select
+                      aria-label={`중복 확인 ${o.description}`}
+                      style={selectStyle}
+                      value={scope.obligationDecisions[o.id] ?? ''}
+                      onChange={e => setScope(s => ({ ...s, obligationDecisions: withKey(s.obligationDecisions, o.id, e.target.value as 'separate' | 'duplicate' | '') }))}
+                    >
+                      <option value="">중복 여부 선택 ({spend.review.obligations[o.id].join(', ')})</option>
+                      <option value="separate">카드 채무·예산 사용과 별개 (공제)</option>
+                      <option value="duplicate">이미 반영됨 (중복, 제외)</option>
+                    </select>
+                  )}
+                  {budgetSelect(`obl:${o.id}`, o.description)}
+                </div>
+              ))}
+            </div>
+          )}
+          {pendingPlans.length > 0 && (
+            <div>
+              <strong>이번 기간 미연결 납부 예정(M4)</strong>
+              {pendingPlans.map(p => (
+                <div key={p.id} style={{ marginLeft: 12, marginTop: 2 }}>
+                  {p.name} {fmt(p.expectedAmount)} · {p.dueDate ?? '날짜 미정'}
+                  <select
+                    aria-label={`예정 확인 ${p.name}`}
+                    style={selectStyle}
+                    value={scope.planDecisions[p.id] ?? ''}
+                    onChange={e => setScope(s => ({ ...s, planDecisions: withKey(s.planDecisions, p.id, e.target.value as 'include' | 'out' | '') }))}
+                  >
+                    <option value="">선택 안 함 (보류)</option>
+                    <option value="include">이번에 확보</option>
+                    <option value="out">범위 밖</option>
+                  </select>
+                  {scope.planDecisions[p.id] === 'include' && (
+                    <>
+                      <select
+                        aria-label={`같은 수동 의무 ${p.name}`}
+                        style={selectStyle}
+                        value={scope.planSameAs[p.id] ?? ''}
+                        onChange={e => setScope(s => ({ ...s, planSameAs: withKey(s.planSameAs, p.id, e.target.value) }))}
+                      >
+                        <option value="">같은 수동 의무 없음</option>
+                        {state.obligations.map(o => <option key={o.id} value={o.id}>{o.description}와 같은 건</option>)}
+                      </select>
+                      {!scope.planSameAs[p.id] && budgetSelect(`plan:${p.id}`, p.name)}
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Card>
 
       {/* Period summary */}
       <Card title="이번 기간" style={sectionStyle} styles={{ body: cardBodyStyle }}>
@@ -525,21 +684,51 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
       </Card>
 
       {/* Free amount breakdown */}
-      <Card title="여유 계산 상세" style={sectionStyle} styles={{ body: cardBodyStyle }}>
-        <Table
-          size="small"
-          showHeader={false}
-          pagination={false}
-          scroll={{ x: 'max-content' }}
-          dataSource={calcData}
-          columns={calcColumns}
-          rowClassName={row => row.key === 'free' ? 'calc-result' : ''}
-        />
-        {freeResult.isPending && freeResult.reasons.length > 0 && (
-          <div style={{ marginTop: 10, padding: '8px 12px', background: '#fffbeb', borderRadius: 8, fontSize: 12, color: '#d97706' }}>
-            {freeResult.reasons.map(r => <div key={r}>· {r}</div>)}
-          </div>
-        )}
+      <Card title="자유소비 가능액 상세" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+        <div data-testid="spendable-detail">
+          <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+            기준일 {spend.basis.referenceDate}
+            {spend.basis.periodStart && ` · 급여 기간 ${spend.basis.periodStart} ~ ${spend.basis.periodEnd}`}
+            {` · 포함 계좌 ${spend.basis.accountIds.length}개 · 필수 예산 ${spend.basis.budgetIds.length}개`}
+          </Text>
+          <Table
+            size="small"
+            showHeader={false}
+            pagination={false}
+            scroll={{ x: 'max-content' }}
+            dataSource={calcData}
+            columns={calcColumns}
+            rowClassName={row => row.key === 'free' ? 'calc-result' : ''}
+          />
+          {spend.status === 'pending' && spend.reasons.length > 0 && (
+            <div style={{ marginTop: 10, padding: '8px 12px', background: '#fffbeb', borderRadius: 8, fontSize: 12, color: '#d97706' }}>
+              <div style={{ fontWeight: 600 }}>계산 보류 이유 — 0원이나 안전한 금액으로 보지 않습니다</div>
+              {spend.reasons.map(r => <div key={r}>· {r}</div>)}
+            </div>
+          )}
+          {deductLines.length > 0 && (
+            <div style={{ marginTop: 10, fontSize: 12 }}>
+              <div style={{ fontWeight: 600 }}>별도로 공제한 항목</div>
+              {deductLines.map(l => (
+                <div key={l.key}>· {`${l.label}: ${fmt(l.amount)}${l.reason ? ` (${l.reason})` : ''}`}</div>
+              ))}
+            </div>
+          )}
+          {otherLines.length > 0 && (
+            <div style={{ marginTop: 10, fontSize: 12, color: '#6b7280' }}>
+              <div style={{ fontWeight: 600 }}>공제하지 않은 항목과 이유</div>
+              {otherLines.map(l => (
+                <div key={l.key}>· {`${l.label}${l.listed !== undefined ? ` ${fmt(l.listed)}` : ''}: ${l.reason ?? ''}`}</div>
+              ))}
+            </div>
+          )}
+          {spend.notes.length > 0 && (
+            <div style={{ marginTop: 10, fontSize: 12, color: '#2563eb' }}>
+              <div style={{ fontWeight: 600 }}>참고·확인 항목 (금액에 더하지 않음)</div>
+              {spend.notes.map(n => <div key={n}>· {n}</div>)}
+            </div>
+          )}
+        </div>
       </Card>
 
       {/* 확인할 정보 */}

@@ -60,6 +60,16 @@ export interface ApiBudgetAllocation {
   recognized_expense: number;
   remaining: number;
   overrun: number;
+  /** 사용·배정 기록. kind='usage'의 transaction_id가 예산 사용에 반영된 거래다. */
+  movements?: ApiBudgetMovement[];
+}
+
+export interface ApiBudgetMovement {
+  id: number;
+  kind: string;
+  amount: number;
+  note: string | null;
+  transaction_id: number | null;
 }
 
 export interface ApiBudgetPeriod {

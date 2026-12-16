@@ -60,6 +60,24 @@ export interface Budget {
   periodEnd: Date;
   targetAmount: number;
   recognizedExpense: number;
+  /** 서버가 계산한 남은 예산(양수 부분). 없으면 목표-사용으로 계산한다. */
+  remaining?: number;
+  /** 이 예산 사용에 반영된 거래 ID. undefined = 근거를 받지 못함(없음과 구분). */
+  usageTransactionIds?: string[];
+}
+
+/** 화면용 납부 예정(M4). 표시·계산 전용이며 소비·채무·의무를 만들지 않는다. */
+export interface PaymentPlanItem {
+  id: string;
+  name: string;
+  /** 서버는 양수만 허용한다. 양수가 아니면 계산을 보류한다. */
+  expectedAmount: number;
+  /** 'YYYY-MM-DD' 또는 날짜 미정(null) */
+  dueDate: string | null;
+  state: 'undated' | 'upcoming' | 'today' | 'overdue' | 'linked' | 'refund_check';
+  /** 연결된 거래 ID. 연결되어 있으면 이미 원장에 반영된 지출이다. */
+  transactionId: string | null;
+  refundCheckNeeded: boolean;
 }
 
 /**
@@ -70,6 +88,8 @@ export interface CardSummary {
   cardId: string;
   name: string;
   settlementAccountId: string;
+  /** 카드 채무가 쌓이는 계좌. 전체 채무는 이 계좌의 음수 장부 잔액으로 한 번만 공제한다. */
+  liabilityAccountId: string;
   /** 대조·연결이 확인된 명세서의 미납 합계 */
   outstanding: number;
   /** 미납이 남은 확정 명세서 중 가장 이른 입력 결제일 */
@@ -89,4 +109,11 @@ export interface FinancialState {
   referenceDate: Date;
   /** undefined = 카드 자료를 쓰지 않는 화면, null = 카드 자료를 읽지 못함(0원이 아니라 미확인) */
   cards?: CardSummary[] | null;
+  /** undefined = 조회 상태 미확인, null = 납부 예정을 읽지 못함(없음이 아님) */
+  paymentPlans?: PaymentPlanItem[] | null;
+  /**
+   * 계좌·거래·예산·목적자금·의무 조회 결과. 'failed'면 보이는 값은 이전 응답일 수 있다.
+   * undefined = 아직 확인되지 않음. 'ok'가 아니면 자유소비 가능액을 확정하지 않는다.
+   */
+  coreLoad?: 'ok' | 'failed';
 }

@@ -106,6 +106,326 @@ export function freeAmount(state: FinancialState): FreeAmountResult {
   return { amount, isPending: false, reasons: [] };
 }
 
+// ── M5 / D018: 자유소비 가능액 ─────────────────────────────────────────────────
+// 자유소비 가능액 = 포함 현금 잔액 − 보호자금 − 전체 카드채무 − 수동 의무 − M4 예정 확보액 − 남은 필수예산(추가 확보분)
+// 범위·필수 분류·중복 판단은 화면에서만 확인하는 임시값(SpendableScope)이며 저장하지 않는다.
+// 모르는 값·빈 목록·조회 실패를 0원이나 확정 안전액으로 바꾸지 않고 '보류'와 이유로 돌려준다.
+
+export interface SpendableScope {
+  /** 현금으로 합산할 계좌 ID (카드 채무계좌 제외) */
+  cashAccountIds: string[];
+  /** 사용자가 필수로 고른 예산 ID */
+  essentialBudgetIds: string[];
+  /** 선택한 계좌에 확인된 보호자금이 없음을 사용자가 확인함 (미입력과 구분) */
+  confirmNoProtected: boolean;
+  /** 필수 예산이 없음을 사용자가 확인함 */
+  confirmNoEssential: boolean;
+  /** 미연결 납부 예정별 선택: 이번에 확보 / 범위 밖 */
+  planDecisions: Record<string, 'include' | 'out'>;
+  /** 중복 의심 수동 의무별 선택: 별개로 공제 / 중복이라 제외 */
+  obligationDecisions: Record<string, 'separate' | 'duplicate'>;
+  /** 'obl:<id>' | 'plan:<id>' → 그 항목이 들어 있는 필수 예산 ID */
+  itemBudgets: Record<string, string>;
+  /** 납부 예정 ID → 같은 건인 수동 의무 ID (한 번만 공제) */
+  planSameAs: Record<string, string>;
+}
+
+export interface SpendableLine {
+  key: string;
+  label: string;
+  kind: 'deduct' | 'excluded' | 'next' | 'evidence';
+  /** 실제로 공제한 금액 (제외·참고는 0) */
+  amount: number;
+  /** 원래 금액 (표시용) */
+  listed?: number;
+  reason?: string;
+}
+
+export interface SpendableParts {
+  cash: number;
+  protectedTotal: number;
+  cardDebt: number;
+  obligations: number;
+  plans: number;
+  /** 남은 필수예산 중 별도 공제분을 뺀 추가 확보액 */
+  budgetReserve: number;
+}
+
+export interface SpendableResult {
+  status: 'ok' | 'pending';
+  /** 보류면 null. 음수는 부호를 유지한다. */
+  amount: number | null;
+  /** 확인된 결과가 음수일 때의 부족액(양수) */
+  shortfall: number | null;
+  reasons: string[];
+  /** 결과를 바꾸지 않는 참고·확인 항목 */
+  notes: string[];
+  lines: SpendableLine[];
+  parts: SpendableParts | null;
+  /** 화면에서 사용자가 직접 확인해야 하는 항목: 중복 의심 의무(ID → 의심 이유), 이번 기간 미연결 예정 ID */
+  review: { obligations: Record<string, string[]>; plans: string[] };
+  /** M6/M7이 재사용할 기준일·기간·범위·출처 ID */
+  basis: {
+    referenceDate: string;
+    periodStart: string | null;
+    periodEnd: string | null;
+    accountIds: string[];
+    budgetIds: string[];
+    obligationIds: string[];
+    planIds: string[];
+  };
+}
+
+function numberLabel(n: number): string {
+  return n.toLocaleString('ko-KR') + '원';
+}
+
+function localDateKey(d: Date): string {
+  if (!isValidDate(d)) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function spendableAmount(
+  state: FinancialState,
+  period: { start: Date; end: Date } | null,
+  scope: SpendableScope
+): SpendableResult {
+  const reasons: string[] = [];
+  const notes: string[] = [];
+  const lines: SpendableLine[] = [];
+  const review: SpendableResult['review'] = { obligations: {}, plans: [] };
+  const addReason = (r: string) => { if (!reasons.includes(r)) reasons.push(r); };
+
+  // 1. 조회 상태와 기간
+  if (state.coreLoad !== 'ok') {
+    addReason(state.coreLoad === 'failed'
+      ? '조회 실패: 계좌·거래·예산 자료를 새로 읽지 못해 이전 자료일 수 있습니다'
+      : '조회 상태 미확인: 자료를 아직 확인하지 못했습니다');
+  }
+  const periodOk = period !== null && isValidRange(period.start, period.end);
+  if (!periodOk) addReason('유효한 급여 예산 기간이 없거나 하나로 정할 수 없습니다 (기간 없음·겹침)');
+
+  // 2. 현금 계좌
+  const accountById = new Map(state.accounts.map(a => [a.id, a]));
+  const cashIds = Array.from(new Set(scope.cashAccountIds));
+  let cash = 0;
+  if (cashIds.length === 0) addReason('포함할 현금 계좌를 선택하세요');
+  for (const id of cashIds) {
+    const a = accountById.get(id);
+    if (!a) { addReason(`선택한 계좌를 찾을 수 없습니다 (${id})`); continue; }
+    if (a.kind === 'card') { addReason(`카드 채무 계좌는 현금으로 포함할 수 없습니다: ${a.name}`); continue; }
+    if (a.balance === null || !Number.isFinite(a.balance)) { addReason(`계좌 잔액 미확인: ${a.name}`); continue; }
+    cash += a.balance;
+  }
+  const cashSet = new Set(cashIds);
+
+  // 3. 보호자금: 포함한 계좌 안의 확인된 금액만 한 번 차감
+  let protectedTotal = 0;
+  let protectedCount = 0;
+  let outsideProtected = 0;
+  for (const f of state.purposeFunds) {
+    if (!f.isProtected) continue;
+    if (!cashSet.has(f.accountId)) {
+      if (f.amount !== null && Number.isFinite(f.amount)) outsideProtected += f.amount;
+      continue;
+    }
+    protectedCount += 1;
+    if (f.amount === null || !Number.isFinite(f.amount)) { addReason(`보호 자금 미확인: ${f.purpose}`); continue; }
+    protectedTotal += f.amount;
+  }
+  if (cashIds.length > 0 && protectedCount === 0 && !scope.confirmNoProtected) {
+    addReason('선택한 계좌에 보호자금이 없는지 확인하세요 (미입력과 구분)');
+  }
+  if (outsideProtected > 0) notes.push(`포함하지 않은 계좌의 보호자금 ${numberLabel(outsideProtected)}은 다시 빼지 않았습니다`);
+
+  // 4. 전체 카드 채무: 연결된 채무계좌의 음수 장부 잔액을 계좌당 한 번
+  const cards = state.cards;
+  if (cards === null) addReason('카드 자료를 읽지 못했습니다: 카드 채무를 확정할 수 없습니다');
+  else if (cards === undefined) addReason('카드 자료 조회 상태 미확인');
+  const cardAccounts = state.accounts.filter(a => a.kind === 'card');
+  const liabilityIds = new Set<string>(cardAccounts.map(a => a.id));
+  let cardDebt = 0;
+  if (cards) {
+    for (const c of cards) {
+      liabilityIds.add(c.liabilityAccountId);
+      if (!accountById.has(c.liabilityAccountId)) addReason(`카드 채무계좌를 확인할 수 없습니다: ${c.name}`);
+      if (c.outstanding > 0) {
+        notes.push(`${c.name}: 대조된 청구 미납 ${numberLabel(c.outstanding)}${c.nextDueDate ? ` (결제일 ${c.nextDueDate})` : ''} — 카드 채무에 포함되어 추가 공제 0원`);
+      }
+      if (c.unverifiedCount > 0) notes.push(`${c.name}: 대조·납부 연결 미확인 ${c.unverifiedCount}건 (확인 항목, 공제액은 장부 잔액 기준)`);
+      if (c.recheckCount > 0) notes.push(`${c.name}: 환불 재대조 ${c.recheckCount}건 (확인 항목)`);
+    }
+    for (const a of cardAccounts) {
+      if (a.balance === null || !Number.isFinite(a.balance)) { addReason(`카드 채무 잔액 미확인: ${a.name}`); continue; }
+      const linked = cards.filter(c => c.liabilityAccountId === a.id);
+      if (linked.length > 1) addReason(`카드 연결 중복: ${a.name}에 카드 ${linked.length}장이 연결되어 있습니다`);
+      if (a.balance < 0) {
+        cardDebt += -a.balance;
+        if (linked.length === 0) addReason(`카드 연결 누락: ${a.name}에 연결된 카드가 없습니다`);
+      } else if (a.balance > 0) {
+        notes.push(`${a.name}: 양수 잔액 ${numberLabel(a.balance)}은 현금에 더하거나 다른 카드 채무와 상계하지 않았습니다`);
+      }
+    }
+  }
+
+  // 5. 필수 예산
+  const budgetById = new Map(state.budgets.map(b => [b.id, b]));
+  const essentialIds = Array.from(new Set(scope.essentialBudgetIds));
+  if (essentialIds.length === 0 && !scope.confirmNoEssential) {
+    addReason('필수 예산을 선택하거나 필수 예산이 없음을 확인하세요');
+  }
+  const essential: { id: string; name: string; remaining: number }[] = [];
+  for (const id of essentialIds) {
+    const b = budgetById.get(id);
+    if (!b) { addReason(`선택한 필수 예산을 찾을 수 없습니다 (${id})`); continue; }
+    const remaining = b.remaining ?? Math.max(b.targetAmount - b.recognizedExpense, 0);
+    if (!Number.isFinite(remaining)) { addReason(`필수 예산 금액 미확인: ${b.category}`); continue; }
+    essential.push({ id, name: b.category, remaining: Math.max(remaining, 0) });
+  }
+  const usageOf = (budgetId: string) => budgetById.get(budgetId)?.usageTransactionIds;
+  const allUsage = new Set<string>();
+  let usageUnknown = false;
+  for (const b of state.budgets) {
+    if (b.usageTransactionIds === undefined) usageUnknown = true;
+    else b.usageTransactionIds.forEach(t => allUsage.add(t));
+  }
+
+  // 6. 납부 예정(M4) 조회 상태
+  const plans = state.paymentPlans;
+  if (plans === null) addReason('납부 예정을 읽지 못했습니다: 예정 확보액을 확정할 수 없습니다');
+  else if (plans === undefined) addReason('납부 예정 조회 상태 미확인');
+  const linkedPlanTx = new Set<string>((plans ?? []).filter(p => p.transactionId !== null).map(p => p.transactionId as string));
+
+  // 7. 수동 의무: 날짜와 상관없이 확인된 금액 확보, 중복 의심은 사용자 확인 후 한 번만
+  type Item = { key: string; label: string; amount: number; budgetId?: string; sourceTx?: string };
+  const deducted: Item[] = [];
+  const includedObligation = new Set<string>();
+  let obligationsTotal = 0;
+  for (const o of state.obligations) {
+    const key = `obl:${o.id}`;
+    const amt = o.remainingAmount;
+    if (typeof amt !== 'number' || !Number.isFinite(amt) || amt < 0) { addReason(`의무 금액 미확인: ${o.description}`); continue; }
+    if (amt === 0) continue;
+    const suspects: string[] = [];
+    if (liabilityIds.has(o.accountId)) suspects.push('카드 채무 계좌의 의무');
+    if (o.sourceTransactionId !== undefined) {
+      if (allUsage.has(o.sourceTransactionId)) suspects.push('예산 사용에 이미 반영된 거래');
+      if (linkedPlanTx.has(o.sourceTransactionId)) suspects.push('납부 예정에 연결된 거래');
+      if (usageUnknown) addReason(`예산 사용 근거 미확인: ${o.description}의 중복 여부를 확인할 수 없습니다`);
+    }
+    if (suspects.length > 0) {
+      review.obligations[o.id] = suspects;
+      const d = scope.obligationDecisions[o.id];
+      if (d === undefined) { addReason(`중복 확인 필요: ${o.description} (${suspects.join(', ')})`); continue; }
+      if (d === 'duplicate') {
+        lines.push({ key, label: o.description, kind: 'excluded', amount: 0, listed: amt, reason: `중복으로 제외 (${suspects.join(', ')})` });
+        continue;
+      }
+    }
+    obligationsTotal += amt;
+    includedObligation.add(o.id);
+    deducted.push({ key, label: o.description, amount: amt, budgetId: scope.itemBudgets[key], sourceTx: o.sourceTransactionId });
+    lines.push({ key, label: o.description, kind: 'deduct', amount: amt, listed: amt });
+  }
+
+  // 8. 납부 예정 분류
+  let plansTotal = 0;
+  if (plans && periodOk && period) {
+    for (const p of plans) {
+      const key = `plan:${p.id}`;
+      const validAmount = typeof p.expectedAmount === 'number' && Number.isFinite(p.expectedAmount) && p.expectedAmount > 0;
+      if (p.state === 'refund_check' || p.refundCheckNeeded) {
+        addReason(`환불 확인 필요: ${p.name} — 연결은 유지하고 재납부 여부를 확인한 뒤 계산하세요`);
+        continue;
+      }
+      if (p.transactionId !== null) {
+        lines.push({ key, label: p.name, kind: 'evidence', amount: 0, listed: validAmount ? p.expectedAmount : undefined,
+          reason: `이미 거래 #${p.transactionId}에 연결됨 — 현금 지출 또는 카드 채무에 반영되어 추가 공제 0원` });
+        continue;
+      }
+      if (!validAmount) { addReason(`예정 금액 누락: ${p.name}`); continue; }
+      let due: Date | null = null;
+      if (p.dueDate !== null) {
+        due = ISO_DATE.test(p.dueDate) ? new Date(p.dueDate) : null;
+        if (!isValidDate(due)) { addReason(`예정일 형식을 확인할 수 없습니다: ${p.name}`); continue; }
+      }
+      if (due !== null && due.getTime() > period.end.getTime()) {
+        lines.push({ key, label: p.name, kind: 'next', amount: 0, listed: p.expectedAmount,
+          reason: `다음 기간 예정(${p.dueDate}) — 이번 계산에서 제외` });
+        continue;
+      }
+      review.plans.push(p.id);
+      const decision = scope.planDecisions[p.id];
+      if (decision === undefined) {
+        addReason(due === null
+          ? `날짜 미정: ${p.name} — '이번에 확보' 또는 '범위 밖'을 선택하세요`
+          : `확인 필요: ${p.name} — 이번 기간 미연결 예정을 확보할지, 이미 기록된 거래·의무와 겹치는지 선택하세요`);
+        continue;
+      }
+      if (decision === 'out') {
+        lines.push({ key, label: p.name, kind: 'excluded', amount: 0, listed: p.expectedAmount, reason: '범위 밖(사용자 선택) — 공제하지 않음' });
+        continue;
+      }
+      const sameAs = scope.planSameAs[p.id];
+      if (sameAs) {
+        const ob = state.obligations.find(o => o.id === sameAs);
+        if (!ob || !includedObligation.has(sameAs)) {
+          addReason(`같은 수동 의무를 찾을 수 없거나 제외되었습니다: ${p.name}`);
+          continue;
+        }
+        lines.push({ key, label: p.name, kind: 'excluded', amount: 0, listed: p.expectedAmount,
+          reason: `같은 수동 의무(${ob.description})와 같은 건 — 의무에서 한 번만 공제` });
+        continue;
+      }
+      plansTotal += p.expectedAmount;
+      deducted.push({ key, label: p.name, amount: p.expectedAmount, budgetId: scope.itemBudgets[key] });
+      lines.push({ key, label: p.name, kind: 'deduct', amount: p.expectedAmount, listed: p.expectedAmount, reason: due === null ? '날짜 미정 — 이번에 확보(사용자 선택)' : undefined });
+    }
+  }
+
+  // 9. 남은 필수예산 중 추가 확보분: 같은 예산 안의 별도 공제분만큼 0원까지만 줄인다
+  let budgetReserve = 0;
+  for (const e of essential) {
+    let covered = 0;
+    for (const it of deducted) {
+      if (it.budgetId !== e.id) continue;
+      if (it.sourceTx !== undefined && usageOf(e.id)?.includes(it.sourceTx)) continue;   // 이미 예산 사용에 반영됨
+      covered += it.amount;
+    }
+    budgetReserve += Math.max(e.remaining - covered, 0);
+  }
+
+  const basis: SpendableResult['basis'] = {
+    referenceDate: localDateKey(state.referenceDate),
+    periodStart: periodOk && period ? period.start.toISOString().slice(0, 10) : null,
+    periodEnd: periodOk && period ? period.end.toISOString().slice(0, 10) : null,
+    accountIds: cashIds,
+    budgetIds: essentialIds,
+    obligationIds: Array.from(includedObligation),
+    planIds: deducted.filter(d => d.key.startsWith('plan:')).map(d => d.key.slice(5)),
+  };
+
+  if (reasons.length > 0) {
+    return { status: 'pending', amount: null, shortfall: null, reasons, notes, lines, parts: null, review, basis };
+  }
+
+  const amount = cash - protectedTotal - cardDebt - obligationsTotal - plansTotal - budgetReserve;
+  return {
+    status: 'ok',
+    amount,
+    shortfall: amount < 0 ? -amount : null,
+    reasons: [],
+    notes,
+    lines,
+    parts: { cash, protectedTotal, cardDebt, obligations: obligationsTotal, plans: plansTotal, budgetReserve },
+    review,
+    basis,
+  };
+}
+
 /**
  * Budget overrun amount for a given budget (0 if not overrun).
  */

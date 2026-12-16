@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation, CardSummary } from '../types/finance';
+import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation, CardSummary, PaymentPlanItem } from '../types/finance';
 import {
   getAccounts, getCategories, getAllTransactions,
   getCurrentBudgetPeriod, getPurposeFunds, getObligations,
-  getCards, getCardStatements,
+  getCards, getCardStatements, getPaymentPlans,
 } from '../api';
 import type {
   ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod, ApiPurposeFund, ApiObligation,
-  ApiCard, ApiCardStatement,
+  ApiCard, ApiCardStatement, ApiPaymentPlan,
 } from '../api/types';
 
 function mapAccount(a: ApiAccount): Account {
@@ -73,6 +73,23 @@ function mapBudget(alloc: ApiBudgetPeriod['allocations'][number], period: ApiBud
     periodEnd: new Date(period.end_date),
     targetAmount: alloc.total_budget,
     recognizedExpense: alloc.recognized_expense,
+    remaining: alloc.remaining,
+    // 예산 사용에 반영된 거래 ID. 서버가 기록을 주지 않으면 빈 목록이 아니라 '근거 없음(undefined)'.
+    usageTransactionIds: alloc.movements
+      ? alloc.movements.filter(mv => mv.kind === 'usage' && mv.transaction_id !== null).map(mv => String(mv.transaction_id))
+      : undefined,
+  };
+}
+
+function mapPaymentPlan(p: ApiPaymentPlan): PaymentPlanItem {
+  return {
+    id: String(p.id),
+    name: p.name,
+    expectedAmount: p.expected_amount,
+    dueDate: p.due_date,
+    state: p.state,
+    transactionId: p.transaction_id !== null ? String(p.transaction_id) : null,
+    refundCheckNeeded: p.refund_check_needed,
   };
 }
 
@@ -99,6 +116,7 @@ export function buildCardSummaries(cards: ApiCard[], statements: ApiCardStatemen
       cardId: String(c.id),
       name: c.name,
       settlementAccountId: String(c.settlement_account_id),
+      liabilityAccountId: String(c.liability_account_id),
       outstanding: open.reduce((sum, s) => sum + s.remaining_amount, 0),
       nextDueDate: dues[0] ?? null,
       unverifiedCount: mine.filter(s => s.status !== 'pending' && !(s.reconciled && !s.payment_unconfirmed)).length,
@@ -112,7 +130,7 @@ export interface FinancialDataState {
   setState: (s: FinancialState) => void;
   loading: boolean;
   error: string | null;
-  reload: () => void;
+  reload: () => Promise<void>;
   currentPeriod: ApiBudgetPeriod | null;
 }
 
@@ -131,8 +149,11 @@ export function useFinancialData(): FinancialDataState {
   const [error, setError] = useState<string | null>(null);
   const [currentPeriod, setCurrentPeriod] = useState<ApiBudgetPeriod | null>(null);
   const initialDone = useRef(false);
+  // 가장 최근에 시작한 요청만 화면에 반영한다 (늦게 끝난 이전 응답이 최신 값을 덮어쓰지 않게).
+  const seq = useRef(0);
 
   const load = useCallback(async () => {
+    const my = ++seq.current;
     if (!initialDone.current) setLoading(true);
     setError(null);
     try {
@@ -149,9 +170,7 @@ export function useFinancialData(): FinancialDataState {
         (categories as ApiCategory[]).map(c => [c.id, c.name])
       );
 
-      setCurrentPeriod(period);
-
-      // 카드 자료는 따로 읽는다: 실패해도 다른 화면은 그대로, 카드는 0원이 아니라 '읽지 못함'으로 표시한다.
+      // 카드·납부 예정 자료는 따로 읽는다: 실패해도 다른 화면은 그대로, 0원이 아니라 '읽지 못함'으로 표시한다.
       let cardSummaries: CardSummary[] | null = null;
       try {
         const [cards, statements] = await Promise.all([getCards(), getCardStatements()]);
@@ -159,7 +178,15 @@ export function useFinancialData(): FinancialDataState {
       } catch {
         cardSummaries = null;
       }
+      let paymentPlans: PaymentPlanItem[] | null = null;
+      try {
+        paymentPlans = (await getPaymentPlans()).items.map(mapPaymentPlan);
+      } catch {
+        paymentPlans = null;
+      }
 
+      if (my !== seq.current) return;
+      setCurrentPeriod(period);
       setState({
         accounts: (accounts as ApiAccount[]).filter(a => a.active).map(mapAccount),
         purposeFunds: (purposeFunds as ApiPurposeFund[]).map(mapPurposeFund),
@@ -170,12 +197,19 @@ export function useFinancialData(): FinancialDataState {
         obligations: (obligations as ApiObligation[]).map(o => mapObligation(o, categoryMap)),
         referenceDate: new Date(),
         cards: cardSummaries,
+        paymentPlans,
+        coreLoad: 'ok',
       });
     } catch (e) {
+      if (my !== seq.current) return;
       setError(e instanceof Error ? e.message : '데이터 로드 실패');
+      // 이전 응답을 그대로 보여주되 최신 확정값으로 쓰지 못하게 표시한다.
+      setState(prev => ({ ...prev, coreLoad: 'failed' }));
     } finally {
-      initialDone.current = true;
-      setLoading(false);
+      if (my === seq.current) {
+        initialDone.current = true;
+        setLoading(false);
+      }
     }
   }, []);
 

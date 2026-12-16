@@ -46,7 +46,7 @@ interface Mismatch {
 }
 
 /** 회차별 납부 예정. 표시 전용: 거래·원장·예산·의무 합계를 만들거나 바꾸지 않는다. */
-function PaymentPlansSection({ subs }: { subs: ApiSubscription[] }) {
+function PaymentPlansSection({ subs, onChanged }: { subs: ApiSubscription[]; onChanged?: () => void }) {
   const [plans, setPlans] = useState<ApiPaymentPlan[]>([]);
   const [asOf, setAsOf] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -129,18 +129,24 @@ function PaymentPlansSection({ subs }: { subs: ApiSubscription[] }) {
     }
     setSaving(false);
     setEditOpen(false);
-    await load();   // 저장은 성공. 목록 갱신 실패는 loadError로 따로 보인다.
+    await afterWrite();   // 저장은 성공. 목록 갱신 실패는 loadError로 따로 보인다.
+  }
+
+  // 쓰기가 성공한 뒤에만 호출: 이 화면 목록을 다시 읽고, 대시보드에는 갱신만 알린다(쓰기는 다시 보내지 않음).
+  async function afterWrite() {
+    await load();
+    onChanged?.();
   }
 
   async function handleUnlink(p: ApiPaymentPlan) {
     setRowError(null);
     try { await unlinkPaymentPlan(p.id); } catch (e) { setRowError(parseDetail(e).text); return; }
-    await load();
+    await afterWrite();
   }
   async function handleDelete(p: ApiPaymentPlan) {
     setRowError(null);
     try { await deletePaymentPlan(p.id); } catch (e) { setRowError(parseDetail(e).text); return; }
-    await load();
+    await afterWrite();
   }
 
   async function loadCandidates() {
@@ -171,7 +177,7 @@ function PaymentPlansSection({ subs }: { subs: ApiSubscription[] }) {
     }
     setLinking(false);
     setLinkTarget(null); setMismatch(null);
-    await load();
+    await afterWrite();
   }
 
   const usedTx = new Set<number>([
@@ -447,7 +453,7 @@ export function SubscriptionsManager({ onChanged }: { onChanged?: () => void }) 
         </Form>
       </Modal>
 
-      <PaymentPlansSection subs={subs} />
+      <PaymentPlansSection subs={subs} onChanged={onChanged} />
     </div>
   );
 }

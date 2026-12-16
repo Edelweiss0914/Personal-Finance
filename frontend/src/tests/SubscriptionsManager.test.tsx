@@ -223,3 +223,79 @@ describe('거래 연결·해제', () => {
     expect(within(row('환불항목')).getByRole('button', { name: '연결 해제' })).toBeTruthy();
   });
 });
+
+describe('납부 예정 변경 후 대시보드 갱신 알림 (M5)', () => {
+  it('추가 성공 후 onChanged를 한 번 알린다', async () => {
+    const onChanged = vi.fn();
+    m.createPaymentPlan.mockResolvedValue(plan({ id: 9 }));
+    render(<SubscriptionsManager onChanged={onChanged} />);
+    await screen.findByText('월세');
+    fireEvent.click(screen.getByRole('button', { name: '납부 예정 추가' }));
+    fireEvent.change(await screen.findByPlaceholderText('예: 월세'), { target: { value: '통신비' } });
+    fireEvent.change(screen.getByPlaceholderText('예상 금액(원)'), { target: { value: '55000' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '추가' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(m.createPaymentPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('저장 실패·입력 오류에서는 알리지 않는다', async () => {
+    const onChanged = vi.fn();
+    m.createPaymentPlan.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '중복' })));
+    render(<SubscriptionsManager onChanged={onChanged} />);
+    await screen.findByText('월세');
+    fireEvent.click(screen.getByRole('button', { name: '납부 예정 추가' }));
+    fireEvent.change(await screen.findByPlaceholderText('예: 월세'), { target: { value: '통신비' } });
+    fireEvent.change(screen.getByPlaceholderText('예상 금액(원)'), { target: { value: '55000' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '추가' }));
+    await screen.findByText(/중복/);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('연결 성공은 알리고, 연결 실패는 알리지 않는다', async () => {
+    const onChanged = vi.fn();
+    m.getAllTransactions.mockResolvedValue([tx(11)]);
+    m.linkPaymentPlan
+      .mockRejectedValueOnce(new ApiError(409, JSON.stringify({ detail: '이미 연결된 거래입니다.' })))
+      .mockResolvedValueOnce(plan({ state: 'linked', transaction_id: 11 }));
+    render(<SubscriptionsManager onChanged={onChanged} />);
+    await screen.findByText('월세');
+    fireEvent.click(within(row('월세')).getByRole('button', { name: '거래 연결' }));
+    await screen.findByText('상점11');
+    fireEvent.click(screen.getByRole('button', { name: '선택' }));
+    await screen.findByText(/이미 연결된 거래입니다/);
+    expect(onChanged).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('선택').closest('button') as HTMLElement);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('연결 해제와 삭제 성공도 각각 한 번 알린다', async () => {
+    const onChanged = vi.fn();
+    m.unlinkPaymentPlan.mockResolvedValue(undefined);
+    m.deletePaymentPlan.mockResolvedValue(undefined);
+    render(<SubscriptionsManager onChanged={onChanged} />);
+    await screen.findByText('연결된항목');
+    fireEvent.click(within(row('연결된항목')).getByRole('button', { name: '연결 해제' }));
+    let confirms = await screen.findAllByRole('button', { name: '해제' });
+    fireEvent.click(confirms[confirms.length - 1]);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(row('월세')).getByRole('button', { name: '삭제' }));
+    confirms = await screen.findAllByRole('button', { name: '삭제' });
+    fireEvent.click(confirms[confirms.length - 1]);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
+    expect(m.deletePaymentPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('저장은 성공했는데 목록 새로고침만 실패해도 대시보드에는 알리고 쓰기를 다시 보내지 않는다', async () => {
+    const onChanged = vi.fn();
+    m.unlinkPaymentPlan.mockResolvedValue(undefined);
+    render(<SubscriptionsManager onChanged={onChanged} />);
+    await screen.findByText('연결된항목');
+    m.getPaymentPlans.mockRejectedValue(new ApiError(500, 'down'));
+    fireEvent.click(within(row('연결된항목')).getByRole('button', { name: '연결 해제' }));
+    const confirms = await screen.findAllByRole('button', { name: '해제' });
+    fireEvent.click(confirms[confirms.length - 1]);
+    await screen.findByText(/납부 예정을 불러오지 못했습니다/);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(m.unlinkPaymentPlan).toHaveBeenCalledTimes(1);
+  });
+});
