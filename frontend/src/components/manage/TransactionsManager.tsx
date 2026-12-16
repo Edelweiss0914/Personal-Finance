@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
-import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getAccounts, getCategories } from '../../api';
+import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories } from '../../api';
 import { TodayInput } from '../TodayInput';
 import { ApiError } from '../../api/client';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
@@ -17,7 +17,20 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   card_payment:      { label: '카드대금 납부', color: 'purple' },
 };
 
-const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능';
+const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능\n환불: 지출의 \'환불 기록\'으로 이미 받은 환불을 원거래에 연결해 기록 (수입·이체·카드대금 납부는 전액 취소만, 같은 달·같은 예산 기간만 가능)\n환불이 연결된 거래는 단독으로 편집·삭제할 수 없음';
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 환불로 이미 원장·이력이 연결된 거래 (환불 행 또는 환불이 연결된 원거래). 단독 편집·삭제 불가. */
+function isRefundLinked(t: ApiTransaction): boolean {
+  return t.original_id !== null || (t.refund_count ?? 0) > 0;
+}
+
+/** 환불·취소를 새로 기록할 수 있는 원거래인가. 완료된 거래·환불 행·연결 없는 옛 취소는 제외. */
+function remainingRefundable(t: ApiTransaction): number {
+  if (t.original_id !== null || t.unconfirmed_cancel || t.status === 'cancelled') return 0;
+  return t.remaining_refundable ?? t.amount;
+}
 
 export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [transactions, setTransactions] = useState<ApiTransaction[]>([]);
@@ -40,6 +53,12 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loadedOnce, setLoadedOnce] = useState(false);
+  const [refundTarget, setRefundTarget] = useState<ApiTransaction | null>(null);
+  const [refundMode, setRefundMode] = useState<'full' | 'partial'>('full');
+  const [refundAmount, setRefundAmount] = useState<number | null>(null);
+  const [refundDate, setRefundDate] = useState('');
+  const [refundHistory, setRefundHistory] = useState<ApiTransaction[] | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const loadSeq = useRef(0);
   const mounted = useRef(true);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -50,7 +69,15 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   }, []);
 
   function describeError(e: unknown): string {
-    if (e instanceof ApiError) return `서버 응답 ${e.status}: ${e.message.slice(0, 200)}`;
+    if (e instanceof ApiError) {
+      // 서버의 사유(detail)가 문자열이면 그대로 보여준다.
+      let reason = e.message;
+      try {
+        const parsed = JSON.parse(e.message) as { detail?: unknown };
+        if (typeof parsed.detail === 'string') reason = parsed.detail;
+      } catch { /* not JSON: keep the raw text */ }
+      return `서버 응답 ${e.status}: ${reason.slice(0, 200)}`;
+    }
     // Network-level failure: the server may or may not have processed the request.
     return '서버 처리 여부를 확인하지 못했습니다. 목록을 다시 조회해 확인한 뒤 필요할 때만 다시 시도하세요.';
   }
@@ -145,9 +172,49 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     await runWrite('거래 삭제', () => deleteTransaction(id));
   }
 
-  async function handleReverse(id: number) {
+  /** 수입·이체·카드대금 납부: 부분환불 없이 전액 취소만. 확인한 남은 금액을 함께 보낸다. */
+  async function handleFullCancel(tx: ApiTransaction) {
     const today = new Date().toISOString().slice(0, 10);
-    await runWrite('취소/환불', () => reverseTransaction(id, { kind: 'expense', occurred_on: today }));
+    await runWrite('취소/환불', () => reverseTransaction(tx.id, { occurred_on: today, expected_remaining: remainingRefundable(tx) }));
+  }
+
+  function openRefund(tx: ApiTransaction) {
+    if (submittingRef.current) return;
+    setModalError(null);
+    setRefundMode('full');
+    setRefundAmount(null);
+    setRefundDate(new Date().toISOString().slice(0, 10));
+    setRefundHistory(null);
+    setHistoryError(null);
+    setRefundTarget(tx);
+    if ((tx.refund_count ?? 0) > 0) {
+      getTransactionRefunds(tx.id)
+        .then(rows => { if (mounted.current) setRefundHistory(rows); })
+        .catch(e => { if (mounted.current) setHistoryError(describeError(e)); });
+    }
+  }
+
+  async function handleRefundSubmit() {
+    if (!refundTarget || submittingRef.current) return;
+    const remaining = remainingRefundable(refundTarget);
+    if (!DATE_RE.test(refundDate)) { setModalError('환불일을 YYYY-MM-DD 형식으로 입력하세요.'); return; }
+    let amount: number | undefined;
+    if (refundMode === 'partial') {
+      if (refundAmount === null || !Number.isInteger(refundAmount) || refundAmount < 1 || refundAmount > remaining) {
+        setModalError(`환불 금액은 1원 이상 남은 환불 가능액(${fmt(remaining)}) 이하의 정수여야 합니다.`);
+        return;
+      }
+      amount = refundAmount;
+    }
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      const body = amount === undefined
+        ? { occurred_on: refundDate, expected_remaining: remaining }
+        : { occurred_on: refundDate, amount, expected_remaining: remaining };
+      const ok = await runWrite('취소/환불', () => reverseTransaction(refundTarget.id, body), true);
+      if (ok && mounted.current) setRefundTarget(null);
+    } finally { submittingRef.current = false; if (mounted.current) setSubmitting(false); }
   }
 
   function openEdit(tx: ApiTransaction) {
@@ -190,7 +257,35 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     },
     {
       title: '금액', dataIndex: 'amount', key: 'amount', align: 'right' as const,
-      render: (v: number) => <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>,
+      render: (v: number, record: ApiTransaction) => (
+        <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+          <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
+          {record.original_id === null && (record.refunded_amount ?? 0) > 0 && (
+            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>순액 {fmt(record.net_amount ?? 0)}</Text>
+          )}
+        </span>
+      ),
+    },
+    {
+      title: '상태', key: 'refund_status',
+      render: (_: unknown, record: ApiTransaction) => {
+        if (record.original_id !== null) {
+          return <span><Tag color="geekblue">환불 내역</Tag><Text type="secondary">원거래 #{record.original_id}</Text></span>;
+        }
+        if (record.unconfirmed_cancel) {
+          return <Tag color="orange">미연결 취소 · 합계 미확정</Tag>;
+        }
+        if (record.status === 'partial_refund') {
+          return (
+            <span style={{ display: 'flex', flexDirection: 'column' }}>
+              <Tag color="gold" style={{ width: 'fit-content' }}>부분환불</Tag>
+              <Text type="secondary" style={{ fontSize: 12 }}>환불 {fmt(record.refunded_amount ?? 0)} · 남음 {fmt(record.remaining_refundable ?? 0)}</Text>
+            </span>
+          );
+        }
+        if (record.status === 'cancelled') return <Tag color="default">전액취소/환불 완료</Tag>;
+        return <Text type="secondary">-</Text>;
+      },
     },
     {
       title: '카테고리', dataIndex: 'category_id', key: 'category_id',
@@ -209,15 +304,20 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       title: '', key: 'actions',
       render: (_: unknown, record: ApiTransaction) => (
         <span style={{ display: 'flex', gap: 8 }}>
-          <Button size="small" disabled={submitting} onClick={() => openEdit(record)}>편집</Button>
-          {record.status !== 'cancelled' && (
+          <Tooltip title={isRefundLinked(record) ? '환불 내역에 연결된 거래는 단독으로 편집·삭제할 수 없습니다.' : undefined}>
+            <Button size="small" disabled={submitting || isRefundLinked(record)} onClick={() => openEdit(record)}>편집</Button>
+          </Tooltip>
+          {remainingRefundable(record) > 0 && record.kind === 'expense' && (
+            <Button size="small" disabled={submitting} onClick={() => openRefund(record)}>환불 기록</Button>
+          )}
+          {remainingRefundable(record) > 0 && record.kind !== 'expense' && (
             <Popconfirm
-              title="취소/환불 거래를 생성합니다. 원거래 잔액이 복구됩니다."
-              onConfirm={() => handleReverse(record.id)}
-              okText="취소/환불"
+              title="전액 취소를 기록합니다. 원래 계좌의 잔액이 복구되며 소비·예산 사용에는 영향이 없습니다."
+              onConfirm={() => handleFullCancel(record)}
+              okText="전액 취소"
               cancelText="아니오"
             >
-              <Button size="small">취소/환불</Button>
+              <Button size="small">전액 취소</Button>
             </Popconfirm>
           )}
           <Popconfirm
@@ -226,8 +326,9 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             okText="삭제"
             cancelText="취소"
             okButtonProps={{ danger: true }}
+            disabled={isRefundLinked(record)}
           >
-            <Button size="small" danger>삭제</Button>
+            <Button size="small" danger disabled={isRefundLinked(record)}>삭제</Button>
           </Popconfirm>
         </span>
       ),
@@ -370,6 +471,62 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             <Input />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* Refund modal: shows the server's confirmed numbers; nothing is added or subtracted on screen */}
+      <Modal
+        open={refundTarget !== null}
+        title="환불 기록"
+        closable={!submitting}
+        keyboard={!submitting}
+        cancelButtonProps={{ disabled: submitting }}
+        onCancel={() => { if (submittingRef.current) return; setRefundTarget(null); setModalError(null); }}
+        onOk={() => void handleRefundSubmit()}
+        okText="기록 저장"
+        cancelText="닫기"
+        confirmLoading={submitting}
+      >
+        {refundTarget && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <Text type="secondary">이미 받은 환불을 장부에 기록하는 기능입니다. 실제 금융기관에 환불을 요청하지 않습니다.</Text>
+            {modalError && <Alert type="error" showIcon message={modalError} />}
+            <div>
+              <div>원금: {fmt(refundTarget.amount)} · 계좌: {accountMap.get(refundTarget.ledger_entries[0]?.account_id) ?? '-'}</div>
+              <div>누적 환불: {fmt(refundTarget.refunded_amount ?? 0)}</div>
+              <div>남은 환불 가능액: {fmt(remainingRefundable(refundTarget))}</div>
+            </div>
+            {(refundTarget.refund_count ?? 0) > 0 && (
+              <div>
+                <Text strong>연결된 환불 이력</Text>
+                {historyError && <Alert type="warning" showIcon message={`이력을 불러오지 못했습니다. ${historyError}`} />}
+                {refundHistory === null && !historyError && <div><Text type="secondary">불러오는 중…</Text></div>}
+                {refundHistory?.map(h => (
+                  <div key={h.id}><Text>{`${h.occurred_on} · ${fmt(h.amount)} (환불 #${h.id})`}</Text></div>
+                ))}
+              </div>
+            )}
+            <Radio.Group value={refundMode} onChange={e => { setRefundMode(e.target.value as 'full' | 'partial'); setModalError(null); }} disabled={submitting}>
+              <Radio value="full">남은 전액</Radio>
+              <Radio value="partial">부분 금액</Radio>
+            </Radio.Group>
+            {refundMode === 'partial' && (
+              <InputNumber
+                style={{ width: '100%' }}
+                min={1}
+                max={remainingRefundable(refundTarget)}
+                precision={0}
+                placeholder="환불 받은 금액 (원)"
+                value={refundAmount}
+                onChange={v => setRefundAmount(typeof v === 'number' ? v : null)}
+                disabled={submitting}
+              />
+            )}
+            <div>
+              <div>실제 환불일 (YYYY-MM-DD)</div>
+              <TodayInput value={refundDate} onChange={setRefundDate} />
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Edit modal */}

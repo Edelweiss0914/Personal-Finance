@@ -6,7 +6,7 @@ import {
 } from 'recharts';
 import type { FinancialState } from '../types/finance';
 import type { ApiBudgetPeriod } from '../api/types';
-import { countInvalidDates, expenseByCategory, isValidRange, monthlyTotals } from '../logic/calculations';
+import { countInvalidDates, expenseByCategory, isValidRange, monthlyTotals, unconfirmedCancelCount } from '../logic/calculations';
 
 const { Title } = Typography;
 
@@ -21,6 +21,8 @@ interface Props {
 
 export function ChartsPanel({ state, currentPeriod }: Props) {
   const invalidDateCount = useMemo(() => countInvalidDates(state.transactions), [state.transactions]);
+  // 원거래와 연결되지 않은 옛 취소: 확정 합계에서 빠져 있으므로 0원으로 확정해 보이지 않게 알린다.
+  const unconfirmedCount = useMemo(() => unconfirmedCancelCount(state.transactions), [state.transactions]);
 
   // Invalid period bounds are reported separately and never treated as "0원".
   const periodRange = useMemo(() => {
@@ -43,8 +45,20 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
     }));
   }, [state.transactions]);
 
+  const unconfirmedInPeriod = useMemo(() => {
+    if (!periodRange || periodRange === 'invalid') return 0;
+    return unconfirmedCancelCount(state.transactions, periodRange.from, periodRange.to);
+  }, [periodRange, state.transactions]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
+      {unconfirmedCount > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`미연결 취소 내역 ${unconfirmedCount}건이 있어 합계가 미확정입니다. 원거래와 연결되지 않은 옛 취소라 자동으로 수정하거나 0원으로 확정하지 않았습니다.`}
+        />
+      )}
       {invalidDateCount > 0 && (
         <Alert
           type="warning"
@@ -61,6 +75,8 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
           <span style={{ color: '#b45309' }}>예산 기간 날짜가 올바르지 않아 차트를 표시할 수 없음</span>
         ) : pieData.length === 0 && invalidDateCount > 0 ? (
           <span style={{ color: '#b45309' }}>표시할 수 있는 지출 없음 (날짜 오류 거래 {invalidDateCount}건은 집계 제외, 0원으로 확정할 수 없음)</span>
+        ) : pieData.length === 0 && unconfirmedInPeriod > 0 ? (
+          <span style={{ color: '#b45309' }}>표시할 수 있는 지출 없음 (미연결 취소 내역 {unconfirmedInPeriod}건은 확정 집계에서 제외, 0원으로 확정할 수 없음)</span>
         ) : pieData.length === 0 ? (
           <span style={{ color: '#6b7280' }}>지출 내역 없음 (인식된 지출 0원)</span>
         ) : (

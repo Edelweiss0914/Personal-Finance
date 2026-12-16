@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation } from '../types/finance';
 import {
-  getAccounts, getCategories, getTransactions,
+  getAccounts, getCategories, getAllTransactions,
   getCurrentBudgetPeriod, getPurposeFunds, getObligations,
 } from '../api';
 import type { ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod, ApiPurposeFund, ApiObligation } from '../api/types';
@@ -49,6 +49,10 @@ function mapTransaction(t: ApiTransaction, categoryMap: Map<number, string>): Tr
     date: new Date(t.occurred_on),
     type: typeMap[t.kind] ?? 'expense',
     amount: t.amount,
+    // 서버가 연결된 전체 환불 행으로 계산한 순액. 환불 행은 원거래 순액에 이미 반영돼 있다.
+    netAmount: t.net_amount,
+    isRefundRow: t.original_id !== null,
+    unconfirmedCancel: t.unconfirmed_cancel === true,
     category: t.category_id !== null ? (categoryMap.get(t.category_id) ?? '미분류') : (t.merchant ?? '미분류'),
     categoryId: t.category_id,
     accountId: String(primary.account_id),
@@ -110,7 +114,7 @@ export function useFinancialData(): FinancialDataState {
       const [accounts, categories, transactions, period, purposeFunds, obligations] = await Promise.all([
         getAccounts(),
         getCategories(),
-        getTransactions({ limit: 200, offset: 0 }),
+        getAllTransactions(200),
         getCurrentBudgetPeriod(),
         getPurposeFunds(),
         getObligations(false),

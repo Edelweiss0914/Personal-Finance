@@ -1,12 +1,12 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete
+from sqlalchemy import select, update, delete, func
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
 from app.models.ingestion import IngestionEvent
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
-from app.services.budget_service import BudgetConflict
+from app.services.budget_service import BudgetConflict, _compute_status
 
 
 async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
@@ -76,7 +76,111 @@ async def _load_tx(db: AsyncSession, tx_id: int) -> Transaction | None:
         .where(Transaction.id == tx_id)
         .options(selectinload(Transaction.ledger_entries))
     )
-    return result.scalar_one_or_none()
+    tx = result.scalar_one_or_none()
+    if tx is not None:
+        await annotate_refunds(db, [tx])
+    return tx
+
+
+class RefundError(Exception):
+    """Refund/cancel request rejected; nothing was saved. Carries the HTTP status and a user-facing reason."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+async def _refund_sums(db: AsyncSession, ids: list[int]) -> dict[int, tuple[int, int]]:
+    """original_id -> (sum of linked refund amounts, number of linked rows), over ALL linked rows."""
+    if not ids:
+        return {}
+    out: dict[int, tuple[int, int]] = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        result = await db.execute(
+            select(Transaction.original_id, func.coalesce(func.sum(Transaction.amount), 0), func.count())
+            .where(Transaction.original_id.in_(chunk))
+            .group_by(Transaction.original_id)
+        )
+        for oid, total, cnt in result.all():
+            out[oid] = (int(total), int(cnt))
+    return out
+
+
+def classify_refund_state(tx: Transaction, refunded: int, count: int) -> tuple[int, int, bool]:
+    """(net_amount, remaining_refundable, unconfirmed). Refund rows count as 0 and are never spending/income.
+
+    A cancelled row that cannot be tied to linked refunds (old cancellations had no link) is
+    unconfirmed: it is excluded from confirmed totals, never treated as a confirmed 0 won.
+    """
+    if tx.original_id is not None:
+        return 0, 0, False
+    if tx.status == TransactionStatus.normal:
+        if count:
+            return 0, 0, True
+        return tx.amount, tx.amount, False
+    if tx.status == TransactionStatus.partial_refund:
+        if 0 < refunded < tx.amount:
+            return tx.amount - refunded, tx.amount - refunded, False
+        return 0, 0, True
+    # cancelled
+    if count and refunded == tx.amount:
+        return 0, 0, False
+    return 0, 0, True
+
+
+async def annotate_refunds(db: AsyncSession, txs: list[Transaction]) -> None:
+    sums = await _refund_sums(db, [t.id for t in txs if t.original_id is None])
+    for t in txs:
+        refunded, count = sums.get(t.id, (0, 0))
+        net, remaining, unconfirmed = classify_refund_state(t, refunded, count)
+        t.refunded_amount = refunded
+        t.refund_count = count
+        t.net_amount = net
+        t.remaining_refundable = remaining
+        t.unconfirmed_cancel = unconfirmed
+
+
+async def net_totals(db: AsyncSession, start: date, end: date) -> tuple[int, int, int]:
+    """(income, expense, unconfirmed_count) for [start, end] from original rows only.
+
+    Net = original amount - all linked refunds, shown on the original date. Refund rows are never
+    added; unconfirmed cancellations are excluded and counted.
+    """
+    result = await db.execute(
+        select(Transaction).where(
+            Transaction.kind.in_([TransactionKind.income, TransactionKind.expense]),
+            Transaction.original_id.is_(None),
+            Transaction.occurred_on >= start,
+            Transaction.occurred_on <= end,
+        )
+    )
+    rows = list(result.scalars().all())
+    sums = await _refund_sums(db, [t.id for t in rows])
+    income = expense = unconfirmed = 0
+    for t in rows:
+        refunded, count = sums.get(t.id, (0, 0))
+        net, _, bad = classify_refund_state(t, refunded, count)
+        if bad:
+            unconfirmed += 1
+        elif t.kind == TransactionKind.income:
+            income += net
+        else:
+            expense += net
+    return income, expense, unconfirmed
+
+
+async def list_refunds(db: AsyncSession, tx_id: int) -> list[Transaction]:
+    result = await db.execute(
+        select(Transaction)
+        .where(Transaction.original_id == tx_id)
+        .options(selectinload(Transaction.ledger_entries))
+        .order_by(Transaction.occurred_on, Transaction.id)
+    )
+    rows = list(result.scalars().all())
+    await annotate_refunds(db, rows)
+    return rows
 
 
 def _now() -> datetime:
@@ -180,14 +284,29 @@ async def list_transactions(db: AsyncSession, limit: int = 100, offset: int = 0)
         .order_by(Transaction.occurred_on.desc(), Transaction.id.desc())
         .limit(limit).offset(offset)
     )
-    return list(result.scalars().all())
+    rows = list(result.scalars().all())
+    await annotate_refunds(db, rows)
+    return rows
 
 
 async def get_transaction(db: AsyncSession, tx_id: int) -> Transaction | None:
     return await _load_tx(db, tx_id)
 
 
+async def _assert_not_refund_linked(db: AsyncSession, tx: Transaction) -> None:
+    """A refund row or an original with linked refunds must not be edited/deleted on its own."""
+    linked = tx.original_id is not None
+    if not linked:
+        count = (await db.execute(
+            select(func.count()).select_from(Transaction).where(Transaction.original_id == tx.id)
+        )).scalar() or 0
+        linked = count > 0
+    if linked:
+        raise RefundError(409, "환불 내역에 연결된 거래는 단독으로 편집하거나 삭제할 수 없습니다.")
+
+
 async def update_transaction(db: AsyncSession, tx: Transaction, data: TransactionUpdate) -> Transaction:
+    await _assert_not_refund_linked(db, tx)
     for field, value in data.model_dump(exclude_none=True).items():
         setattr(tx, field, value)
     await _unlink_budget_movement(db, tx.id)
@@ -196,35 +315,162 @@ async def update_transaction(db: AsyncSession, tx: Transaction, data: Transactio
     return await _load_tx(db, tx.id)
 
 
-async def reverse_transaction(db: AsyncSession, tx_id: int, occurred_on: str, memo: str | None = None) -> Transaction:
-    """Create a reversal transaction with opposite ledger entries and mark original as cancelled."""
+def _sign(n: int) -> int:
+    return 1 if n > 0 else -1
+
+
+def _ledger_matches(orig: Transaction) -> bool:
+    entries = sorted(e.signed_amount for e in orig.ledger_entries)
+    a = orig.amount
+    if orig.kind == TransactionKind.expense:
+        return entries == [-a]
+    if orig.kind == TransactionKind.income:
+        return entries == [a]
+    return len(orig.ledger_entries) == 2 and entries == [-a, a]
+
+
+def _refund_row_matches(orig: Transaction, row: Transaction) -> bool:
+    """A linked refund must be the exact opposite of the original on the same accounts."""
+    expected: dict[int, int] = {}
+    for e in orig.ledger_entries:
+        expected[e.account_id] = expected.get(e.account_id, 0) - _sign(e.signed_amount) * row.amount
+    actual: dict[int, int] = {}
+    for e in row.ledger_entries:
+        actual[e.account_id] = actual.get(e.account_id, 0) + e.signed_amount
+    return actual == expected and len(row.ledger_entries) == len(orig.ledger_entries)
+
+
+async def _check_refund_period(db: AsyncSession, orig: Transaction, refund_on: date) -> None:
+    """First bundle: same month and, when budget periods exist, the same single in-progress period.
+
+    Anything else is rejected with a reason; no attribution policy is chosen here.
+    """
+    if (orig.occurred_on.year, orig.occurred_on.month) != (refund_on.year, refund_on.month):
+        raise RefundError(409, "지출일과 환불일의 월이 달라 이번 단계에서는 기록할 수 없습니다. 같은 달의 환불만 지원합니다.")
+    periods = list((await db.execute(select(BudgetPeriod))).scalars().all())
+    orig_p = [p for p in periods if p.start_date <= orig.occurred_on <= p.end_date]
+    refund_p = [p for p in periods if p.start_date <= refund_on <= p.end_date]
+    if not orig_p and not refund_p:
+        return  # same-month unassigned expense: no budget usage involved
+    if len(orig_p) > 1 or len(refund_p) > 1:
+        raise RefundError(409, "예산 기간이 겹쳐 어느 기간에 속하는지 판단할 수 없어 환불을 기록할 수 없습니다.")
+    if {p.id for p in orig_p} != {p.id for p in refund_p}:
+        raise RefundError(409, "지출일과 환불일이 서로 다른 예산 기간에 속해 이번 단계에서는 기록할 수 없습니다.")
+    period = orig_p[0]
+    if period.status == BudgetPeriodStatus.closed or _compute_status(period.start_date, period.end_date) != BudgetPeriodStatus.open:
+        raise RefundError(409, "마감되었거나 진행 중이 아닌 예산 기간의 지출이라 환불을 기록할 수 없습니다.")
+
+
+async def _reduce_budget_usage(db: AsyncSession, orig: Transaction, previous_net: int, new_net: int) -> None:
+    """Shrink the original's existing usage to its new net; remove it at 0. Never creates usage."""
+    if orig.kind != TransactionKind.expense:
+        return
+    moves = list((await db.execute(
+        select(BudgetMovement).where(
+            BudgetMovement.transaction_id == orig.id,
+            BudgetMovement.kind == BudgetMovementKind.usage,
+        )
+    )).scalars().all())
+    if not moves:
+        return
+    if len(moves) != 1 or moves[0].amount != previous_net:
+        raise RefundError(409, "예산 사용 내역이 원거래와 일치하지 않아 환불을 기록할 수 없습니다.")
+    if new_net <= 0:
+        await db.delete(moves[0])
+    else:
+        moves[0].amount = new_net
+
+
+async def reverse_transaction(
+    db: AsyncSession,
+    tx_id: int,
+    occurred_on: date,
+    memo: str | None = None,
+    amount: int | None = None,
+    expected_remaining: int | None = None,
+) -> Transaction:
+    """Record a refund/cancel row linked to the original (original_id), with opposite ledger entries.
+
+    Expense: partial or full refund of the remaining amount. Income/transfer/card payment: full only.
+    Original principal, date and ledger stay; ledger, budget usage, status and link are saved in one
+    transaction and rolled back together on any failure.
+    """
+    try:
+        return await _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining)
+    except BaseException:
+        await db.rollback()
+        raise
+
+
+async def _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining) -> Transaction:
     orig = await _load_tx(db, tx_id)
     if not orig:
-        raise ValueError("Transaction not found")
+        raise RefundError(404, "거래를 찾을 수 없습니다.")
+    if orig.original_id is not None:
+        raise RefundError(409, "환불 내역은 다시 취소할 수 없습니다.")
 
-    from datetime import date as _date
+    rows = list((await db.execute(
+        select(Transaction).where(Transaction.original_id == orig.id).options(selectinload(Transaction.ledger_entries))
+    )).scalars().all())
+    refunded = sum(r.amount for r in rows)
+
+    if orig.status == TransactionStatus.cancelled:
+        if rows and refunded == orig.amount:
+            raise RefundError(409, "이미 전액 취소/환불이 완료된 거래입니다.")
+        raise RefundError(409, "원거래와 연결되지 않은 옛 취소 내역이라 자동으로 처리하거나 정정하지 않습니다.")
+
+    if not _ledger_matches(orig):
+        raise RefundError(409, "원거래의 계좌 기록이 금액과 일치하지 않아 환불을 기록할 수 없습니다.")
+    if orig.status == TransactionStatus.normal and rows:
+        raise RefundError(409, "거래 상태와 연결된 환불 내역이 일치하지 않습니다.")
+    if orig.status == TransactionStatus.partial_refund and not (rows and 0 < refunded < orig.amount):
+        raise RefundError(409, "거래 상태와 연결된 환불 내역이 일치하지 않습니다.")
+    if any(not _refund_row_matches(orig, r) for r in rows):
+        raise RefundError(409, "연결된 환불 내역의 계좌 기록이 원거래와 일치하지 않습니다.")
+
+    remaining = orig.amount - refunded
+    if remaining <= 0:
+        raise RefundError(409, "환불할 수 있는 남은 금액이 없습니다.")
+    if occurred_on < orig.occurred_on:
+        raise RefundError(422, "환불일이 원거래 날짜보다 빠를 수 없습니다.")
+    if expected_remaining is not None and expected_remaining != remaining:
+        raise RefundError(409, f"확인한 남은 환불 가능액({expected_remaining:,}원)이 현재 값({remaining:,}원)과 달라 처리하지 않았습니다. 목록을 새로 조회한 뒤 다시 확인하세요.")
+    if orig.status == TransactionStatus.partial_refund and expected_remaining is None:
+        raise RefundError(422, "이미 일부 환불된 거래입니다. 현재 남은 환불 가능액을 확인한 값(expected_remaining)이 필요합니다.")
+
+    if orig.kind == TransactionKind.expense:
+        refund_amount = remaining if amount is None else amount
+        if refund_amount > remaining:
+            raise RefundError(422, f"환불 금액이 남은 환불 가능액({remaining:,}원)을 초과합니다.")
+        await _check_refund_period(db, orig, occurred_on)
+    else:
+        if amount is not None and amount != remaining:
+            raise RefundError(422, "수입·이체·카드대금 납부는 부분환불 없이 전액 취소만 할 수 있습니다.")
+        refund_amount = remaining
+
     rev = Transaction(
         kind=orig.kind,
-        amount=orig.amount,
-        occurred_on=_date.fromisoformat(occurred_on),
+        amount=refund_amount,
+        occurred_on=occurred_on,
         category_id=orig.category_id,
         merchant=orig.merchant,
         memo=memo or f"취소/환불 — 원거래 #{tx_id}",
         status=TransactionStatus.cancelled,
+        original_id=orig.id,
         created_at=_now(),
     )
     db.add(rev)
     await db.flush()
-
     for entry in orig.ledger_entries:
         db.add(LedgerEntry(
             transaction_id=rev.id,
             account_id=entry.account_id,
-            signed_amount=-entry.signed_amount,
+            signed_amount=-_sign(entry.signed_amount) * refund_amount,
         ))
 
-    orig.status = TransactionStatus.cancelled
-    await _unlink_budget_movement(db, tx_id)
+    new_refunded = refunded + refund_amount
+    orig.status = TransactionStatus.cancelled if new_refunded == orig.amount else TransactionStatus.partial_refund
+    await _reduce_budget_usage(db, orig, remaining, orig.amount - new_refunded)
     await db.commit()
     return await _load_tx(db, rev.id)
 
@@ -233,6 +479,7 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     tx = await _load_tx(db, tx_id)
     if not tx:
         return
+    await _assert_not_refund_linked(db, tx)
     await _unlink_budget_movement(db, tx_id)
     # Clear FK reference in ingestion_events before deleting
     await db.execute(

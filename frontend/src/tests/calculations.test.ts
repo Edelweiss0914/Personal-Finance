@@ -12,6 +12,8 @@ import {
   monthlyTotals,
   countInvalidDates,
   isValidRange,
+  totalIncome,
+  unconfirmedCancelCount,
 } from '../logic/calculations';
 import type { Account, PurposeFund, Budget, Obligation, FinancialState, Transaction } from '../types/finance';
 
@@ -296,5 +298,65 @@ describe('A follow-up 3: invalid dates never throw or mix into totals', () => {
     expect(isValidRange(to, from)).toBe(false);
     expect(isValidRange(new Date('x'), to)).toBe(false);
     expect(expenseByCategory([good], to, from)).toEqual([]);
+  });
+});
+
+// ── M1-3: 환불은 원거래 순액으로만 반영한다 (모든 금액·날짜는 합성 예시) ──────────────
+describe('M1-3 refund net aggregation', () => {
+  const from = new Date('2026-12-10');
+  const to = new Date('2027-01-09');
+  const base = { category: '식비', categoryId: 1, accountId: 'a' } as const;
+  const orig = (id: string, date: string, amount: number, netAmount: number): Transaction =>
+    ({ ...base, id, date: new Date(date), type: 'expense', amount, netAmount });
+  const refundRow = (id: string, date: string, amount: number): Transaction =>
+    ({ ...base, id, date: new Date(date), type: 'expense', amount, netAmount: 0, isRefundRow: true });
+
+  it('full cancel: spending, category, monthly and today are all 0 and the refund row is not added', () => {
+    const txs = [orig('1', '2026-12-12', 30_000, 0), refundRow('2', '2026-12-14', 30_000)];
+    expect(totalExpense(txs, from, to)).toBe(0);
+    expect(expenseByCategory(txs, from, to)).toEqual([]);
+    expect(monthlyTotals(txs)).toEqual([{ month: '2026-12', income: 0, expense: 0 }]);
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(0);
+  });
+
+  it('partial refund: every aggregate shows the same net (20,000)', () => {
+    const txs = [orig('1', '2026-12-12', 30_000, 20_000), refundRow('2', '2026-12-12', 10_000)];
+    expect(totalExpense(txs, from, to)).toBe(20_000);
+    expect(expenseByCategory(txs, from, to)).toEqual([{ name: '식비', value: 20_000 }]);
+    expect(monthlyTotals(txs)[0].expense).toBe(20_000);
+    expect(todayExpense(txs, new Date('2026-12-12T12:00:00'))).toBe(20_000);
+  });
+
+  it("today's spending is today's originals' net; another day's refund received today is not mixed in", () => {
+    const txs = [orig('1', '2026-12-10', 30_000, 20_000), refundRow('2', '2026-12-14', 10_000), orig('3', '2026-12-14', 5_000, 5_000)];
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(5_000);
+    expect(isSpending(refundRow('2', '2026-12-14', 10_000))).toBe(false);
+  });
+
+  it('income cancel counts net income only; transfers and card payments stay excluded', () => {
+    const inc: Transaction = { ...base, id: '1', date: new Date('2026-12-12'), type: 'income', amount: 50_000, netAmount: 0 };
+    const incRefund: Transaction = { ...inc, id: '2', isRefundRow: true };
+    const ok: Transaction = { ...inc, id: '3', netAmount: 7_000, amount: 7_000 };
+    const tr: Transaction = { ...base, id: '4', date: new Date('2026-12-12'), type: 'internal_transfer', amount: 9_000, netAmount: 9_000 };
+    const pay: Transaction = { ...tr, id: '5', type: 'card_payment' };
+    expect(totalIncome([inc, incRefund, ok], from, to)).toBe(7_000);
+    expect(totalExpense([tr, pay], from, to)).toBe(0);
+    expect(monthlyTotals([inc, incRefund, ok]).map(m => m.income)).toEqual([7_000]);
+  });
+
+  it('rows without a net field keep using the principal (unchanged behaviour)', () => {
+    const plain: Transaction = { ...base, id: '1', date: new Date('2026-12-12'), type: 'expense', amount: 4_000 };
+    expect(totalExpense([plain], from, to)).toBe(4_000);
+  });
+
+  it('unlinked old cancellations are excluded from totals and counted, never shown as a confirmed 0', () => {
+    const old: Transaction = { ...orig('1', '2026-12-12', 30_000, 0), unconfirmedCancel: true };
+    const oldRev: Transaction = { ...orig('2', '2026-12-13', 30_000, 0), unconfirmedCancel: true };
+    const elsewhere: Transaction = { ...orig('3', '2025-01-01', 1_000, 0), unconfirmedCancel: true };
+    expect(totalExpense([old, oldRev], from, to)).toBe(0);
+    expect(expenseByCategory([old, oldRev], from, to)).toEqual([]);
+    expect(unconfirmedCancelCount([old, oldRev, elsewhere], from, to)).toBe(2);
+    expect(unconfirmedCancelCount([old, oldRev, elsewhere])).toBe(3);
+    expect(unconfirmedCancelCount([orig('9', '2026-12-12', 1, 1)], from, to)).toBe(0);
   });
 });

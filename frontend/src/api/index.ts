@@ -34,8 +34,22 @@ export const createTransaction = (body: TransactionCreate) =>
 export const updateTransaction = (id: number, body: { merchant?: string; memo?: string; category_id?: number }) =>
   api.patch<ApiTransaction>(`/transactions/${id}`, body);
 export const deleteTransaction = (id: number) => api.delete(`/transactions/${id}`);
-export const reverseTransaction = (id: number, body: { kind: string; occurred_on: string; memo?: string }) =>
+// 환불/취소는 원거래 기준으로 서버가 종류·계좌를 정한다. amount 없음 = 남은 전액.
+export type ReverseBody = { occurred_on: string; memo?: string; amount?: number; expected_remaining?: number };
+export const reverseTransaction = (id: number, body: ReverseBody) =>
   api.post<ApiTransaction>(`/transactions/${id}/reverse`, body);
+export const getTransactionRefunds = (id: number) =>
+  api.get<ApiTransaction[]>(`/transactions/${id}/refunds`);
+// 화면 집계용: 기존 페이지 조회를 끝까지 이어 읽어 한 페이지 제한과 환불 행 누락의 영향을 없앤다.
+export const getAllTransactions = async (pageSize = 200, maxPages = 500): Promise<ApiTransaction[]> => {
+  const all: ApiTransaction[] = [];
+  for (let page = 0; page < maxPages; page++) {
+    const rows = await getTransactions({ limit: pageSize, offset: page * pageSize });
+    all.push(...rows);
+    if (rows.length < pageSize) return all;
+  }
+  throw new Error('거래가 너무 많아 전체를 읽지 못했습니다. 합계가 정확하지 않을 수 있습니다.');
+};
 
 // Budget periods
 export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');

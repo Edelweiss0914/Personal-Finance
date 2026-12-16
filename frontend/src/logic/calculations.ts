@@ -123,7 +123,32 @@ export function totalIncome(
 ): number {
   return transactions
     .filter(t => t.type === 'income' && t.date >= from && t.date <= to)
-    .reduce((sum, t) => sum + t.amount, 0);
+    .reduce((sum, t) => sum + countedAmount(t), 0);
+}
+
+/**
+ * Amount a row contributes to confirmed totals: the server net (principal minus linked refunds).
+ * Refund rows and unlinked old cancellations contribute 0 (the latter are reported as unconfirmed).
+ */
+export function countedAmount(t: Transaction): number {
+  if (t.isRefundRow || t.unconfirmedCancel) return 0;
+  return t.netAmount ?? t.amount;
+}
+
+/**
+ * Number of unlinked old cancellations (income/expense) whose totals cannot be confirmed.
+ * Without a range every row is counted; with a range only rows dated inside it.
+ */
+export function unconfirmedCancelCount(
+  transactions: FinancialState['transactions'],
+  from?: Date,
+  to?: Date
+): number {
+  return transactions.filter(t => {
+    if (!t.unconfirmedCancel || (t.type !== 'income' && t.type !== 'expense')) return false;
+    if (from === undefined || to === undefined) return true;
+    return isValidDate(t.date) && t.date >= from && t.date <= to;
+  }).length;
 }
 
 /**
@@ -131,9 +156,11 @@ export function totalIncome(
  * Only a normal expense counts. card_payment settles debt already recognized at
  * approval time, internal_transfer moves money, income is not spending.
  * Dashboard, charts and budget usage must all use this predicate.
+ * Refund rows are never spending (their effect is already in the original's net) and
+ * unlinked old cancellations are unconfirmed, not confirmed spending.
  */
 export function isSpending(t: Transaction): boolean {
-  return t.type === 'expense';
+  return t.type === 'expense' && !t.isRefundRow && !t.unconfirmedCancel;
 }
 
 /** True only for a real Date with a finite time value. */
@@ -161,7 +188,7 @@ export function totalExpense(
 ): number {
   return transactions
     .filter(t => isSpending(t) && t.date >= from && t.date <= to)
-    .reduce((sum, t) => sum + t.amount, 0);
+    .reduce((sum, t) => sum + countedAmount(t), 0);
 }
 
 /**
@@ -181,7 +208,7 @@ export function expenseByCategory(
     if (!isValidDate(t.date)) continue;
     if (!isSpending(t) || t.date < from || t.date > to) continue;
     const name = t.category || '미분류';
-    map.set(name, (map.get(name) ?? 0) + t.amount);
+    map.set(name, (map.get(name) ?? 0) + countedAmount(t));
   }
   return Array.from(map.entries())
     .filter(([, v]) => v > 0)
@@ -201,8 +228,8 @@ export function monthlyTotals(
     if (!isValidDate(t.date)) continue;
     const month = t.date.toISOString().slice(0, 7);
     const entry = map.get(month) ?? { income: 0, expense: 0 };
-    if (t.type === 'income') entry.income += t.amount;
-    else if (isSpending(t)) entry.expense += t.amount;
+    if (t.type === 'income') entry.income += countedAmount(t);
+    else if (isSpending(t)) entry.expense += countedAmount(t);
     map.set(month, entry);
   }
   return Array.from(map.entries())

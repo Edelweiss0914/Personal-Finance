@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, StrictInt, model_validator
 from app.models.transaction import TransactionKind, TransactionStatus
 
 
@@ -55,6 +55,12 @@ class TransactionRead(BaseModel):
     original_id: int | None
     created_at: datetime
     ledger_entries: list[LedgerEntryRead]
+    # 환불 요약 (서버가 연결된 전체 환불 행으로 계산). 원금(amount)은 바뀌지 않는다.
+    refunded_amount: int = 0          # 연결된 환불 합계
+    remaining_refundable: int = 0     # 앞으로 환불 기록할 수 있는 금액
+    net_amount: int = 0               # 집계용 순액 (환불 행·미확정 취소 행은 0)
+    refund_count: int = 0
+    unconfirmed_cancel: bool = False  # 원거래와 연결되지 않은 옛 취소 — 합계가 미확정
 
     model_config = {"from_attributes": True}
 
@@ -65,3 +71,11 @@ class TransferCreate(BaseModel):
     from_account_id: int
     to_account_id: int
     memo: str | None = None
+
+
+class ReverseRequest(BaseModel):
+    """취소/환불 요청. amount가 없으면 남은 전액. 금액은 원 단위 양의 정수만 허용한다."""
+    occurred_on: date
+    memo: str | None = None
+    amount: StrictInt | None = Field(default=None, gt=0)
+    expected_remaining: StrictInt | None = Field(default=None, ge=0)

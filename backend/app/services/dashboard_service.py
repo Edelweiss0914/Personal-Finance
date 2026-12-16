@@ -9,6 +9,7 @@ from app.models.subscription import Subscription
 from app.models.purchase import PurchaseGoal, PurchaseGoalStatus
 from app.schemas.dashboard import DashboardResponse, AccountSummary, PeriodSummary
 from app.services.account_service import get_balance
+from app.services.transaction_service import net_totals
 
 
 async def get_dashboard(db: AsyncSession) -> DashboardResponse:
@@ -40,22 +41,10 @@ async def get_dashboard(db: AsyncSession) -> DashboardResponse:
 
     period_summary = None
     if current_period:
-        # Income and expense from transactions in period
-        income_result = await db.execute(
-            select(func.coalesce(func.sum(Transaction.amount), 0))
-            .where(Transaction.kind == TransactionKind.income)
-            .where(Transaction.occurred_on >= current_period.start_date)
-            .where(Transaction.occurred_on <= current_period.end_date)
+        # Net of linked refunds, taken from original rows only (refund rows never added)
+        total_income, total_expense, unconfirmed = await net_totals(
+            db, current_period.start_date, current_period.end_date
         )
-        total_income = income_result.scalar() or 0
-
-        expense_result = await db.execute(
-            select(func.coalesce(func.sum(Transaction.amount), 0))
-            .where(Transaction.kind == TransactionKind.expense)
-            .where(Transaction.occurred_on >= current_period.start_date)
-            .where(Transaction.occurred_on <= current_period.end_date)
-        )
-        total_expense = expense_result.scalar() or 0
 
         overrun_cats = []
         for alloc in current_period.allocations:
@@ -70,6 +59,8 @@ async def get_dashboard(db: AsyncSession) -> DashboardResponse:
             total_expense=total_expense,
             allocation_count=len(current_period.allocations),
             overrun_categories=overrun_cats,
+            unconfirmed_cancelled_count=unconfirmed,
+            totals_unconfirmed=unconfirmed > 0,
         )
 
     # Active subscriptions

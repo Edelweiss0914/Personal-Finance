@@ -36,6 +36,9 @@ import {
   totalIncome,
   totalExpense,
   todayExpense,
+  isSpending,
+  countedAmount,
+  unconfirmedCancelCount,
 } from '../logic/calculations';
 
 const { Title, Text } = Typography;
@@ -87,6 +90,11 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
   const todayExp = useMemo(
     () => todayExpense(state.transactions, state.referenceDate),
     [state.transactions, state.referenceDate]
+  );
+  // 원거래와 연결되지 않은 옛 취소는 확정 합계에서 빠지므로 합계가 미확정임을 알린다.
+  const unconfirmedCount = useMemo(
+    () => unconfirmedCancelCount(state.transactions),
+    [state.transactions]
   );
 
   // ── Accounts tree table ───────────────────────────────────────────
@@ -244,9 +252,12 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     checkItems.push({ key: `unk-pf-${f.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 목적자금: ${f.purpose}`, color: '#d97706' });
   });
   const budgetCategories = new Set(state.budgets.map(b => b.category));
-  state.transactions.filter(t => t.type === 'expense' && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
-    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(t.amount)} (${fmtDate(t.date)})`, color: '#d97706' });
+  state.transactions.filter(t => isSpending(t) && countedAmount(t) > 0 && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
+    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(countedAmount(t))} (${fmtDate(t.date)})`, color: '#d97706' });
   });
+  if (unconfirmedCount > 0) {
+    checkItems.push({ key: 'unconfirmed-cancel', icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미연결 취소 내역 ${unconfirmedCount}건: 소비·수입 합계가 미확정입니다 (자동 정정하지 않음)`, color: '#d97706' });
+  }
   state.obligations.filter(o => !o.dueDate).forEach(o => {
     checkItems.push({ key: `warn-obl-${o.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `납부일 미정: ${o.description}`, color: '#d97706' });
   });

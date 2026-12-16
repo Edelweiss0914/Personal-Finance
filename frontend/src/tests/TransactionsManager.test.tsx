@@ -8,6 +8,7 @@ vi.mock('../api', () => ({
   updateTransaction: vi.fn(),
   deleteTransaction: vi.fn(),
   reverseTransaction: vi.fn(),
+  getTransactionRefunds: vi.fn(),
   getAccounts: vi.fn(),
   getCategories: vi.fn(),
 }));
@@ -228,5 +229,117 @@ describe('TransactionsManager request failures', () => {
       await waitFor(() => expect(within(screen.getByRole('dialog')).getByText(/거래 추가 실패/)).toBeTruthy());
       expect((within(screen.getByRole('dialog')).getByRole('spinbutton') as HTMLInputElement).value).toContain('1');
     });
+  });
+});
+
+// ── M1-3: 원거래 환불 기록 (합성 예시 데이터) ──────────────────────────────────
+describe('TransactionsManager refunds', () => {
+  const REFUND_FIELDS = { refunded_amount: 0, remaining_refundable: 5000, net_amount: 5000, refund_count: 0, unconfirmed_cancel: false };
+  const ORIG = { ...TX[0], ...REFUND_FIELDS };
+  const PARTIAL = { ...TX[0], id: 5, status: 'partial_refund', merchant: '부분가게', refunded_amount: 2000, remaining_refundable: 3000, net_amount: 3000, refund_count: 1, unconfirmed_cancel: false };
+  const REFUND_ROW = { ...TX[0], id: 6, amount: 2000, status: 'cancelled', original_id: 5, merchant: '환불행', occurred_on: '2026-12-13', ledger_entries: [{ account_id: 1, signed_amount: 2000 }], refunded_amount: 0, remaining_refundable: 0, net_amount: 0, refund_count: 0, unconfirmed_cancel: false };
+  const DONE = { ...TX[0], id: 7, status: 'cancelled', merchant: '완료가게', refunded_amount: 5000, remaining_refundable: 0, net_amount: 0, refund_count: 1, unconfirmed_cancel: false };
+  const LEGACY = { ...TX[0], id: 8, status: 'cancelled', merchant: '옛취소', refunded_amount: 0, remaining_refundable: 0, net_amount: 0, refund_count: 0, unconfirmed_cancel: true };
+  const INCOME = { ...ORIG, id: 9, kind: 'income', merchant: '월급', ledger_entries: [{ account_id: 1, signed_amount: 5000 }], remaining_refundable: 5000 };
+
+  async function openRefund(label = '환불 기록') {
+    fireEvent.click(screen.getAllByRole('button', { name: label })[0]);
+    return await screen.findByRole('dialog');
+  }
+
+  it('shows principal, cumulative and remaining, and sends the confirmed remaining with a partial amount', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockResolvedValue({});
+    const onChanged = vi.fn();
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('가게');
+    const dialog = await openRefund();
+    expect(within(dialog).getByText(/원금: 5,000원/)).toBeTruthy();
+    expect(within(dialog).getByText(/누적 환불: 0원/)).toBeTruthy();
+    expect(within(dialog).getByText(/남은 환불 가능액/)).toBeTruthy();
+    expect(within(dialog).getByText(/실제 금융기관에 환불을 요청하지 않/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByText('부분 금액'));
+    fireEvent.change(await within(dialog).findByRole('spinbutton'), { target: { value: '1000' } });
+    fireEvent.change(within(dialog).getByPlaceholderText('YYYY-MM-DD'), { target: { value: '2026-12-12' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /기록\s*저장/ }));
+    await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
+    expect(m.reverseTransaction).toHaveBeenCalledWith(1, { occurred_on: '2026-12-12', amount: 1000, expected_remaining: 5000 });
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(m.getTransactions.mock.calls.length).toBeGreaterThanOrEqual(2); // 저장 후 목록 재조회
+  });
+
+  it('full-remaining mode sends no amount, only the confirmed remaining', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockResolvedValue({});
+    render(<TransactionsManager />);
+    await screen.findByText('가게');
+    const dialog = await openRefund();
+    fireEvent.change(within(dialog).getByPlaceholderText('YYYY-MM-DD'), { target: { value: '2026-12-12' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /기록\s*저장/ }));
+    await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
+    expect(m.reverseTransaction).toHaveBeenCalledWith(1, { occurred_on: '2026-12-12', expected_remaining: 5000 });
+  });
+
+  it('a rejected refund shows the reason inside the dialog, keeps the input and does not notify the parent', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '지출일과 환불일의 월이 달라 기록할 수 없습니다.' })));
+    const onChanged = vi.fn();
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('가게');
+    const dialog = await openRefund();
+    fireEvent.click(within(dialog).getByText('부분 금액'));
+    fireEvent.change(await within(dialog).findByRole('spinbutton'), { target: { value: '1500' } });
+    fireEvent.change(within(dialog).getByPlaceholderText('YYYY-MM-DD'), { target: { value: '2027-01-02' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /기록\s*저장/ }));
+    await waitFor(() => expect(within(screen.getByRole('dialog')).getByText(/월이 달라 기록할 수 없습니다/)).toBeTruthy());
+    const again = screen.getByRole('dialog');
+    expect((within(again).getByPlaceholderText('YYYY-MM-DD') as HTMLInputElement).value).toBe('2027-01-02');
+    expect((within(again).getByRole('spinbutton') as HTMLInputElement).value).toContain('1500');
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('partially refunded original shows status, cumulative/remaining and its linked history; edit/delete are blocked', async () => {
+    m.getTransactions.mockResolvedValue([PARTIAL, REFUND_ROW]);
+    m.getTransactionRefunds.mockResolvedValue([REFUND_ROW]);
+    render(<TransactionsManager />);
+    await screen.findByText('부분가게');
+    expect(screen.getAllByText('부분환불').length).toBeGreaterThan(0);
+    const dialog = await openRefund();
+    expect(await within(dialog).findByText(/2026-12-13/)).toBeTruthy(); // 연결된 환불 이력
+    expect(m.getTransactionRefunds).toHaveBeenCalledWith(5);
+    cleanup();
+    m.getTransactions.mockResolvedValue([PARTIAL, REFUND_ROW]);
+    render(<TransactionsManager />);
+    await screen.findByText('부분가게');
+    for (const b of screen.getAllByRole('button', { name: '편집' })) expect((b as HTMLButtonElement).disabled).toBe(true);
+    for (const b of screen.getAllByRole('button', { name: '삭제' })) expect((b as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('completed originals, refund rows and unlinked old cancellations offer no refund button; old ones are flagged', async () => {
+    m.getTransactions.mockResolvedValue([DONE, REFUND_ROW, LEGACY]);
+    render(<TransactionsManager />);
+    await screen.findByText('완료가게');
+    expect(screen.queryAllByRole('button', { name: '환불 기록' })).toHaveLength(0);
+    expect(screen.queryAllByRole('button', { name: /^취\s*소$/ })).toHaveLength(0);
+    expect(screen.getAllByText(/합계 미확정/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/환불 내역/).length).toBeGreaterThan(0);
+    // 미연결 일반(옛) 거래의 편집은 유지
+    const edit = screen.getAllByRole('button', { name: '편집' });
+    expect(edit.some(b => !(b as HTMLButtonElement).disabled)).toBe(true);
+  });
+
+  it('income gets a full-cancel only action without a partial amount input', async () => {
+    m.getTransactions.mockResolvedValue([INCOME]);
+    render(<TransactionsManager />);
+    await screen.findByText('월급');
+    expect(screen.queryAllByRole('button', { name: '환불 기록' })).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: /전액\s*취소/ }));
+    const ok = (await screen.findAllByRole('button', { name: /전액\s*취소/ })).pop() as HTMLElement;
+    m.reverseTransaction.mockResolvedValue({});
+    fireEvent.click(ok);
+    await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
+    const body = m.reverseTransaction.mock.calls[0][1];
+    expect(body.amount).toBeUndefined();
+    expect(body.expected_remaining).toBe(5000);
   });
 });

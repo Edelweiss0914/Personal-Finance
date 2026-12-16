@@ -36,6 +36,12 @@ export interface ApiTransaction {
   original_id: number | null;
   created_at: string;
   ledger_entries: ApiLedgerEntry[];
+  // 환불 요약 (서버가 연결된 전체 환불 행으로 계산). amount는 원금이며 바뀌지 않는다.
+  refunded_amount?: number;
+  remaining_refundable?: number;
+  net_amount?: number;
+  refund_count?: number;
+  unconfirmed_cancel?: boolean;
 }
 
 export interface ApiBudgetAllocation {
@@ -93,6 +99,8 @@ export interface ApiDashboard {
     total_expense: number;
     allocation_count: number;
     overrun_categories: string[];
+    unconfirmed_cancelled_count?: number;
+    totals_unconfirmed?: boolean;
   } | null;
   active_subscriptions_count: number;
   active_purchase_goals_count: number;
