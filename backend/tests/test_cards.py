@@ -429,3 +429,276 @@ async def test_M2_4_refund_after_confirm_keeps_billed_and_flags_recheck(client: 
     assert cur["refund_recheck_required"] is True
     assert [(e["occurred_on"], e["amount"]) for e in cur["refund_events"]] == [("2027-01-20", 5_000)]
     assert await _bal(client, s["liab"]) == -40_000
+
+
+# ── M2 후속: 청구 구성(일시불·할부 회차 원금·비용·환불 차감) 대조 — 가상 고정 자료 ──────────────
+
+async def _f_setup(client, db_session):
+    from app.models.category import Category
+    cat = Category(name="쇼핑", kind="expense")
+    db_session.add(cat)
+    await db_session.commit()
+    await db_session.refresh(cat)
+    cat_id = cat.id
+    cash = await _acc(client, "KB국민", 500_000)
+    liab = await _card_acc(client)
+    card = (await client.post(f"{BASE}/cards", json={
+        "name": "삼성카드", "liability_account_id": liab,
+        "settlement_account_id": cash, "payment_day": 13})).json()["id"]
+    period = (await client.post(f"{BASE}/budget-periods", json={
+        "start_date": "2026-12-01", "end_date": "2027-01-31",
+        "allocations": [{"category_id": cat_id, "allocated": 600_000}]})).json()
+
+    async def exp(amount, on, name):
+        r = await client.post(f"{BASE}/transactions", json={
+            "kind": "expense", "amount": amount, "occurred_on": on,
+            "account_id": liab, "merchant": name, "category_id": cat_id})
+        assert r.status_code == 201, r.text
+        return r.json()["id"]
+
+    return {
+        "cash": cash, "liab": liab, "card": card, "period": period["id"], "exp": exp,
+        "origin": await exp(300_000, "2026-12-05", "노트북 할부"),
+        "lump": await exp(20_000, "2026-12-10", "일시불"),
+        "fee": await exp(2_000, "2026-12-20", "할부수수료"),
+        "annual": await exp(10_000, "2026-12-20", "연회비"),
+    }
+
+
+def _f_body(f, **kw):
+    body = {"card_id": f["card"], "cycle_start": "2026-12-01", "cycle_end": "2026-12-31",
+            "due_date": "2027-01-13", "billed_amount": 132_000, "items": [
+                {"transaction_id": f["origin"], "charge_kind": "installment_principal", "amount": 100_000},
+                {"transaction_id": f["lump"], "charge_kind": "lump_sum"},
+                {"transaction_id": f["fee"], "charge_kind": "installment_fee", "installment_origin_id": f["origin"]},
+                {"transaction_id": f["annual"], "charge_kind": "annual_fee"},
+            ]}
+    body.update(kw)
+    return body
+
+
+async def _f_confirm(client, f, **kw):
+    r = await client.post(f"{BASE}/card-statements", json=_f_body(f, **kw))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+async def test_MF_1_composition_confirm_and_rejections(client: AsyncClient, db_session, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    f = await _f_setup(client, db_session)
+    ids = [f["cash"], f["liab"]]
+    assert await _recognized_total(client, f["period"]) == 332_000
+    assert (await _bal(client, f["cash"]), await _bal(client, f["liab"])) == (500_000, -332_000)
+    cand = (await client.get(f"{BASE}/cards/{f['card']}/statement-candidates",
+                             params={"cycle_start": "2026-12-01", "cycle_end": "2026-12-31"})).json()
+    origin = next(i for i in cand["installments"] if i["transaction_id"] == f["origin"])
+    assert (origin["amount"], origin["linked_principal"], origin["unbilled_principal"]) == (300_000, 0, 300_000)
+
+    other_liab = await _card_acc(client, "다른카드 채무")
+    other_tx = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 2_000, "occurred_on": "2026-12-20", "account_id": other_liab})).json()["id"]
+    before = await _snapshot(client, ids)
+    item = lambda k, **kw: {"transaction_id": f[k], **kw}  # noqa: E731
+    bad_cases = [
+        (_f_body(f, billed_amount=132_001), 409),                                           # 차액 1원
+        (_f_body(f, transaction_ids=[f["lump"]]), 422),                                     # 구형+신형 혼용
+        (_f_body(f, items=[item("origin", charge_kind="installment_principal", amount=300_001),
+                           item("lump", charge_kind="lump_sum")], billed_amount=320_001), 409),  # 원승인 초과
+        (_f_body(f, items=[item("origin", charge_kind="lump_sum"),
+                           item("origin", charge_kind="installment_principal", amount=1)]), 422),  # 일시불+할부 혼용·중복
+        (_f_body(f, items=[{"transaction_id": other_tx, "charge_kind": "annual_fee"}], billed_amount=2_000), 409),  # 다른 카드
+        (_f_body(f, items=[item("fee", charge_kind="installment_fee")], billed_amount=2_000), 422),  # 수수료 원승인 누락
+        (_f_body(f, items=[item("fee", charge_kind="installment_fee", installment_origin_id=f["origin"])], billed_amount=2_000), 409),  # 원승인 미선택
+        (_f_body(f, items=[item("lump", charge_kind="lump_sum", amount=19_999)], billed_amount=19_999), 409),  # 금액 불일치
+        (_f_body(f, items=[item("origin", charge_kind="installment_principal")], billed_amount=1), 422),  # 회차 원금 누락
+        (_f_body(f, cycle_end="2026-12-15"), 409),                                          # 시점 밖(수수료·연회비)
+    ]
+    for body, code in bad_cases:
+        r = await client.post(f"{BASE}/card-statements", json=body)
+        assert r.status_code == code, (code, r.status_code, r.text)
+    assert (await client.get(f"{BASE}/card-statements")).json() == []
+
+    # 저장 직전 실패: 명세서·항목 모두 저장되지 않는다
+    real_commit = AsyncSession.commit
+
+    async def boom(self):
+        raise RuntimeError("injected failure before save")
+    monkeypatch.setattr(AsyncSession, "commit", boom)
+    with pytest.raises(RuntimeError):
+        await client.post(f"{BASE}/card-statements", json=_f_body(f))
+    monkeypatch.setattr(AsyncSession, "commit", real_commit)
+    assert (await client.get(f"{BASE}/card-statements")).json() == []
+
+    st = await _f_confirm(client, f)
+    assert (st["billed_amount"], st["approval_total"], st["difference"], st["reconciled"]) == (132_000, 132_000, 0, True)
+    assert st["charge_totals"] == {"installment_principal": 100_000, "lump_sum": 20_000,
+                                   "installment_fee": 2_000, "annual_fee": 10_000}
+    org = st["installment_origins"][0]
+    assert (org["transaction_id"], org["amount"], org["statement_principal"], org["linked_principal"],
+            org["unbilled_principal"], org["unconfirmed"]) == (f["origin"], 300_000, 100_000, 100_000, 200_000, False)
+    assert next(i for i in st["items"] if i["transaction_id"] == f["fee"])["installment_origin_id"] == f["origin"]
+    assert await _snapshot(client, ids) == before
+    assert await _recognized_total(client, f["period"]) == 332_000
+    assert (await _bal(client, f["cash"]), await _bal(client, f["liab"])) == (500_000, -332_000)
+
+    # 확정 뒤 재사용: 비용·일시불·환불 링크 거절, 할부 원금만 다른 기간 재사용 허용
+    jan = dict(cycle_start="2027-01-01", cycle_end="2027-01-31", due_date="2027-02-13")
+    for k, kind in (("fee", "annual_fee"), ("lump", "lump_sum"), ("annual", "annual_fee")):
+        r = await client.post(f"{BASE}/card-statements", json=_f_body(
+            f, items=[item(k, charge_kind=kind)], billed_amount=1, **jan))
+        assert r.status_code == 409, (k, r.text)
+    r = await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[item("lump", charge_kind="installment_principal", amount=20_000)], billed_amount=20_000, **jan))
+    assert r.status_code == 409                                              # 일시불을 할부원금으로 재사용
+    r = await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[item("origin", charge_kind="installment_principal", amount=200_001)], billed_amount=200_001, **jan))
+    assert r.status_code == 409                                              # 누적 초과(100,000+200,001>300,000)
+    # 겹친 기간 거절
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[item("origin", charge_kind="installment_principal", amount=100_000)], billed_amount=100_000,
+        cycle_start="2026-12-31", cycle_end="2027-01-30", due_date="2027-02-13"))).status_code == 409
+    ok = await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[item("origin", charge_kind="installment_principal", amount=100_000)], billed_amount=100_000, **jan))
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["installment_origins"][0]["unbilled_principal"] == 100_000
+    # 별도 /items 우회 거절
+    assert (await client.post(f"{BASE}/card-statements/{st['id']}/items",
+                              params={"transaction_id": f["lump"], "amount": 1})).status_code == 409
+
+
+async def test_MF_1_fee_and_annual_only_statement_and_legacy_unchanged(client: AsyncClient, db_session):
+    f = await _f_setup(client, db_session)
+    st = await _f_confirm(client, f, items=[
+        {"transaction_id": f["annual"], "charge_kind": "annual_fee"}], billed_amount=10_000,
+        cycle_start="2026-12-15", cycle_end="2026-12-31")
+    assert st["reconciled"] is True and st["charge_totals"] == {"annual_fee": 10_000}
+    # 구형 요청은 그대로 동작하고 구성 값은 비어 있다
+    legacy = await client.post(f"{BASE}/card-statements", json={
+        "card_id": f["card"], "cycle_start": "2026-12-01", "cycle_end": "2026-12-14", "due_date": "2027-01-13",
+        "billed_amount": 20_000, "transaction_ids": [f["lump"]]})
+    assert legacy.status_code == 201, legacy.text
+    body = legacy.json()
+    assert body["charge_totals"] == {} and all(i["charge_kind"] is None for i in body["approval_items"])
+    assert body["approval_total"] == 20_000 and body["reconciled"] is True
+
+
+async def test_MF_2_payments_on_composition_statement(client: AsyncClient, db_session):
+    f = await _f_setup(client, db_session)
+    st = await _f_confirm(client, f)
+    sid, ids = st["id"], [f["cash"], f["liab"]]
+    body = _new_pay(st, 32_000, paid_on="2027-01-13", from_account_id=f["cash"])
+    r = await client.post(f"{BASE}/card-statements/{sid}/payments", json=body)
+    assert r.status_code == 200, r.text
+    p1 = r.json()
+    assert (p1["paid_amount"], p1["remaining_amount"], p1["status"]) == (32_000, 100_000, "partial")
+    assert p1["billed_amount"] == 132_000 and p1["approval_total"] == 132_000      # 납부는 구성 합계에 넣지 않는다
+    assert (await client.post(f"{BASE}/card-statements/{sid}/payments", json=body)).status_code == 409
+    assert (await client.get(f"{BASE}/card-statements")).json()[0]["paid_amount"] == 32_000
+
+    pay = (await client.post(f"{BASE}/transactions", json={
+        "kind": "card_payment", "amount": 100_000, "occurred_on": "2027-01-14",
+        "from_account_id": f["cash"], "card_account_id": f["liab"]})).json()["id"]
+    manual = await _snapshot(client, ids)
+    r = await client.post(f"{BASE}/card-statements/{sid}/payments", json={"mode": "link", "payment_transaction_id": pay})
+    assert r.status_code == 200 and r.json()["remaining_amount"] == 0 and r.json()["status"] == "paid"
+    assert await _snapshot(client, ids) == manual
+    assert (await _bal(client, f["cash"]), await _bal(client, f["liab"])) == (368_000, -200_000)
+
+    r = await client.post(f"{BASE}/transactions/{pay}/reverse", json={"occurred_on": "2027-01-15"})
+    assert r.status_code == 201, r.text
+    cur = (await client.get(f"{BASE}/card-statements")).json()[0]
+    assert (cur["remaining_amount"], cur["status"]) == (100_000, "partial")
+    assert any(i["transaction_id"] == pay and i["active"] is False for i in cur["payment_items"])
+    assert (await _bal(client, f["cash"]), await _bal(client, f["liab"])) == (468_000, -300_000)
+    assert await _recognized_total(client, f["period"]) == 332_000                  # 납부는 소비가 아니다
+
+
+async def test_MF_3_refund_deduction(client: AsyncClient, db_session):
+    f = await _f_setup(client, db_session)
+    st = await _f_confirm(client, f)
+    r = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(
+        st, 132_000, paid_on="2027-01-13", from_account_id=f["cash"]))
+    assert r.status_code == 200 and r.json()["status"] == "paid"
+    rf = await client.post(f"{BASE}/transactions/{f['origin']}/reverse", json={"occurred_on": "2027-01-20", "amount": 30_000})
+    assert rf.status_code == 201, rf.text
+    refund_id = rf.json()["id"]
+    dec = (await client.get(f"{BASE}/card-statements")).json()[0]
+    assert dec["billed_amount"] == 132_000 and dec["refund_recheck_required"] is True
+
+    jan = dict(cycle_start="2027-01-01", cycle_end="2027-01-31", due_date="2027-02-13")
+    cand = (await client.get(f"{BASE}/cards/{f['card']}/statement-candidates", params={
+        "cycle_start": "2027-01-01", "cycle_end": "2027-01-31"})).json()
+    assert [c["transaction_id"] for c in cand["refund_candidates"]] == [refund_id]
+    items = [{"transaction_id": f["origin"], "charge_kind": "installment_principal", "amount": 100_000},
+             {"transaction_id": refund_id, "charge_kind": "refund_deduction"}]
+    ids = [f["cash"], f["liab"]]
+    before = await _snapshot(client, ids)
+    # 환불 차감을 적지 않으면 70,000 청구는 대조되지 않는다(자동 차감 없음)
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(f, items=items[:1], billed_amount=70_000, **jan))).status_code == 409
+    # 일반 지출을 환불 차감으로 쓰거나 원승인 없이 쓰는 경우 거절
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[items[0], {"transaction_id": f["lump"], "charge_kind": "refund_deduction"}], billed_amount=80_000, **jan))).status_code == 409
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[items[1]], billed_amount=1, **jan))).status_code == 409
+    ok = await client.post(f"{BASE}/card-statements", json=_f_body(f, items=items, billed_amount=70_000, **jan))
+    assert ok.status_code == 201, ok.text
+    j = ok.json()
+    assert (j["approval_total"], j["difference"], j["reconciled"]) == (70_000, 0, True)
+    assert j["charge_totals"] == {"installment_principal": 100_000, "refund_deduction": -30_000}
+    assert j["refund_recheck_required"] is False
+    org = j["installment_origins"][0]
+    assert org["unbilled_principal"] is None and org["unconfirmed"] is True        # 환불 처리 방식 불명확
+    assert await _snapshot(client, ids) == before                                   # 새 소비·채무·환불 없음
+    # 같은 환불 링크 재사용 거절
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[items[1], {"transaction_id": f["origin"], "charge_kind": "installment_principal", "amount": 100_000}],
+        billed_amount=70_000, cycle_start="2027-02-01", cycle_end="2027-02-28", due_date="2027-03-13"))).status_code == 409
+    # 환불 연결된 원승인/환불 행은 단독 삭제 불가
+    assert (await client.delete(f"{BASE}/transactions/{refund_id}")).status_code == 409
+    # 전액 취소된 원승인에는 새 양의 할부원금을 넣을 수 없다
+    full = await f["exp"](50_000, "2026-12-11", "전액취소")
+    assert (await client.post(f"{BASE}/transactions/{full}/reverse", json={"occurred_on": "2026-12-12"})).status_code == 201
+    assert (await client.post(f"{BASE}/card-statements", json=_f_body(
+        f, items=[{"transaction_id": full, "charge_kind": "installment_principal", "amount": 10_000}], billed_amount=10_000,
+        cycle_start="2027-03-01", cycle_end="2027-03-31", due_date="2027-04-13"))).status_code == 409
+
+
+async def test_MF_4_fee_origin_delete_protection_and_downgrade_guard(client: AsyncClient, db_session):
+    import importlib.util, pathlib
+    from sqlalchemy import create_engine, text
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    f = await _f_setup(client, db_session)
+    await _f_confirm(client, f)
+    for k in ("fee", "origin", "lump", "annual"):
+        assert (await client.delete(f"{BASE}/transactions/{f[k]}")).status_code == 409
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "migrations/versions/0009_card_statement_charge_details.py"
+    spec = importlib.util.spec_from_file_location("m0009", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert (mod.revision, mod.down_revision) == ("0009", "0008")
+
+    eng = create_engine("sqlite://")
+    with eng.begin() as c:
+        c.execute(text("CREATE TABLE transactions (id INTEGER PRIMARY KEY)"))
+        c.execute(text("CREATE TABLE card_statements (id INTEGER PRIMARY KEY)"))
+        c.execute(text("CREATE TABLE card_statement_items (id INTEGER PRIMARY KEY, statement_id INTEGER, "
+                       "transaction_id INTEGER, amount BIGINT, CONSTRAINT uq_stmt_item UNIQUE (statement_id, transaction_id))"))
+        c.execute(text("INSERT INTO transactions VALUES (1)"))
+        c.execute(text("INSERT INTO card_statement_items (statement_id, transaction_id, amount) VALUES (1, 1, 500)"))
+        with Operations.context(MigrationContext.configure(c)):
+            mod.upgrade()
+        cols = {r[1] for r in c.execute(text("PRAGMA table_info(card_statement_items)"))}
+        assert {"charge_kind", "installment_origin_id"} <= cols
+        assert c.execute(text("SELECT charge_kind, installment_origin_id, amount FROM card_statement_items")).one() == (None, None, 500)
+        c.execute(text("UPDATE card_statement_items SET charge_kind='annual_fee'"))
+    with pytest.raises(Exception, match="새 형식"):
+        with eng.begin() as c, Operations.context(MigrationContext.configure(c)):
+            mod.downgrade()
+    with eng.begin() as c:
+        c.execute(text("UPDATE card_statement_items SET charge_kind=NULL"))
+        with Operations.context(MigrationContext.configure(c)):
+            mod.downgrade()
+        assert {r[1] for r in c.execute(text("PRAGMA table_info(card_statement_items)"))} == {"id", "statement_id", "transaction_id", "amount"}
+        assert c.execute(text("SELECT amount FROM card_statement_items")).scalar() == 500

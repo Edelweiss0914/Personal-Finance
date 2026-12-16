@@ -33,6 +33,7 @@ const APPROVAL = {
 const CANDS = {
   card_id: 7, liability_account_id: 2, settlement_account_id: 1, mapping_error: null,
   approvals: [APPROVAL], unlinked_approval_total: 45_000, payments: [], notes: [],
+  installments: [], refund_candidates: [],
 };
 const STMT = {
   id: 5, card_id: 7, cycle_start: '2026-11-14', cycle_end: '2026-12-13', due_date: '2027-01-13',
@@ -41,6 +42,7 @@ const STMT = {
   liability_account_id: 2, settlement_account_id: 1,
   approval_total: 45_000, payment_link_total: 0, difference: 0, reconciled: true, payment_unconfirmed: false,
   payment_link_version: '|0', refund_events: [], refund_recheck_required: false,
+  charge_totals: {}, installment_origins: [],
 };
 
 beforeAll(() => {
@@ -112,7 +114,7 @@ describe('CardsManager 명세서 대조·납부', () => {
     fireEvent.click(screen.getByRole('button', { name: '명세서 확정' }));
     await waitFor(() => expect(m.createCardStatement).toHaveBeenCalledWith({
       card_id: 7, cycle_start: '2026-11-14', cycle_end: '2026-12-13', due_date: '2027-01-13',
-      billed_amount: 45_000, transaction_ids: [11],
+      billed_amount: 45_000, items: [{ transaction_id: 11, charge_kind: 'lump_sum' }],
     }));
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
     expect(m.getCardStatements.mock.calls.length).toBeGreaterThan(callsBefore);
@@ -187,6 +189,89 @@ describe('CardsManager 명세서 대조·납부', () => {
     expect(screen.getByText('납부 연결 미확인')).toBeTruthy();
     const buttons = screen.getAllByRole('button', { name: '납부 기록·연결' }) as HTMLButtonElement[];
     expect(buttons.filter(b => !b.disabled).length).toBe(1);
+  });
+});
+
+// ── 청구 구성 대조 (가상 고정 자료) ─────────────────────────────────────────────
+const F_CANDS = {
+  ...CANDS,
+  approvals: [
+    { ...APPROVAL, transaction_id: 12, occurred_on: '2026-12-10', merchant: '일시불가게', amount: 20_000 },
+    { ...APPROVAL, transaction_id: 13, occurred_on: '2026-12-20', merchant: '수수료상점', amount: 2_000 },
+    { ...APPROVAL, transaction_id: 14, occurred_on: '2026-12-20', merchant: '연회비상점', amount: 10_000 },
+  ],
+  unlinked_approval_total: 32_000,
+  installments: [{
+    transaction_id: 11, occurred_on: '2026-12-05', merchant: '노트북할부', amount: 300_000, status: 'normal',
+    linked_principal: 0, unbilled_principal: 300_000, unconfirmed: false, refunded_amount: 0,
+  }],
+  refund_candidates: [],
+};
+
+async function fillFixedStatement(billedAmount: string) {
+  await openStatements();
+  type('시작일 YYYY-MM-DD', '2026-12-01');
+  type('마감일 YYYY-MM-DD', '2026-12-31');
+  type('결제일 YYYY-MM-DD', '2027-01-13');
+  type('실제 청구액', billedAmount);
+  fireEvent.click(screen.getByRole('button', { name: '승인 거래 불러오기' }));
+  await screen.findByText('일시불가게');
+  for (const name of ['일시불가게', '수수료상점', '연회비상점']) {
+    fireEvent.click(within(screen.getByText(name).closest('tr') as HTMLElement).getByRole('checkbox'));
+  }
+  fireEvent.change(await screen.findByLabelText('구분 #13'), { target: { value: 'installment_fee' } });
+  fireEvent.change(await screen.findByLabelText('구분 #14'), { target: { value: 'annual_fee' } });
+  fireEvent.change(screen.getByLabelText('이번 회차 원금 #11'), { target: { value: '100000' } });
+  fireEvent.change(await screen.findByLabelText('원승인 #13'), { target: { value: '11' } });
+}
+
+describe('CardsManager 청구 구성 대조', () => {
+  it('회차 원금·수수료·연회비를 나눠 132,000원·차액 0원으로 맞추면 유형별 입력으로 확정하고 미청구 원금 200,000원을 보인다', async () => {
+    m.getCardCandidates.mockResolvedValue(F_CANDS);
+    m.createCardStatement.mockResolvedValue({ ...STMT, billed_amount: 132_000, approval_total: 132_000 });
+    await fillFixedStatement('132000');
+    expect(await screen.findByText('저장 후 미청구 원금 200,000원')).toBeTruthy();
+    expect(screen.getByText(/구성 합계/).textContent).toBe('구성 합계 132,000원 · 실제 청구액 132,000원 · 차액 0원');
+    await waitFor(() => expect((screen.getByRole('button', { name: '명세서 확정' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: '명세서 확정' }));
+    await waitFor(() => expect(m.createCardStatement).toHaveBeenCalledTimes(1));
+    const body = m.createCardStatement.mock.calls[0][0];
+    expect(body.billed_amount).toBe(132_000);
+    expect(body.transaction_ids).toBeUndefined();
+    expect(body.items).toEqual([
+      { transaction_id: 11, charge_kind: 'installment_principal', amount: 100_000 },
+      { transaction_id: 12, charge_kind: 'lump_sum' },
+      { transaction_id: 13, charge_kind: 'installment_fee', installment_origin_id: 11 },
+      { transaction_id: 14, charge_kind: 'annual_fee' },
+    ]);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('실제 청구액이 1원 다르면 차액을 보이고 확정을 막는다', async () => {
+    m.getCardCandidates.mockResolvedValue(F_CANDS);
+    await fillFixedStatement('132001');
+    expect(await screen.findByText(/차액 \+?1원/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '명세서 확정' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(m.createCardStatement).not.toHaveBeenCalled();
+  });
+
+  it('상세에서 유형별 금액과 미청구 원금, 환불 때문에 미확인인 원금을 구분해 보인다', async () => {
+    m.getCardStatements.mockResolvedValue([{
+      ...STMT, billed_amount: 70_000, approval_total: 70_000,
+      charge_totals: { installment_principal: 100_000, refund_deduction: -30_000 },
+      approval_items: [
+        { id: 1, transaction_id: 11, amount: 100_000, kind: 'expense', occurred_on: '2026-12-05', merchant: '노트북할부', active: true, charge_kind: 'installment_principal', installment_origin_id: null },
+        { id: 2, transaction_id: 30, amount: -30_000, kind: 'expense', occurred_on: '2027-01-20', merchant: '노트북할부', active: true, charge_kind: 'refund_deduction', installment_origin_id: null },
+      ],
+      installment_origins: [{
+        transaction_id: 11, occurred_on: '2026-12-05', merchant: '노트북할부', amount: 300_000, statement_principal: 100_000,
+        linked_principal: 100_000, unbilled_principal: null, unconfirmed: true, refunded_amount: 30_000,
+      }],
+    }]);
+    await openStatements();
+    fireEvent.click(await screen.findByRole('button', { name: /expand row/i }));
+    expect(await screen.findByText(/할부 회차 원금 \+100,000원 · 환불 차감 -30,000원/)).toBeTruthy();
+    expect(screen.getByText(/남은 원금 미확인\(환불 처리 방식 불명확\)/)).toBeTruthy();
   });
 });
 

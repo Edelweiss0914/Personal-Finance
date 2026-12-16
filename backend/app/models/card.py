@@ -56,6 +56,11 @@ class CardStatementItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     statement_id: Mapped[int] = mapped_column(Integer, ForeignKey("card_statements.id"))
     transaction_id: Mapped[int] = mapped_column(Integer, ForeignKey("transactions.id"))
-    amount: Mapped[int] = mapped_column(BigInteger)
+    amount: Mapped[int] = mapped_column(BigInteger)  # 환불 차감은 음수. 납부 링크는 납부 금액
+    # 청구 구성 유형: lump_sum | installment_principal | installment_fee | annual_fee | refund_deduction
+    # NULL = 구형 행(종전 승인·납부 규칙으로 읽는다. 추정 이관하지 않는다)
+    charge_kind: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    # 할부수수료가 가리키는 원승인 거래
+    installment_origin_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("transactions.id"), nullable=True)
 
     statement: Mapped["CardStatement"] = relationship("CardStatement", back_populates="items")

@@ -1,13 +1,14 @@
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 from app.models.account import Account
 from app.models.card import Card, CardStatement, CardStatementItem, StatementStatus
 from app.models.transaction import Transaction, TransactionKind, TransactionStatus
 from app.schemas.card import (
     ApprovalCandidate, CardCreate, CardStatementCreate, CardStatementItemRead, CardStatementRead,
-    PaymentCandidate, RefundEventRead, StatementCandidates, StatementPaymentCreate,
+    InstallmentCandidate, InstallmentOriginRead, PaymentCandidate, RefundCandidate, RefundEventRead,
+    StatementCandidates, StatementItemInput, StatementPaymentCreate,
 )
 from app.schemas.transaction import TransactionCreate
 from app.services import transaction_service
@@ -24,6 +25,9 @@ class CardError(Exception):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_PURCHASE_KINDS = {None, "lump_sum", "installment_principal"}   # 환불 차감이 가리킬 수 있는 원승인 연결 유형(None=구형)
 
 
 def _won(n: int) -> str:
@@ -52,8 +56,14 @@ async def list_cards(db: AsyncSession) -> list[Card]:
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-async def _get_card(db: AsyncSession, card_id: int) -> Card:
-    card = await db.get(Card, card_id)
+async def _get_card(db: AsyncSession, card_id: int, lock: bool = False) -> Card:
+    if lock:
+        # 같은 카드의 대조를 직렬화한다 (PostgreSQL 행 잠금. SQLite에서는 무시됨)
+        card = (await db.execute(
+            select(Card).where(Card.id == card_id).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+    else:
+        card = await db.get(Card, card_id)
     if card is None or not card.active:
         raise CardError(404, "카드를 찾을 수 없습니다.")
     return card
@@ -139,6 +149,17 @@ async def _to_read(db: AsyncSession, stmts: list[CardStatement]) -> list[CardSta
         for r in result.scalars().all():
             refunds.setdefault(r.original_id, []).append(r)
 
+    # 할부 원승인별 전체 연결 원금 (모든 명세서 합계)
+    principal_ids = sorted({i.transaction_id for s in stmts for i in s.items if i.charge_kind == "installment_principal"})
+    linked_principal: dict[int, int] = {}
+    if principal_ids:
+        res = await db.execute(
+            select(CardStatementItem.transaction_id, func.sum(CardStatementItem.amount))
+            .where(CardStatementItem.transaction_id.in_(principal_ids), CardStatementItem.charge_kind == "installment_principal")
+            .group_by(CardStatementItem.transaction_id)
+        )
+        linked_principal = {tid: int(total) for tid, total in res.all()}
+
     def naive(d: datetime) -> datetime:
         return d.replace(tzinfo=None) if d.tzinfo else d
 
@@ -156,13 +177,33 @@ async def _to_read(db: AsyncSession, stmts: list[CardStatement]) -> list[CardSta
                 occurred_on=tx.occurred_on if tx else None,
                 merchant=tx.merchant if tx else None,
                 active=(tx.status == TransactionStatus.normal) if (tx and is_payment) else True,
+                charge_kind=i.charge_kind, installment_origin_id=i.installment_origin_id,
             )
             (payments if is_payment else approvals).append(item)
         approval_total = sum(i.amount for i in approvals)
         payment_total = sum(i.amount for i in payments if i.active)
+        charge_totals: dict[str, int] = {}
+        origins: list[InstallmentOriginRead] = []
+        for i in approvals:
+            if i.charge_kind is not None:
+                charge_totals[i.charge_kind] = charge_totals.get(i.charge_kind, 0) + i.amount
+            if i.charge_kind == "installment_principal":
+                otx = txs.get(i.transaction_id)
+                refunded = sum(r.amount for r in refunds.get(i.transaction_id, []))
+                total = otx.amount if otx else 0
+                linked = linked_principal.get(i.transaction_id, 0)
+                origins.append(InstallmentOriginRead(
+                    transaction_id=i.transaction_id, occurred_on=i.occurred_on, merchant=i.merchant,
+                    amount=total, statement_principal=i.amount, linked_principal=linked,
+                    unbilled_principal=None if refunded else max(total - linked, 0),
+                    unconfirmed=refunded > 0, refunded_amount=refunded,
+                ))
+        linked_refund_ids = {i.transaction_id for i in approvals if i.charge_kind == "refund_deduction"}
         events: list[RefundEventRead] = []
         for i in approvals:
             for r in refunds.get(i.transaction_id, []):
+                if r.id in linked_refund_ids:
+                    continue  # 이 명세서에 차감으로 기재한 환불은 재대조 대상이 아니다
                 events.append(RefundEventRead(
                     original_transaction_id=i.transaction_id, refund_transaction_id=r.id,
                     occurred_on=r.occurred_on, amount=r.amount,
@@ -183,6 +224,7 @@ async def _to_read(db: AsyncSession, stmts: list[CardStatement]) -> list[CardSta
             payment_link_version=",".join(str(i.transaction_id) for i in payments) + f"|{s.paid_amount}",
             refund_events=events,
             refund_recheck_required=any(e.after_confirmation for e in events),
+            charge_totals=charge_totals, installment_origins=origins,
         ))
     return out
 
@@ -207,6 +249,8 @@ async def statement_candidates(db: AsyncSession, card_id: int, cycle_start=None,
     approvals: list[ApprovalCandidate] = []
     payments: list[PaymentCandidate] = []
     notes: list[str] = []
+    installments: list[InstallmentCandidate] = []
+    refund_candidates: list[RefundCandidate] = []
     if mapping_error is None:
         from app.models.transaction import LedgerEntry
         on_liability = select(LedgerEntry.transaction_id).where(LedgerEntry.account_id == card.liability_account_id)
@@ -242,6 +286,7 @@ async def statement_candidates(db: AsyncSession, card_id: int, cycle_start=None,
                     from_account_id=card.settlement_account_id, memo=t.memo,
                 ))
         payments.sort(key=lambda p: (p.occurred_on, p.transaction_id), reverse=True)
+        installments, refund_candidates = await _composition_candidates(db, card, cycle_start, cycle_end, on_liability)
         if cancelled:
             notes.append(f"전액 취소·환불된 승인 {len(cancelled)}건은 후보에서 제외했습니다.")
         acc = await db.get(Account, card.liability_account_id)
@@ -251,7 +296,76 @@ async def statement_candidates(db: AsyncSession, card_id: int, cycle_start=None,
         card_id=card.id, liability_account_id=card.liability_account_id, settlement_account_id=card.settlement_account_id,
         mapping_error=mapping_error, approvals=approvals,
         unlinked_approval_total=sum(a.amount for a in approvals), payments=payments, notes=notes,
+        installments=installments, refund_candidates=refund_candidates,
     )
+
+
+async def _composition_candidates(db, card: Card, cycle_start, cycle_end, on_liability):
+    """할부 원승인(이전 기간 포함)과 환불 차감 후보. 후보 표시일 뿐 자동으로 연결하지 않는다."""
+    rows = list((await db.execute(
+        select(Transaction).where(
+            Transaction.id.in_(on_liability), Transaction.original_id.is_(None), Transaction.kind == TransactionKind.expense,
+        ).options(selectinload(Transaction.ledger_entries)).order_by(Transaction.occurred_on, Transaction.id)
+    )).scalars().all())
+    rows = [t for t in rows if _approval_ledger_ok(t, card.liability_account_id)]
+    ids = [t.id for t in rows]
+    kinds: dict[int, set[str | None]] = {}
+    principal: dict[int, int] = {}
+    if ids:
+        for tid, kind, amount in (await db.execute(
+            select(CardStatementItem.transaction_id, CardStatementItem.charge_kind, CardStatementItem.amount)
+            .where(CardStatementItem.transaction_id.in_(ids))
+        )).all():
+            kinds.setdefault(tid, set()).add(kind)
+            if kind == "installment_principal":
+                principal[tid] = principal.get(tid, 0) + amount
+    refunds: dict[int, list[Transaction]] = {}
+    if ids:
+        res = await db.execute(
+            select(Transaction).where(Transaction.original_id.in_(ids))
+            .options(selectinload(Transaction.ledger_entries)).order_by(Transaction.occurred_on, Transaction.id)
+        )
+        for r in res.scalars().all():
+            refunds.setdefault(r.original_id, []).append(r)
+    installments: list[InstallmentCandidate] = []
+    for t in rows:
+        if t.status not in (TransactionStatus.normal, TransactionStatus.partial_refund):
+            continue
+        if kinds.get(t.id, {"installment_principal"}) != {"installment_principal"}:
+            continue  # 일시불·비용 등으로 이미 쓴 거래
+        if cycle_end is not None and t.occurred_on > cycle_end:
+            continue
+        refunded = sum(r.amount for r in refunds.get(t.id, []))
+        linked = principal.get(t.id, 0)
+        if not refunded and linked >= t.amount:
+            continue
+        installments.append(InstallmentCandidate(
+            transaction_id=t.id, occurred_on=t.occurred_on, merchant=t.merchant, amount=t.amount,
+            status=t.status.value, linked_principal=linked,
+            unbilled_principal=None if refunded else t.amount - linked,
+            unconfirmed=refunded > 0, refunded_amount=refunded,
+        ))
+    used_refunds = set()
+    refund_ids = [r.id for rs in refunds.values() for r in rs]
+    if refund_ids:
+        used_refunds = await _used_transaction_ids(db, refund_ids)
+    by_id = {t.id: t for t in rows}
+    refund_candidates: list[RefundCandidate] = []
+    for oid, rs in refunds.items():
+        orig = by_id[oid]
+        if not (kinds.get(oid, set()) & _PURCHASE_KINDS) and oid not in {c.transaction_id for c in installments}:
+            continue  # 명세서에 연결했거나 연결할 수 있는 구매의 환불만 후보로 보인다
+        for r in rs:
+            if r.id in used_refunds or not transaction_service._refund_row_matches(orig, r):
+                continue
+            if (cycle_start is not None and r.occurred_on < cycle_start) or (cycle_end is not None and r.occurred_on > cycle_end):
+                continue
+            refund_candidates.append(RefundCandidate(
+                transaction_id=r.id, original_transaction_id=oid, occurred_on=r.occurred_on,
+                amount=r.amount, merchant=orig.merchant,
+            ))
+    refund_candidates.sort(key=lambda c: (c.occurred_on, c.transaction_id))
+    return installments, refund_candidates
 
 
 # ── confirm a statement ───────────────────────────────────────────────────────
@@ -265,7 +379,7 @@ async def create_statement(db: AsyncSession, data: CardStatementCreate) -> CardS
 
 
 async def _create_statement(db: AsyncSession, data: CardStatementCreate) -> CardStatementRead:
-    card = await _get_card(db, data.card_id)
+    card = await _get_card(db, data.card_id, lock=True)
     if err := await _mapping_error(db, card):
         raise CardError(409, err)
     if data.cycle_start > data.cycle_end:
@@ -276,8 +390,10 @@ async def _create_statement(db: AsyncSession, data: CardStatementCreate) -> Card
         raise CardError(422, "결제일은 명세서 마감일보다 빠를 수 없습니다.")
     if data.billed_amount <= 0:
         raise CardError(422, "실제 청구액은 1원 이상이어야 합니다.")
+    if data.items and data.transaction_ids:
+        raise CardError(422, "구형 승인 선택(transaction_ids)과 청구 구성 입력(items)은 함께 보낼 수 없습니다.")
     ids = list(data.transaction_ids)
-    if not ids:
+    if not ids and not data.items:
         raise CardError(422, "대조할 승인 거래를 직접 선택하세요.")
     if len(set(ids)) != len(ids):
         raise CardError(422, "같은 승인 거래를 두 번 선택할 수 없습니다.")
@@ -292,6 +408,9 @@ async def _create_statement(db: AsyncSession, data: CardStatementCreate) -> Card
     )
     if overlap.first() is not None:
         raise CardError(409, "같은 카드에 기간이 겹치는 확정 명세서가 이미 있습니다.")
+
+    if data.items:
+        return await _create_composed_statement(db, card, data)
 
     txs = await _load_txs(db, ids)
     for tid in ids:
@@ -326,6 +445,112 @@ async def _create_statement(db: AsyncSession, data: CardStatementCreate) -> Card
     await db.flush()
     for tid in ids:
         db.add(CardStatementItem(statement_id=stmt.id, transaction_id=tid, amount=txs[tid].amount))
+    await db.commit()
+    return await _read_one(db, stmt.id)
+
+
+async def _create_composed_statement(db: AsyncSession, card: Card, data: CardStatementCreate) -> CardStatementRead:
+    """청구 구성(일시불·할부 회차 원금·수수료·연회비·환불 차감) 검증과 확정을 한 번에 저장한다.
+
+    모든 연결은 이미 장부에 있는 거래를 직접 고른 것만 허용한다. 새 거래·환불·소비는 만들지 않는다.
+    """
+    items: list[StatementItemInput] = list(data.items)
+    ids = [i.transaction_id for i in items]
+    if len(set(ids)) != len(ids):
+        raise CardError(422, "같은 거래를 두 번 선택할 수 없습니다. 일시불과 할부를 함께 고르거나 같은 원승인을 중복 선택할 수 없습니다.")
+    kind_of = {i.transaction_id: i.charge_kind for i in items}
+    for i in items:
+        if i.charge_kind == "installment_fee" and i.installment_origin_id is None:
+            raise CardError(422, f"할부수수료 거래 #{i.transaction_id}에는 원승인을 함께 선택해야 합니다.")
+        if i.charge_kind != "installment_fee" and i.installment_origin_id is not None:
+            raise CardError(422, f"거래 #{i.transaction_id}은(는) 원승인을 지정할 수 없는 유형입니다.")
+        if i.charge_kind == "installment_principal" and (i.amount is None or i.amount <= 0):
+            raise CardError(422, f"할부 원승인 #{i.transaction_id}은(는) 명세서에 적힌 이번 회차 원금(1원 이상)을 입력해야 합니다.")
+
+    txs = await _load_txs(db, ids)
+    extra = [t.original_id for t in txs.values() if t.original_id is not None]
+    extra += [i.installment_origin_id for i in items if i.installment_origin_id is not None]
+    txs.update(await _load_txs(db, [x for x in extra if x not in txs]))
+    existing: dict[int, list[tuple[str | None, int]]] = {}
+    for tid, kind, amount in (await db.execute(
+        select(CardStatementItem.transaction_id, CardStatementItem.charge_kind, CardStatementItem.amount)
+        .where(CardStatementItem.transaction_id.in_(sorted(set(ids) | set(extra))))
+    )).all():
+        existing.setdefault(tid, []).append((kind, amount))
+
+    rows: list[tuple[StatementItemInput, int]] = []
+    for i in items:
+        tid, kind = i.transaction_id, i.charge_kind
+        tx = txs.get(tid)
+        if tx is None:
+            raise CardError(404, f"거래 #{tid}을(를) 찾을 수 없습니다.")
+        used = existing.get(tid, [])
+        if kind == "refund_deduction":
+            orig = txs.get(tx.original_id) if tx.original_id is not None else None
+            if tx.kind != TransactionKind.expense or orig is None:
+                raise CardError(409, f"거래 #{tid}은(는) 기존 카드 승인의 환불 내역이 아닙니다.")
+            if not _approval_ledger_ok(orig, card.liability_account_id) or not transaction_service._refund_row_matches(orig, tx):
+                raise CardError(409, f"환불 #{tid}의 계좌·금액이 이 카드의 원승인과 일치하지 않습니다.")
+            if not (data.cycle_start <= tx.occurred_on <= data.cycle_end):
+                raise CardError(409, f"환불 #{tid}({tx.occurred_on.isoformat()})은(는) 명세서 기간 밖입니다.")
+            if i.amount is not None and i.amount != tx.amount:
+                raise CardError(409, f"환불 #{tid}의 차감 금액이 환불 거래 금액({_won(tx.amount)})과 다릅니다.")
+            if used:
+                raise CardError(409, f"환불 #{tid}은(는) 이미 명세서에 연결되어 다시 쓸 수 없습니다.")
+            if kind_of.get(orig.id) not in ("lump_sum", "installment_principal") and \
+                    not ({k for k, _ in existing.get(orig.id, [])} & _PURCHASE_KINDS):
+                raise CardError(409, f"환불 #{tid}의 원승인 #{orig.id}이(가) 명세서 구성에 연결되어 있지 않습니다.")
+            rows.append((i, -tx.amount))
+            continue
+
+        if tx.kind != TransactionKind.expense or tx.original_id is not None:
+            raise CardError(409, f"거래 #{tid}은(는) 카드 승인(지출) 원거래가 아닙니다. 환불·납부 행은 선택할 수 없습니다.")
+        if tx.status not in (TransactionStatus.normal, TransactionStatus.partial_refund):
+            raise CardError(409, f"거래 #{tid}은(는) 이미 전액 취소·환불되어 선택할 수 없습니다.")
+        if not _approval_ledger_ok(tx, card.liability_account_id):
+            raise CardError(409, f"거래 #{tid}은(는) 이 카드의 채무 계좌 승인이 아니거나 원장 금액이 일치하지 않습니다.")
+        if kind == "installment_principal":
+            if tx.occurred_on > data.cycle_end:
+                raise CardError(409, f"할부 원승인 #{tid}({tx.occurred_on.isoformat()})이(가) 명세서 마감일 뒤입니다.")
+            if any(k != "installment_principal" for k, _ in used):
+                raise CardError(409, f"거래 #{tid}은(는) 일시불·비용 등으로 이미 다른 명세서에 사용했습니다.")
+            assert i.amount is not None
+            prior = sum(a for _, a in used)
+            if prior + i.amount > tx.amount:
+                raise CardError(
+                    409, f"할부 원승인 #{tid}의 누적 회차 원금 {_won(prior + i.amount)}이(가) 원승인 {_won(tx.amount)}을(를) 넘습니다.")
+            rows.append((i, i.amount))
+            continue
+        if not (data.cycle_start <= tx.occurred_on <= data.cycle_end):
+            raise CardError(409, f"거래 #{tid}({tx.occurred_on.isoformat()})은(는) 명세서 기간 밖입니다.")
+        if i.amount is not None and i.amount != tx.amount:
+            raise CardError(409, f"거래 #{tid}의 금액 {_won(i.amount)}이(가) 장부 금액 {_won(tx.amount)}과 다릅니다.")
+        if used:
+            raise CardError(409, f"이미 다른 명세서에 사용한 거래입니다: [{tid}]")
+        if kind == "installment_fee" and kind_of.get(i.installment_origin_id) != "installment_principal":
+            raise CardError(409, f"할부수수료 #{tid}의 원승인 #{i.installment_origin_id}을(를) 이 명세서의 할부 원승인으로 함께 선택해야 합니다.")
+        rows.append((i, tx.amount))
+
+    total = sum(a for _, a in rows)
+    if total != data.billed_amount:
+        diff = data.billed_amount - total
+        raise CardError(
+            409,
+            f"청구 구성 합계 {_won(total)}와 실제 청구액 {_won(data.billed_amount)}이(가) 달라 "
+            f"{'+' if diff > 0 else '-'}{_won(abs(diff))} 차액이 있습니다. 차액 사유를 확인할 때까지 확정을 보류했습니다.",
+        )
+
+    stmt = CardStatement(
+        card_id=card.id, cycle_start=data.cycle_start, cycle_end=data.cycle_end, due_date=data.due_date,
+        billed_amount=data.billed_amount, paid_amount=0, status=StatementStatus.billed, created_at=_now(),
+    )
+    db.add(stmt)
+    await db.flush()
+    for i, amount in rows:
+        db.add(CardStatementItem(
+            statement_id=stmt.id, transaction_id=i.transaction_id, amount=amount,
+            charge_kind=i.charge_kind, installment_origin_id=i.installment_origin_id,
+        ))
     await db.commit()
     return await _read_one(db, stmt.id)
 

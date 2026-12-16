@@ -602,7 +602,9 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
         return
     await _assert_not_refund_linked(db, tx)
     linked = (await db.execute(
-        select(CardStatementItem.id).where(CardStatementItem.transaction_id == tx_id)
+        select(CardStatementItem.id).where(
+            (CardStatementItem.transaction_id == tx_id) | (CardStatementItem.installment_origin_id == tx_id)
+        )
     )).first()
     if linked is not None:
         raise RefundError(409, "카드 명세서에 연결된 거래는 단독으로 삭제할 수 없습니다. 납부는 전액 취소로 되돌리세요.")

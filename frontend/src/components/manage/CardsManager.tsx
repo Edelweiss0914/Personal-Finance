@@ -7,8 +7,18 @@ import {
 } from '../../api';
 import type {
   ApiCard, ApiAccount, CardCreate, ApiCardStatement, ApiStatementCandidates,
-  ApiApprovalCandidate, ApiPaymentCandidate,
+  ApiApprovalCandidate, ApiPaymentCandidate, ApiInstallmentCandidate, ApiRefundCandidate,
+  ChargeKind, StatementItemInput,
 } from '../../api/types';
+
+const KIND_LABEL: Record<ChargeKind, string> = {
+  lump_sum: '일시불',
+  installment_principal: '할부 회차 원금',
+  installment_fee: '할부수수료',
+  annual_fee: '연회비',
+  refund_deduction: '환불 차감',
+};
+type PlainKind = 'lump_sum' | 'installment_fee' | 'annual_fee';
 
 const { Text } = Typography;
 
@@ -56,7 +66,13 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
   const [due, setDue] = useState('');
   const [billed, setBilled] = useState<number | null>(null);
   const [rangeApprovals, setRangeApprovals] = useState<ApiApprovalCandidate[] | null>(null);
+  const [rangeInstallments, setRangeInstallments] = useState<ApiInstallmentCandidate[]>([]);
+  const [rangeRefunds, setRangeRefunds] = useState<ApiRefundCandidate[]>([]);
   const [selected, setSelected] = useState<number[]>([]);
+  const [kindOf, setKindOf] = useState<Record<number, PlainKind>>({});
+  const [originOf, setOriginOf] = useState<Record<number, number>>({});
+  const [principal, setPrincipal] = useState<Record<number, number | null>>({});
+  const [refundSel, setRefundSel] = useState<number[]>([]);
 
   // 납부
   const [pay, setPay] = useState<PayTarget | null>(null);
@@ -128,7 +144,13 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
     try {
       const c = await getCardCandidates(card.id, { cycle_start: start, cycle_end: end });
       setRangeApprovals(c.approvals);
+      setRangeInstallments(c.installments ?? []);
+      setRangeRefunds(c.refund_candidates ?? []);
       setSelected([]);
+      setKindOf({});
+      setOriginOf({});
+      setPrincipal({});
+      setRefundSel([]);
       if (c.mapping_error) setActionError(c.mapping_error);
     } catch (e) {
       setRangeApprovals(null);
@@ -136,19 +158,50 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
     }
   }
 
-  const selectedTotal = (rangeApprovals ?? []).filter(a => selected.includes(a.transaction_id)).reduce((s, a) => s + a.amount, 0);
+  // 청구 구성: 일시불·비용은 장부 금액, 할부는 명세서에 적힌 이번 회차 원금, 환불 차감은 음수.
+  const kindFor = (id: number): PlainKind => kindOf[id] ?? 'lump_sum';
+  const principalRows = rangeInstallments.filter(i => (principal[i.transaction_id] ?? 0) > 0);
+  const principalSum = principalRows.reduce((s, i) => s + (principal[i.transaction_id] ?? 0), 0);
+  const plainRows = (rangeApprovals ?? []).filter(a => selected.includes(a.transaction_id));
+  const plainSum = plainRows.reduce((s, a) => s + a.amount, 0);
+  const refundRows = rangeRefunds.filter(r => refundSel.includes(r.transaction_id));
+  const refundSum = refundRows.reduce((s, r) => s + r.amount, 0);
+  const selectedTotal = plainSum + principalSum - refundSum;
   const diff = billed === null ? null : billed - selectedTotal;
-  const canConfirm = rangeApprovals !== null && selected.length > 0 && billed !== null && billed > 0 && diff === 0 && isIsoDate(due) && due >= end;
+  const principalInvalid = principalRows.some(i => {
+    const v = principal[i.transaction_id] ?? 0;
+    return !Number.isInteger(v) || v > (i.unbilled_principal ?? i.amount);
+  });
+  const feeInvalid = plainRows.some(a => kindFor(a.transaction_id) === 'installment_fee'
+    && !principalRows.some(i => i.transaction_id === originOf[a.transaction_id]));
+  const dupInvalid = plainRows.some(a => principalRows.some(i => i.transaction_id === a.transaction_id));
+  const itemCount = plainRows.length + principalRows.length + refundRows.length;
+  const canConfirm = rangeApprovals !== null && itemCount > 0 && !principalInvalid && !feeInvalid && !dupInvalid
+    && billed !== null && billed > 0 && diff === 0 && isIsoDate(due) && due >= end;
 
   async function confirmStatement() {
     if (!canConfirm || billed === null) return;
+    const items: StatementItemInput[] = [
+      ...principalRows.map(i => ({ transaction_id: i.transaction_id, charge_kind: 'installment_principal' as const, amount: principal[i.transaction_id] ?? 0 })),
+      ...plainRows.map((a): StatementItemInput => {
+        const k = kindFor(a.transaction_id);
+        return k === 'installment_fee'
+          ? { transaction_id: a.transaction_id, charge_kind: k, installment_origin_id: originOf[a.transaction_id] }
+          : { transaction_id: a.transaction_id, charge_kind: k };
+      }),
+      ...refundRows.map(r => ({ transaction_id: r.transaction_id, charge_kind: 'refund_deduction' as const })),
+    ];
     const ok = await run('명세서 확정', () => createCardStatement({
       card_id: card.id, cycle_start: start, cycle_end: end, due_date: due,
-      billed_amount: billed, transaction_ids: selected,
+      billed_amount: billed, items,
     }));
     if (ok) {
       setRangeApprovals(null);
+      setRangeInstallments([]);
+      setRangeRefunds([]);
       setSelected([]);
+      setPrincipal({});
+      setRefundSel([]);
       setBilled(null);
     }
   }
@@ -192,6 +245,58 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
       render: (_: unknown, a: ApiApprovalCandidate) => a.refunds.length === 0 ? '-'
         : a.refunds.map(r => `${r.occurred_on} ${won(r.amount)}`).join(', '),
     },
+    {
+      title: '구분', key: 'k',
+      render: (_: unknown, a: ApiApprovalCandidate) => {
+        if (!selected.includes(a.transaction_id)) return '-';
+        const id = a.transaction_id;
+        return (
+          <span>
+            <select aria-label={`구분 #${id}`} value={kindFor(id)}
+              onChange={e => setKindOf({ ...kindOf, [id]: e.target.value as PlainKind })}>
+              <option value="lump_sum">{KIND_LABEL.lump_sum}</option>
+              <option value="installment_fee">{KIND_LABEL.installment_fee}</option>
+              <option value="annual_fee">{KIND_LABEL.annual_fee}</option>
+            </select>
+            {kindFor(id) === 'installment_fee' && (
+              <select aria-label={`원승인 #${id}`} value={originOf[id] ?? ''}
+                onChange={e => setOriginOf({ ...originOf, [id]: Number(e.target.value) })}>
+                <option value="">원승인 선택</option>
+                {principalRows.map(i => <option key={i.transaction_id} value={i.transaction_id}>#{i.transaction_id} {i.merchant ?? ''}</option>)}
+              </select>
+            )}
+          </span>
+        );
+      },
+    },
+  ];
+
+  const installmentCols = [
+    { title: '원승인', key: 'o', render: (_: unknown, i: ApiInstallmentCandidate) => `#${i.transaction_id} ${i.occurred_on} ${i.merchant ?? ''}` },
+    { title: '원승인 총액', dataIndex: 'amount', key: 'amt', align: 'right' as const, render: (v: number) => won(v) },
+    { title: '이미 연결한 원금', dataIndex: 'linked_principal', key: 'lp', align: 'right' as const, render: (v: number) => won(v) },
+    {
+      title: '이번 회차 원금(명세서 기재)', key: 'in',
+      render: (_: unknown, i: ApiInstallmentCandidate) => (
+        <InputNumber aria-label={`이번 회차 원금 #${i.transaction_id}`} min={0} style={{ width: 140 }}
+          value={principal[i.transaction_id] ?? null}
+          onChange={v => setPrincipal({ ...principal, [i.transaction_id]: v === null ? null : Number(v) })} />
+      ),
+    },
+    {
+      title: '저장 후 미청구 원금', key: 'rest',
+      render: (_: unknown, i: ApiInstallmentCandidate) => {
+        const v = principal[i.transaction_id] ?? 0;
+        if (v <= 0) return '-';
+        if (i.unbilled_principal === null) return '남은 원금 미확인(환불 처리 방식 불명확)';
+        return `저장 후 미청구 원금 ${won(i.unbilled_principal - v)}`;
+      },
+    },
+  ];
+
+  const refundCols = [
+    { title: '환불', key: 'rf', render: (_: unknown, r: ApiRefundCandidate) => `#${r.transaction_id} ${r.occurred_on} ${r.merchant ?? ''} (원승인 #${r.original_transaction_id})` },
+    { title: '환불 금액', dataIndex: 'amount', key: 'ra', align: 'right' as const, render: (v: number) => won(v) },
   ];
 
   const statementCols = [
@@ -252,9 +357,23 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
         expandable={{
           expandedRowRender: (s: ApiCardStatement) => (
             <div>
-              <div>승인 {s.approval_items.length}건 합계 {won(s.approval_total)} · 청구액과 차액 {signedWon(s.difference)}</div>
+              <div>청구 구성 {s.approval_items.length}건 합계 {won(s.approval_total)} · 청구액과 차액 {signedWon(s.difference)}</div>
+              {Object.entries(s.charge_totals ?? {}).length > 0 && (
+                <div style={{ fontSize: 12 }}>
+                  {(Object.entries(s.charge_totals) as [ChargeKind, number][]).map(([k, v]) => `${KIND_LABEL[k]} ${signedWon(v)}`).join(' · ')}
+                </div>
+              )}
               {s.approval_items.map(i => (
-                <div key={i.id} style={{ fontSize: 12 }}>승인 #{i.transaction_id} {i.occurred_on} {i.merchant ?? ''} {won(i.amount)}</div>
+                <div key={i.id} style={{ fontSize: 12 }}>
+                  {i.charge_kind ? KIND_LABEL[i.charge_kind] : '승인'} #{i.transaction_id} {i.occurred_on} {i.merchant ?? ''} {signedWon(i.amount)}
+                </div>
+              ))}
+              {(s.installment_origins ?? []).map(o => (
+                <div key={`o${o.transaction_id}`} style={{ fontSize: 12, marginTop: 4 }}>
+                  할부 #{o.transaction_id} {o.merchant ?? ''}: 원승인 {won(o.amount)} · 이번 회차 {won(o.statement_principal)} · 연결한 원금 {won(o.linked_principal)} ·{' '}
+                  {o.unbilled_principal === null ? '남은 원금 미확인(환불 처리 방식 불명확)' : `미청구 원금 ${won(o.unbilled_principal)}`}
+                  <Text type="secondary" style={{ fontSize: 12 }}> (다음 청구 예상액·미납액이 아니며 카드채무에 다시 더하지 않습니다)</Text>
+                </div>
               ))}
               <div style={{ marginTop: 6 }}>납부 이력</div>
               {s.payment_items.length === 0 && <div style={{ fontSize: 12 }}>연결된 납부 없음</div>}
@@ -293,9 +412,33 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
               dataSource={rangeApprovals} columns={approvalCols}
               rowSelection={{ selectedRowKeys: selected, onChange: keys => setSelected(keys.map(Number)) }}
             />
+            <div style={{ marginTop: 12, fontWeight: 500 }}>할부 원승인 (이전 기간 구매 포함)</div>
+            <Table
+              size="small" rowKey="transaction_id" pagination={false}
+              locale={{ emptyText: '연결할 수 있는 할부 원승인이 없습니다' }}
+              dataSource={rangeInstallments} columns={installmentCols}
+            />
+            <div style={{ marginTop: 12, fontWeight: 500 }}>명세서에 차감으로 적힌 기존 환불</div>
+            <Table
+              size="small" rowKey="transaction_id" pagination={false}
+              locale={{ emptyText: '이 기간에 연결할 수 있는 기존 환불이 없습니다' }}
+              dataSource={rangeRefunds} columns={refundCols}
+              rowSelection={{ selectedRowKeys: refundSel, onChange: keys => setRefundSel(keys.map(Number)) }}
+            />
             <div style={{ marginTop: 8 }}>
-              선택 합계 <b>{won(selectedTotal)}</b> · 실제 청구액 <b>{billed === null ? '-' : won(billed)}</b> · 차액 <b>{diff === null ? '-' : signedWon(diff)}</b>
+              구성 합계 <b>{won(selectedTotal)}</b> · 실제 청구액 <b>{billed === null ? '-' : won(billed)}</b> · 차액 <b>{diff === null ? '-' : signedWon(diff)}</b>
             </div>
+            <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+              일시불 {won(plainRows.filter(a => kindFor(a.transaction_id) === 'lump_sum').reduce((s, a) => s + a.amount, 0))} · 할부 회차 원금 {won(principalSum)} ·
+              {' '}할부수수료 {won(plainRows.filter(a => kindFor(a.transaction_id) === 'installment_fee').reduce((s, a) => s + a.amount, 0))} ·
+              {' '}연회비 {won(plainRows.filter(a => kindFor(a.transaction_id) === 'annual_fee').reduce((s, a) => s + a.amount, 0))} · 환불 차감 -{won(refundSum)}
+            </Text>
+            {(principalInvalid || feeInvalid || dupInvalid) && (
+              <Alert type="warning" showIcon style={{ marginTop: 8 }}
+                message={principalInvalid ? '회차 원금은 1원 이상의 정수이고 미청구 원금을 넘을 수 없습니다.'
+                  : feeInvalid ? '할부수수료는 이번 회차 원금을 입력한 원승인을 함께 선택해야 합니다.'
+                    : '같은 거래를 일시불·비용과 할부 원금으로 동시에 쓸 수 없습니다.'} />
+            )}
             {diff !== null && diff !== 0 && (
               <Alert type="warning" showIcon style={{ marginTop: 8 }}
                 message={`차액 ${signedWon(diff)}: 차액·사유를 확인하기 전에는 확정할 수 없습니다. 금액을 임의로 맞추지 않습니다.`} />

@@ -174,6 +174,24 @@ export interface ApiStatementItem {
   merchant: string | null;
   /** 납부 링크: false = 취소된 납부(이력으로만 남음) */
   active: boolean;
+  /** 청구 구성 유형 (구형 행은 null) */
+  charge_kind: ChargeKind | null;
+  installment_origin_id: number | null;
+}
+
+export type ChargeKind = 'lump_sum' | 'installment_principal' | 'installment_fee' | 'annual_fee' | 'refund_deduction';
+
+export interface ApiInstallmentOrigin {
+  transaction_id: number;
+  occurred_on: string | null;
+  merchant: string | null;
+  amount: number;
+  statement_principal: number;
+  linked_principal: number;
+  /** 환불이 있어 남은 원금이 불명확하면 null */
+  unbilled_principal: number | null;
+  unconfirmed: boolean;
+  refunded_amount: number;
 }
 
 export interface ApiRefundEvent {
@@ -208,6 +226,29 @@ export interface ApiCardStatement {
   payment_link_version: string;
   refund_events: ApiRefundEvent[];
   refund_recheck_required: boolean;
+  /** 유형별 합계 (환불 차감은 음수, 구형 명세서는 빈 객체) */
+  charge_totals: Partial<Record<ChargeKind, number>>;
+  installment_origins: ApiInstallmentOrigin[];
+}
+
+export interface ApiInstallmentCandidate {
+  transaction_id: number;
+  occurred_on: string;
+  merchant: string | null;
+  amount: number;
+  status: string;
+  linked_principal: number;
+  unbilled_principal: number | null;
+  unconfirmed: boolean;
+  refunded_amount: number;
+}
+
+export interface ApiRefundCandidate {
+  transaction_id: number;
+  original_transaction_id: number;
+  occurred_on: string;
+  amount: number;
+  merchant: string | null;
 }
 
 export interface ApiApprovalCandidate {
@@ -239,6 +280,19 @@ export interface ApiStatementCandidates {
   unlinked_approval_total: number;
   payments: ApiPaymentCandidate[];
   notes: string[];
+  /** 할부 원승인 후보 (이전 기간 포함) */
+  installments: ApiInstallmentCandidate[];
+  /** 환불 차감으로 연결할 수 있는 기존 환불 */
+  refund_candidates: ApiRefundCandidate[];
+}
+
+export interface StatementItemInput {
+  transaction_id: number;
+  charge_kind: ChargeKind;
+  /** 할부원금은 필수(명세서에 적힌 이번 회차 원금), 나머지는 생략 */
+  amount?: number;
+  /** 할부수수료는 필수(원승인) */
+  installment_origin_id?: number;
 }
 
 export interface StatementCreate {
@@ -247,7 +301,7 @@ export interface StatementCreate {
   cycle_end: string;
   due_date: string;
   billed_amount: number;
-  transaction_ids: number[];
+  items: StatementItemInput[];
 }
 
 export type StatementPaymentBody =
