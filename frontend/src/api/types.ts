@@ -165,6 +165,98 @@ export interface ApiCard {
   created_at: string;
 }
 
+export interface ApiStatementItem {
+  id: number;
+  transaction_id: number;
+  amount: number;
+  kind: 'expense' | 'card_payment' | null;
+  occurred_on: string | null;
+  merchant: string | null;
+  /** 납부 링크: false = 취소된 납부(이력으로만 남음) */
+  active: boolean;
+}
+
+export interface ApiRefundEvent {
+  original_transaction_id: number;
+  refund_transaction_id: number;
+  occurred_on: string;
+  amount: number;
+  after_confirmation: boolean;
+}
+
+export interface ApiCardStatement {
+  id: number;
+  card_id: number;
+  cycle_start: string;
+  cycle_end: string;
+  due_date: string | null;
+  billed_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  status: 'pending' | 'billed' | 'partial' | 'paid';
+  created_at: string;
+  items: ApiStatementItem[];
+  approval_items: ApiStatementItem[];
+  payment_items: ApiStatementItem[];
+  liability_account_id: number | null;
+  settlement_account_id: number | null;
+  approval_total: number;
+  payment_link_total: number;
+  difference: number;
+  reconciled: boolean;
+  payment_unconfirmed: boolean;
+  payment_link_version: string;
+  refund_events: ApiRefundEvent[];
+  refund_recheck_required: boolean;
+}
+
+export interface ApiApprovalCandidate {
+  transaction_id: number;
+  occurred_on: string;
+  merchant: string | null;
+  category_id: number | null;
+  amount: number;
+  status: string;
+  refunded_amount: number;
+  refunds: { transaction_id: number; occurred_on: string; amount: number }[];
+}
+
+export interface ApiPaymentCandidate {
+  transaction_id: number;
+  occurred_on: string;
+  amount: number;
+  from_account_id: number;
+  memo: string | null;
+}
+
+export interface ApiStatementCandidates {
+  card_id: number;
+  liability_account_id: number;
+  settlement_account_id: number;
+  mapping_error: string | null;
+  approvals: ApiApprovalCandidate[];
+  /** 청구 전 사용액: 장부상 미연결 승인 원금. 실제 다음 청구 예상액이 아니다. */
+  unlinked_approval_total: number;
+  payments: ApiPaymentCandidate[];
+  notes: string[];
+}
+
+export interface StatementCreate {
+  card_id: number;
+  cycle_start: string;
+  cycle_end: string;
+  due_date: string;
+  billed_amount: number;
+  transaction_ids: number[];
+}
+
+export type StatementPaymentBody =
+  | {
+      mode: 'create'; amount: number; paid_on: string; from_account_id: number;
+      expected_remaining: number; expected_payment_version: string;
+    }
+  | { mode: 'link'; payment_transaction_id: number; amount?: number };
+
 export interface ApiSubscription {
   id: number;
   name: string;

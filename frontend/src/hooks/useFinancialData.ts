@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation } from '../types/finance';
+import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation, CardSummary } from '../types/finance';
 import {
   getAccounts, getCategories, getAllTransactions,
   getCurrentBudgetPeriod, getPurposeFunds, getObligations,
+  getCards, getCardStatements,
 } from '../api';
-import type { ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod, ApiPurposeFund, ApiObligation } from '../api/types';
+import type {
+  ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod, ApiPurposeFund, ApiObligation,
+  ApiCard, ApiCardStatement,
+} from '../api/types';
 
 function mapAccount(a: ApiAccount): Account {
   return {
@@ -84,6 +88,25 @@ function mapObligation(o: ApiObligation, _categoryMap: Map<number, string>): Obl
   };
 }
 
+/** 카드별 미납·결제일. 대조·납부 연결이 확인되지 않은 명세서는 미납 합계에서 빼고 개수로만 알린다. */
+export function buildCardSummaries(cards: ApiCard[], statements: ApiCardStatement[]): CardSummary[] {
+  return cards.filter(c => c.active).map(c => {
+    const mine = statements.filter(s => s.card_id === c.id);
+    const verified = mine.filter(s => s.status !== 'pending' && s.reconciled && !s.payment_unconfirmed);
+    const open = verified.filter(s => s.remaining_amount > 0);
+    const dues = open.map(s => s.due_date).filter((d): d is string => d !== null).sort();
+    return {
+      cardId: String(c.id),
+      name: c.name,
+      settlementAccountId: String(c.settlement_account_id),
+      outstanding: open.reduce((sum, s) => sum + s.remaining_amount, 0),
+      nextDueDate: dues[0] ?? null,
+      unverifiedCount: mine.filter(s => s.status !== 'pending' && !(s.reconciled && !s.payment_unconfirmed)).length,
+      recheckCount: mine.filter(s => s.refund_recheck_required).length,
+    };
+  });
+}
+
 export interface FinancialDataState {
   state: FinancialState;
   setState: (s: FinancialState) => void;
@@ -128,6 +151,15 @@ export function useFinancialData(): FinancialDataState {
 
       setCurrentPeriod(period);
 
+      // 카드 자료는 따로 읽는다: 실패해도 다른 화면은 그대로, 카드는 0원이 아니라 '읽지 못함'으로 표시한다.
+      let cardSummaries: CardSummary[] | null = null;
+      try {
+        const [cards, statements] = await Promise.all([getCards(), getCardStatements()]);
+        cardSummaries = buildCardSummaries(cards, statements);
+      } catch {
+        cardSummaries = null;
+      }
+
       setState({
         accounts: (accounts as ApiAccount[]).filter(a => a.active).map(mapAccount),
         purposeFunds: (purposeFunds as ApiPurposeFund[]).map(mapPurposeFund),
@@ -137,6 +169,7 @@ export function useFinancialData(): FinancialDataState {
           : [],
         obligations: (obligations as ApiObligation[]).map(o => mapObligation(o, categoryMap)),
         referenceDate: new Date(),
+        cards: cardSummaries,
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : '데이터 로드 실패');

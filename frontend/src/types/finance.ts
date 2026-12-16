@@ -62,6 +62,24 @@ export interface Budget {
   recognizedExpense: number;
 }
 
+/**
+ * 카드별 명세서 상태 (표시 전용). 미납은 해당 카드 채무의 결제 정보이며 별도 의무 합계에 더하지 않는다.
+ * 대조되지 않았거나 납부 연결이 미확인인 명세서는 확정 미납에서 빼고 따로 센다.
+ */
+export interface CardSummary {
+  cardId: string;
+  name: string;
+  settlementAccountId: string;
+  /** 대조·연결이 확인된 명세서의 미납 합계 */
+  outstanding: number;
+  /** 미납이 남은 확정 명세서 중 가장 이른 입력 결제일 */
+  nextDueDate: string | null;
+  /** 대조되지 않았거나 납부 연결이 미확인인 명세서 수 */
+  unverifiedCount: number;
+  /** 확정 후 환불이 있어 재대조가 필요한 명세서 수 */
+  recheckCount: number;
+}
+
 export interface FinancialState {
   accounts: Account[];
   purposeFunds: PurposeFund[];
@@ -69,4 +87,6 @@ export interface FinancialState {
   budgets: Budget[];
   obligations: Obligation[];
   referenceDate: Date;
+  /** undefined = 카드 자료를 쓰지 않는 화면, null = 카드 자료를 읽지 못함(0원이 아니라 미확인) */
+  cards?: CardSummary[] | null;
 }

@@ -6,6 +6,7 @@ import type {
   ObligationCreate, CategoryCreate, ApiIngestionEvent,
   ApiCard, ApiSubscription, ApiPurchaseGoal,
   CardCreate, SubscriptionCreate, PurchaseGoalCreate,
+  ApiCardStatement, ApiStatementCandidates, StatementCreate, StatementPaymentBody,
 } from './types';
 
 // Accounts
@@ -98,6 +99,15 @@ export const deleteAllocation = (allocId: number) =>
 // Cards
 export const getCards = () => api.get<ApiCard[]>('/cards');
 export const createCard = (body: CardCreate) => api.post<ApiCard>('/cards', body);
+export const getCardStatements = (cardId?: number) =>
+  api.get<ApiCardStatement[]>(cardId !== undefined ? `/card-statements?card_id=${cardId}` : '/card-statements');
+export const getCardCandidates = (cardId: number, range?: { cycle_start: string; cycle_end: string }) =>
+  api.get<ApiStatementCandidates>(
+    `/cards/${cardId}/statement-candidates` + (range ? `?cycle_start=${range.cycle_start}&cycle_end=${range.cycle_end}` : ''),
+  );
+export const createCardStatement = (body: StatementCreate) => api.post<ApiCardStatement>('/card-statements', body);
+export const payCardStatement = (id: number, body: StatementPaymentBody) =>
+  api.post<ApiCardStatement>(`/card-statements/${id}/payments`, body);
 
 // Subscriptions
 export const getSubscriptions = () => api.get<ApiSubscription[]>('/subscriptions');

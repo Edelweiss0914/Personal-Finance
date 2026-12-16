@@ -4,6 +4,7 @@ from sqlalchemy import select, update, delete, func
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
 from app.models.ingestion import IngestionEvent
+from app.models.card import CardStatement, CardStatementItem, StatementStatus
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
 from app.services.budget_service import BudgetConflict, _compute_status
@@ -472,6 +473,28 @@ async def _apply_refund_budget(db: AsyncSession, orig: Transaction, rev: Transac
     ))
 
 
+async def _revert_statement_payment(db: AsyncSession, orig: Transaction, rev: Transaction) -> None:
+    """A fully cancelled card_payment linked to a statement gives back its paid amount and status in
+    the same save as the opposite ledger rows. The link row stays as history."""
+    if orig.kind != TransactionKind.card_payment:
+        return
+    item = (await db.execute(
+        select(CardStatementItem).where(CardStatementItem.transaction_id == orig.id)
+    )).scalars().first()
+    if item is None:
+        return
+    stmt = await db.get(CardStatement, item.statement_id)
+    if stmt is None:
+        return
+    stmt.paid_amount = max(stmt.paid_amount - item.amount, 0)
+    if stmt.billed_amount > 0 and stmt.paid_amount >= stmt.billed_amount:
+        stmt.status = StatementStatus.paid
+    elif stmt.paid_amount > 0:
+        stmt.status = StatementStatus.partial
+    else:
+        stmt.status = StatementStatus.billed
+
+
 async def reverse_transaction(
     db: AsyncSession,
     tx_id: int,
@@ -564,6 +587,7 @@ async def _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining) -> 
     new_refunded = refunded + refund_amount
     orig.status = TransactionStatus.cancelled if new_refunded == orig.amount else TransactionStatus.partial_refund
     await _apply_refund_budget(db, orig, rev, budget_alloc)
+    await _revert_statement_payment(db, orig, rev)
     await db.commit()
     row = await _load_tx(db, rev.id)
     if orig.kind == TransactionKind.expense:
@@ -577,6 +601,11 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     if not tx:
         return
     await _assert_not_refund_linked(db, tx)
+    linked = (await db.execute(
+        select(CardStatementItem.id).where(CardStatementItem.transaction_id == tx_id)
+    )).first()
+    if linked is not None:
+        raise RefundError(409, "카드 명세서에 연결된 거래는 단독으로 삭제할 수 없습니다. 납부는 전액 취소로 되돌리세요.")
     await _unlink_budget_movement(db, tx_id)
     # Clear FK reference in ingestion_events before deleting
     await db.execute(

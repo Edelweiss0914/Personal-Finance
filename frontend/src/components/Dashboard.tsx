@@ -464,6 +464,54 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
         )}
       </Card>
 
+      {/* 카드 명세서: 카드 채무에 이미 반영된 결제 정보이므로 '앞으로 나갈 돈'(U)에 더하지 않는다 */}
+      {state.cards !== undefined && (
+        <Card title="카드 청구·납부" style={sectionStyle} styles={{ body: cardBodyStyle }}>
+          {state.cards === null ? (
+            <Text type="warning">카드 청구 자료를 불러오지 못했습니다. 미납 0원이 아니라 확인되지 않은 상태입니다.</Text>
+          ) : state.cards.length === 0 ? (
+            <Text type="secondary">등록된 카드 없음</Text>
+          ) : (
+            <>
+              <Table
+                size="small"
+                pagination={false}
+                scroll={{ x: 'max-content' }}
+                dataSource={state.cards.map(c => ({ ...c, key: c.cardId }))}
+                columns={[
+                  { title: '카드', dataIndex: 'name', key: 'name' },
+                  {
+                    title: '확정 명세서 미납', dataIndex: 'outstanding', key: 'outstanding', align: 'right' as const,
+                    render: (v: number) => <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span>,
+                  },
+                  {
+                    title: '결제일(입력)', dataIndex: 'nextDueDate', key: 'nextDueDate',
+                    render: (v: string | null) => v ?? <Text type="secondary">-</Text>,
+                  },
+                  {
+                    title: '출금 계좌', dataIndex: 'settlementAccountId', key: 'settlementAccountId',
+                    render: (v: string) => state.accounts.find(a => a.id === v)?.name ?? v,
+                  },
+                  {
+                    title: '확인', key: 'check',
+                    render: (_: unknown, c: { unverifiedCount: number; recheckCount: number }) => (
+                      <span>
+                        {c.unverifiedCount > 0 && <Tag color="orange">대조·납부 연결 미확인 {c.unverifiedCount}건</Tag>}
+                        {c.recheckCount > 0 && <Tag color="gold">환불 재대조 {c.recheckCount}건</Tag>}
+                        {c.unverifiedCount === 0 && c.recheckCount === 0 && <Text type="secondary">-</Text>}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+              <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
+                명세서 미납은 카드 채무의 결제 정보이며 위 ‘미결제·예정 의무’ 합계에 더하지 않습니다.
+              </Text>
+            </>
+          )}
+        </Card>
+      )}
+
       {/* Budget vs actual */}
       <Card title="분류별 소비" style={sectionStyle} styles={{ body: cardBodyStyle }}>
         <Table
