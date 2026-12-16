@@ -22,7 +22,18 @@ def _compute_status(start_date: date, end_date: date) -> BudgetPeriodStatus:
     return BudgetPeriodStatus.closed
 
 
+class BudgetNotFound(Exception):
+    """Referenced budget period or allocation does not exist (HTTP 404)."""
+
+
+class BudgetConflict(Exception):
+    """Request is inconsistent with existing budget data (HTTP 409)."""
+
+
 async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPeriod:
+    category_ids = [a.category_id for a in data.allocations]
+    if len(category_ids) != len(set(category_ids)):
+        raise BudgetConflict("Duplicate category in allocations for the same period")
     period = BudgetPeriod(
         start_date=data.start_date,
         end_date=data.end_date,
@@ -62,6 +73,14 @@ async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPer
 
 
 async def _load_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
+    """Load a period with allocations; raise BudgetNotFound if it does not exist."""
+    period = await _load_period_or_none(db, period_id)
+    if period is None:
+        raise BudgetNotFound("예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
+    return period
+
+
+async def _load_period_or_none(db: AsyncSession, period_id: int) -> BudgetPeriod | None:
     # expire_all ensures stale identity-map objects are refreshed on next access
     db.expire_all()
     result = await db.execute(
@@ -72,7 +91,7 @@ async def _load_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
             .selectinload(BudgetAllocation.movements)
         )
     )
-    return result.scalar_one()
+    return result.scalar_one_or_none()
 
 
 async def list_periods(db: AsyncSession) -> list[BudgetPeriod]:
@@ -96,7 +115,7 @@ async def list_periods(db: AsyncSession) -> list[BudgetPeriod]:
 
 
 async def get_period(db: AsyncSession, period_id: int) -> BudgetPeriod | None:
-    return await _load_period(db, period_id)
+    return await _load_period_or_none(db, period_id)
 
 
 async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
@@ -135,13 +154,65 @@ async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
     return await _load_period(db, period_id)
 
 
+class UsageNotFound(BudgetNotFound):
+    """Referenced allocation or transaction does not exist (HTTP 404)."""
+
+
+class UsageConflict(BudgetConflict):
+    """Usage request is inconsistent with the ledger or an existing link (HTTP 409)."""
+
+
 async def record_usage(
     db: AsyncSession,
     allocation_id: int,
     transaction_id: int,
     amount: int,
+    period_id: int | None = None,
 ) -> BudgetMovement:
-    """Link a transaction to a budget allocation as usage."""
+    """Link a normal expense to a budget allocation as usage.
+
+    Validates period, allocation, category, source transaction and amount.
+    Re-sending an identical request returns the existing movement; any other
+    existing usage for the same transaction is a conflict.
+    """
+    from app.models.transaction import Transaction, TransactionKind, TransactionStatus
+
+    alloc = (await db.execute(
+        select(BudgetAllocation).where(BudgetAllocation.id == allocation_id)
+    )).scalar_one_or_none()
+    if alloc is None:
+        raise UsageNotFound("Allocation not found")
+    if period_id is not None and alloc.period_id != period_id:
+        raise UsageConflict("Allocation does not belong to the given period")
+    period = (await db.execute(
+        select(BudgetPeriod).where(BudgetPeriod.id == alloc.period_id)
+    )).scalar_one()
+
+    tx = (await db.execute(
+        select(Transaction).where(Transaction.id == transaction_id)
+    )).scalar_one_or_none()
+    if tx is None:
+        raise UsageNotFound("Transaction not found")
+    if tx.kind != TransactionKind.expense or tx.status != TransactionStatus.normal:
+        raise UsageConflict("Only a normal expense can be recorded as budget usage")
+    if tx.category_id != alloc.category_id:
+        raise UsageConflict("Transaction category does not match the allocation")
+    if not (period.start_date <= tx.occurred_on <= period.end_date):
+        raise UsageConflict("Transaction date is outside the budget period")
+    if amount != tx.amount:
+        raise UsageConflict("Amount does not match the transaction amount")
+
+    existing = (await db.execute(
+        select(BudgetMovement).where(
+            BudgetMovement.transaction_id == transaction_id,
+            BudgetMovement.kind == BudgetMovementKind.usage,
+        )
+    )).scalars().all()
+    if existing:
+        if len(existing) == 1 and existing[0].allocation_id == allocation_id and existing[0].amount == amount:
+            return existing[0]
+        raise UsageConflict("Transaction is already linked to a budget usage")
+
     movement = BudgetMovement(
         allocation_id=allocation_id,
         transaction_id=transaction_id,
@@ -161,6 +232,16 @@ async def add_allocation(
     allocated: int,
     protection_policy: str = "spendable",
 ) -> BudgetPeriod:
+    if await _load_period_or_none(db, period_id) is None:
+        raise BudgetNotFound("예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
+    dup = (await db.execute(
+        select(BudgetAllocation.id).where(
+            BudgetAllocation.period_id == period_id,
+            BudgetAllocation.category_id == category_id,
+        )
+    )).first()
+    if dup is not None:
+        raise BudgetConflict("이 기간에 같은 분류의 예산 배정이 이미 있습니다. 기존 배정을 수정하세요.")
     alloc = BudgetAllocation(
         period_id=period_id,
         category_id=category_id,
@@ -203,11 +284,12 @@ async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
         .options(selectinload(BudgetAllocation.movements))
     )
     alloc = result.scalar_one_or_none()
-    if alloc:
-        for m in alloc.movements:
-            await db.delete(m)
-        await db.delete(alloc)
-        await db.commit()
+    if alloc is None:
+        raise BudgetNotFound("예산 배정을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.")
+    for m in alloc.movements:
+        await db.delete(m)
+    await db.delete(alloc)
+    await db.commit()
 
 
 async def update_allocation(
@@ -220,7 +302,9 @@ async def update_allocation(
         .where(BudgetAllocation.id == allocation_id)
         .options(selectinload(BudgetAllocation.movements))
     )
-    alloc = result.scalar_one()
+    alloc = result.scalar_one_or_none()
+    if alloc is None:
+        raise BudgetNotFound("Allocation not found")
     if data.allocated is not None:
         alloc.allocated = data.allocated
     if data.protection_policy is not None:

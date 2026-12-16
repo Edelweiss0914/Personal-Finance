@@ -1,11 +1,12 @@
 import { useMemo } from 'react';
-import { Typography } from 'antd';
+import { Alert, Typography } from 'antd';
 import {
   PieChart, Pie, Cell, Tooltip, Legend,
   BarChart, Bar, XAxis, YAxis, CartesianGrid, ResponsiveContainer,
 } from 'recharts';
 import type { FinancialState } from '../types/finance';
 import type { ApiBudgetPeriod } from '../api/types';
+import { countInvalidDates, expenseByCategory, isValidRange, monthlyTotals } from '../logic/calculations';
 
 const { Title } = Typography;
 
@@ -19,38 +20,24 @@ interface Props {
 }
 
 export function ChartsPanel({ state, currentPeriod }: Props) {
+  const invalidDateCount = useMemo(() => countInvalidDates(state.transactions), [state.transactions]);
+
+  // Invalid period bounds are reported separately and never treated as "0원".
+  const periodRange = useMemo(() => {
+    if (!currentPeriod) return null;
+    const from = new Date(currentPeriod.start_date);
+    const to = new Date(currentPeriod.end_date);
+    return isValidRange(from, to) ? { from, to } : 'invalid' as const;
+  }, [currentPeriod]);
+
   const pieData = useMemo(() => {
-    if (!currentPeriod) return [];
-    const start = new Date(currentPeriod.start_date);
-    const end = new Date(currentPeriod.end_date);
-    const catMap = new Map<string, number>();
-    state.transactions.forEach(t => {
-      if (t.type !== 'expense' && t.type !== 'card_payment') return;
-      if (t.date < start || t.date > end) return;
-      const cat = t.category || '미분류';
-      catMap.set(cat, (catMap.get(cat) ?? 0) + t.amount);
-    });
-    return Array.from(catMap.entries())
-      .filter(([, v]) => v > 0)
-      .map(([name, value]) => ({ name, value }));
-  }, [currentPeriod, state.transactions]);
+    if (!periodRange || periodRange === 'invalid') return [];
+    return expenseByCategory(state.transactions, periodRange.from, periodRange.to);
+  }, [periodRange, state.transactions]);
 
   const barData = useMemo(() => {
-    const monthMap = new Map<string, { income: number; expense: number }>();
-
-    state.transactions.forEach(t => {
-      const month = t.date.toISOString().slice(0, 7);
-      const entry = monthMap.get(month) ?? { income: 0, expense: 0 };
-      if (t.type === 'income') entry.income += t.amount;
-      else if (t.type === 'expense' || t.type === 'card_payment') entry.expense += t.amount;
-      monthMap.set(month, entry);
-    });
-
-    const sorted = Array.from(monthMap.entries()).sort((a, _b) => a[0].localeCompare(_b[0]));
-    const last6 = sorted.slice(-6);
-
-    return last6.map(([month, v]) => ({
-      month: `${parseInt(month.slice(5))}월`,
+    return monthlyTotals(state.transactions).slice(-6).map(v => ({
+      month: `${parseInt(v.month.slice(5))}월`,
       수입: v.income,
       지출: v.expense,
     }));
@@ -58,11 +45,22 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
+      {invalidDateCount > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`날짜가 올바르지 않은 거래 ${invalidDateCount}건을 차트 집계에서 제외했습니다. 아래 합계는 확정값이 아닙니다.`}
+        />
+      )}
       {/* Section A */}
       <div>
         <Title level={5} style={{ marginBottom: 16 }}>카테고리별 지출</Title>
         {!currentPeriod ? (
           <span style={{ color: '#6b7280' }}>진행 중인 예산 기간 없음</span>
+        ) : periodRange === 'invalid' ? (
+          <span style={{ color: '#b45309' }}>예산 기간 날짜가 올바르지 않아 차트를 표시할 수 없음</span>
+        ) : pieData.length === 0 && invalidDateCount > 0 ? (
+          <span style={{ color: '#b45309' }}>표시할 수 있는 지출 없음 (날짜 오류 거래 {invalidDateCount}건은 집계 제외, 0원으로 확정할 수 없음)</span>
         ) : pieData.length === 0 ? (
           <span style={{ color: '#6b7280' }}>지출 내역 없음 (인식된 지출 0원)</span>
         ) : (
@@ -90,7 +88,9 @@ export function ChartsPanel({ state, currentPeriod }: Props) {
       {/* Section B */}
       <div>
         <Title level={5} style={{ marginBottom: 16 }}>월별 수입/지출</Title>
-        {barData.length === 0 ? (
+        {barData.length === 0 && invalidDateCount > 0 ? (
+          <span style={{ color: '#b45309' }}>표시할 수 있는 거래 없음 (날짜 오류 거래 {invalidDateCount}건 제외)</span>
+        ) : barData.length === 0 ? (
           <span style={{ color: '#6b7280' }}>거래 데이터 없음</span>
         ) : (
           <ResponsiveContainer width="100%" height={320}>

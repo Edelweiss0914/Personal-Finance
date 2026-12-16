@@ -5,8 +5,15 @@ import {
   totalObligations,
   remainingBudgetCoverage,
   freeAmount,
+  isSpending,
+  totalExpense,
+  todayExpense,
+  expenseByCategory,
+  monthlyTotals,
+  countInvalidDates,
+  isValidRange,
 } from '../logic/calculations';
-import type { Account, PurposeFund, Budget, Obligation, FinancialState } from '../types/finance';
+import type { Account, PurposeFund, Budget, Obligation, FinancialState, Transaction } from '../types/finance';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -195,5 +202,99 @@ describe('Scenario D: misc validations', () => {
   it('obligations outside current period still count in U', () => {
     const oldObligation = makeObligation('old', 500); // no period restriction
     expect(totalObligations([oldObligation])).toBe(500);
+  });
+});
+
+
+// ── A: 카드 납부는 소비가 아니다 (PLAN R1, P0-1) ─────────────────────────────
+
+function makeTx(
+  id: string,
+  type: Transaction['type'],
+  amount: number,
+  date: string,
+  category = '식비',
+): Transaction {
+  return { id, date: new Date(date), type, amount, category, categoryId: 1, accountId: 'a' };
+}
+
+describe('Scenario A-1: card payment is not spending', () => {
+  const from = new Date('2026-12-10');
+  const to = new Date('2027-01-09');
+  // 승인 12,000 → 같은 분류 부분납부 5,000 → 잔액 7,000
+  const txs = [
+    makeTx('1', 'expense', 12_000, '2026-12-12'),
+    makeTx('2', 'card_payment', 5_000, '2026-12-13'),
+    makeTx('3', 'card_payment', 7_000, '2026-12-14'),
+  ];
+
+  it('isSpending only accepts expense', () => {
+    expect(isSpending(makeTx('x', 'expense', 1, '2026-12-12'))).toBe(true);
+    expect(isSpending(makeTx('x', 'card_payment', 1, '2026-12-12'))).toBe(false);
+    expect(isSpending(makeTx('x', 'internal_transfer', 1, '2026-12-12'))).toBe(false);
+    expect(isSpending(makeTx('x', 'income', 1, '2026-12-12'))).toBe(false);
+  });
+
+  it('summary, category chart and monthly chart agree (12,000)', () => {
+    expect(totalExpense(txs, from, to)).toBe(12_000);
+    expect(expenseByCategory(txs, from, to)).toEqual([{ name: '식비', value: 12_000 }]);
+    const dec = monthlyTotals(txs).find(m => m.month === '2026-12');
+    expect(dec?.expense).toBe(12_000);
+  });
+
+  it('today expense ignores a payment made today', () => {
+    expect(todayExpense(txs, new Date('2026-12-13T12:00:00'))).toBe(0);
+  });
+
+  it('payment alone in a later month counts as zero spending', () => {
+    const next = [makeTx('9', 'card_payment', 12_000, '2027-01-12')];
+    expect(totalExpense(next, new Date('2027-01-10'), new Date('2027-02-09'))).toBe(0);
+    expect(expenseByCategory(next, new Date('2027-01-10'), new Date('2027-02-09'))).toEqual([]);
+    expect(monthlyTotals(next)).toEqual([{ month: '2027-01', income: 0, expense: 0 }]);
+  });
+
+  it('internal transfer and uncategorised rows', () => {
+    const mixed = [
+      makeTx('1', 'internal_transfer', 50_000, '2026-12-12'),
+      { ...makeTx('2', 'expense', 3_000, '2026-12-12'), category: '' },
+      makeTx('3', 'income', 100_000, '2026-12-11'),
+    ];
+    expect(totalExpense(mixed, from, to)).toBe(3_000);
+    expect(expenseByCategory(mixed, from, to)).toEqual([{ name: '미분류', value: 3_000 }]);
+    expect(monthlyTotals(mixed)).toEqual([{ month: '2026-12', income: 100_000, expense: 3_000 }]);
+  });
+});
+
+describe('A follow-up 3: invalid dates never throw or mix into totals', () => {
+  const from = new Date('2026-12-10');
+  const to = new Date('2027-01-09');
+  const bad = { ...makeTx('b', 'expense', 9_000, '2026-12-12'), date: new Date('not-a-date') };
+  const good = makeTx('g', 'expense', 2_000, '2026-12-12');
+
+  it('mixed valid/invalid: invalid row is excluded everywhere, no exception', () => {
+    const rows = [good, bad, { ...bad, id: 'b2', type: 'card_payment' as const }, { ...bad, id: 'b3', type: 'internal_transfer' as const }];
+    expect(() => monthlyTotals(rows)).not.toThrow();
+    expect(monthlyTotals(rows)).toEqual([{ month: '2026-12', income: 0, expense: 2_000 }]);
+    expect(expenseByCategory(rows, from, to)).toEqual([{ name: '식비', value: 2_000 }]);
+    expect(totalExpense(rows, from, to)).toBe(2_000);
+    expect(countInvalidDates(rows)).toBe(3);
+  });
+
+  it('all invalid: empty results and a non-zero invalid count', () => {
+    expect(monthlyTotals([bad])).toEqual([]);
+    expect(expenseByCategory([bad], from, to)).toEqual([]);
+    expect(countInvalidDates([bad])).toBe(1);
+  });
+
+  it('invalid period bounds return no aggregate instead of everything', () => {
+    expect(expenseByCategory([good], new Date('x'), to)).toEqual([]);
+    expect(expenseByCategory([good], from, new Date('x'))).toEqual([]);
+  });
+
+  it('reversed period (start after end) is reported as invalid, not as zero spending', () => {
+    expect(isValidRange(from, to)).toBe(true);
+    expect(isValidRange(to, from)).toBe(false);
+    expect(isValidRange(new Date('x'), to)).toBe(false);
+    expect(expenseByCategory([good], to, from)).toEqual([]);
   });
 });

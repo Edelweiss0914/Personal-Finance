@@ -1,4 +1,4 @@
-import type { Account, PurposeFund, Obligation, Budget, FinancialState } from '../types/finance';
+import type { Account, PurposeFund, Obligation, Budget, FinancialState, Transaction } from '../types/finance';
 
 /**
  * Sum of all account balances.
@@ -127,6 +127,31 @@ export function totalIncome(
 }
 
 /**
+ * Single rule for "is this transaction spending?".
+ * Only a normal expense counts. card_payment settles debt already recognized at
+ * approval time, internal_transfer moves money, income is not spending.
+ * Dashboard, charts and budget usage must all use this predicate.
+ */
+export function isSpending(t: Transaction): boolean {
+  return t.type === 'expense';
+}
+
+/** True only for a real Date with a finite time value. */
+export function isValidDate(d: unknown): d is Date {
+  return d instanceof Date && Number.isFinite(d.getTime());
+}
+
+/** True only when both bounds are real dates and start <= end. */
+export function isValidRange(from: unknown, to: unknown): boolean {
+  return isValidDate(from) && isValidDate(to) && from.getTime() <= to.getTime();
+}
+
+/** Number of transactions whose date is not a valid Date (excluded from date-based aggregates). */
+export function countInvalidDates(transactions: FinancialState['transactions']): number {
+  return transactions.filter(t => !isValidDate(t.date)).length;
+}
+
+/**
  * Total expense from transactions in a date range (excludes internal_transfer and card_payment).
  */
 export function totalExpense(
@@ -135,8 +160,54 @@ export function totalExpense(
   to: Date
 ): number {
   return transactions
-    .filter(t => t.type === 'expense' && t.date >= from && t.date <= to)
+    .filter(t => isSpending(t) && t.date >= from && t.date <= to)
     .reduce((sum, t) => sum + t.amount, 0);
+}
+
+/**
+ * Spending per category inside a date range. Uncategorised rows use '미분류'.
+ * Zero-sum categories are omitted.
+ */
+export function expenseByCategory(
+  transactions: FinancialState['transactions'],
+  from: Date,
+  to: Date
+): { name: string; value: number }[] {
+  // An invalid range or date makes every comparison false, which would otherwise
+  // let the row through; reject explicitly instead of mixing it into a period.
+  if (!isValidRange(from, to)) return [];
+  const map = new Map<string, number>();
+  for (const t of transactions) {
+    if (!isValidDate(t.date)) continue;
+    if (!isSpending(t) || t.date < from || t.date > to) continue;
+    const name = t.category || '미분류';
+    map.set(name, (map.get(name) ?? 0) + t.amount);
+  }
+  return Array.from(map.entries())
+    .filter(([, v]) => v > 0)
+    .map(([name, value]) => ({ name, value }));
+}
+
+/**
+ * Calendar-month income and spending totals (key 'YYYY-MM', ascending).
+ * Month is taken from the UTC date string, matching how dates are parsed from
+ * the API's date-only strings.
+ */
+export function monthlyTotals(
+  transactions: FinancialState['transactions']
+): { month: string; income: number; expense: number }[] {
+  const map = new Map<string, { income: number; expense: number }>();
+  for (const t of transactions) {
+    if (!isValidDate(t.date)) continue;
+    const month = t.date.toISOString().slice(0, 7);
+    const entry = map.get(month) ?? { income: 0, expense: 0 };
+    if (t.type === 'income') entry.income += t.amount;
+    else if (isSpending(t)) entry.expense += t.amount;
+    map.set(month, entry);
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([month, v]) => ({ month, ...v }));
 }
 
 /**

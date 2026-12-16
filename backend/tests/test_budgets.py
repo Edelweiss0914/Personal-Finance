@@ -70,7 +70,8 @@ async def test_T06_carryover(client: AsyncClient, db_session):
     # Spend 70,000
     tx_r = await client.post(f"{BASE}/transactions", json={
         "kind": "expense", "amount": 70_000,
-        "occurred_on": "2026-12-15", "account_id": acc_id
+        "occurred_on": "2026-12-15", "account_id": acc_id,
+        "category_id": cat_id,  # usage 검증: 배정 분류와 일치해야 함
     })
     tx_id = tx_r.json()["id"]
     await _record_usage(client, p1_id, alloc1_id, tx_id, 70_000)
@@ -116,7 +117,8 @@ async def test_T07_idempotent_close(client: AsyncClient, db_session):
     # Spend 20,000
     tx_r = await client.post(f"{BASE}/transactions", json={
         "kind": "expense", "amount": 20_000,
-        "occurred_on": "2026-12-15", "account_id": acc_id
+        "occurred_on": "2026-12-15", "account_id": acc_id,
+        "category_id": cat_id,  # usage 검증: 배정 분류와 일치해야 함
     })
     tx_id = tx_r.json()["id"]
     await _record_usage(client, p_id, alloc_id, tx_id, 20_000)
@@ -130,3 +132,135 @@ async def test_T07_idempotent_close(client: AsyncClient, db_session):
     carry_out_2 = sum(m["amount"] for m in c2["allocations"][0]["movements"] if m["kind"] == "carry_out")
 
     assert carry_out_1 == carry_out_2 == 30_000, "이월 중복 없음"
+
+
+# ── A: usage 경로 검증 (PLAN A-2) ────────────────────────────────────────────
+
+async def _setup_usage(client: AsyncClient, db_session, cat_name: str = "식비"):
+    from app.models.category import Category
+    cat = Category(name=cat_name, kind="expense")
+    db_session.add(cat)
+    await db_session.commit()
+    await db_session.refresh(cat)
+    cat_id = cat.id
+    cash = (await client.post(f"{BASE}/accounts", json={
+        "name": "현금", "kind": "checking", "opening_balance": 100_000, "opening_date": "2026-12-01"})).json()["id"]
+    card = (await client.post(f"{BASE}/accounts", json={
+        "name": "카드", "kind": "card", "opening_balance": 0, "opening_date": "2026-12-01"})).json()["id"]
+    return cat_id, cash, card
+
+
+async def _post_usage(client, period_id, alloc_id, tx_id, amount):
+    return await client.post(
+        f"{BASE}/budget-periods/{period_id}/usage",
+        params={"allocation_id": alloc_id, "transaction_id": tx_id, "amount": amount},
+    )
+
+
+async def test_A_usage_rejects_card_payment(client: AsyncClient, db_session):
+    cat_id, cash, card = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    pay = (await client.post(f"{BASE}/transactions", json={
+        "kind": "card_payment", "amount": 5_000, "occurred_on": "2026-12-13",
+        "from_account_id": cash, "card_account_id": card})).json()["id"]
+    r = await _post_usage(client, p["id"], p["allocations"][0]["id"], pay, 5_000)
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]
+    got = (await client.get(f"{BASE}/budget-periods/{p['id']}")).json()
+    assert got["allocations"][0]["recognized_expense"] == 0
+
+
+async def test_A_usage_rejects_mismatch(client: AsyncClient, db_session):
+    cat_id, cash, card = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    aid = p["allocations"][0]["id"]
+    # 분류 일치 지출
+    tx = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 3_000, "occurred_on": "2027-01-20",  # 기간 밖: 자동 연결 없음
+        "account_id": cash, "category_id": cat_id})).json()["id"]
+    r = await _post_usage(client, p["id"], aid, tx, 3_000)
+    assert r.status_code == 409, "기간 불일치"
+    tx2 = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 3_000, "occurred_on": "2026-12-15", "account_id": cash})).json()["id"]
+    r = await _post_usage(client, p["id"], aid, tx2, 3_000)
+    assert r.status_code == 409, "분류 불일치(분류 없음)"
+    tx3 = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 3_000, "occurred_on": "2026-12-15",
+        "account_id": cash, "category_id": cat_id})).json()["id"]
+    r = await _post_usage(client, p["id"], aid, tx3, 2_999)
+    assert r.status_code == 409, "금액 불일치"
+    r = await _post_usage(client, p["id"] + 999, aid, tx3, 3_000)
+    assert r.status_code in (404, 409), "기간-배정 불일치"
+    r = await _post_usage(client, p["id"], aid, 99999, 3_000)
+    assert r.status_code == 404, "원거래 없음"
+
+
+async def test_A_usage_idempotent_retry_vs_conflict(client: AsyncClient, db_session):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    aid = p["allocations"][0]["id"]
+    tx = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 3_000, "occurred_on": "2026-12-15",
+        "account_id": cash, "category_id": cat_id})).json()["id"]
+    # 자동 연결로 이미 usage 1건. 같은 요청 재전송은 중복 없이 성공
+    for _ in range(2):
+        r = await _post_usage(client, p["id"], aid, tx, 3_000)
+        assert r.status_code == 201, r.text
+    got = (await client.get(f"{BASE}/budget-periods/{p['id']}")).json()
+    usage = [m for m in got["allocations"][0]["movements"] if m["kind"] == "usage"]
+    assert len(usage) == 1
+    assert got["allocations"][0]["recognized_expense"] == 3_000
+
+
+# ── A 후속 1: 기간·배정 미존재 / 중복 배정 (합성, 메모리 SQLite) ───────────────────
+
+async def test_A1_missing_period_and_allocation_return_404(client: AsyncClient, db_session):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+    assert (await client.get(f"{BASE}/budget-periods/9999")).status_code == 404
+    assert (await client.post(f"{BASE}/budget-periods/9999/close")).status_code == 404
+    r = await client.post(f"{BASE}/budget-periods/9999/allocations",
+                          json={"category_id": cat_id, "allocated": 1_000})
+    assert r.status_code == 404
+    r = await client.patch(f"{BASE}/budget-periods/allocations/9999", json={"allocated": 5_000})
+    assert r.status_code == 404
+    assert (await client.get(f"{BASE}/budget-periods")).json() == []
+
+
+async def test_A1_duplicate_allocation_returns_409_without_change(client: AsyncClient, db_session):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    r = await client.post(f"{BASE}/budget-periods/{p['id']}/allocations",
+                          json={"category_id": cat_id, "allocated": 1_000})
+    assert r.status_code == 409, r.text
+    got = (await client.get(f"{BASE}/budget-periods/{p['id']}")).json()
+    assert len(got["allocations"]) == 1 and got["allocations"][0]["allocated"] == 30_000
+    # 같은 요청 본문 안의 중복 분류도 기간을 만들지 않고 거부
+    r = await client.post(f"{BASE}/budget-periods", json={
+        "start_date": "2028-01-01", "end_date": "2028-01-31",
+        "allocations": [{"category_id": cat_id, "allocated": 1}, {"category_id": cat_id, "allocated": 2}]})
+    assert r.status_code == 409, r.text
+    assert len((await client.get(f"{BASE}/budget-periods")).json()) == 1
+
+
+async def test_A1_delete_missing_allocation_returns_404_without_write(client: AsyncClient, db_session):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    r = await client.delete(f"{BASE}/budget-periods/allocations/9999")
+    assert r.status_code == 404, r.text
+    got = (await client.get(f"{BASE}/budget-periods/{p['id']}")).json()
+    assert len(got["allocations"]) == 1 and got["allocations"][0]["allocated"] == 30_000
+    # 실제 배정 삭제는 기존대로 204, 같은 배정 재삭제는 404
+    aid = got["allocations"][0]["id"]
+    assert (await client.delete(f"{BASE}/budget-periods/allocations/{aid}")).status_code == 204
+    assert (await client.delete(f"{BASE}/budget-periods/allocations/{aid}")).status_code == 404
+
+
+async def test_A1_missing_period_and_real_conflict_are_distinguishable(client: AsyncClient, db_session):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+    p = await _make_period(client, cat_id, 30_000)
+    body = {"category_id": cat_id, "allocated": 1_000}
+    missing = await client.post(f"{BASE}/budget-periods/9999/allocations", json=body)
+    conflict = await client.post(f"{BASE}/budget-periods/{p['id']}/allocations", json=body)
+    assert missing.status_code == 404 and conflict.status_code == 409
+    assert missing.json()["detail"] != conflict.json()["detail"]
+    assert "기간" in missing.json()["detail"] and "배정" in conflict.json()["detail"]

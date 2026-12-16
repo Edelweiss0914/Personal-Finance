@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 import { getTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getAccounts, getCategories } from '../../api';
 import { TodayInput } from '../TodayInput';
+import { ApiError } from '../../api/client';
 import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
 
 const { Text } = Typography;
@@ -13,10 +14,10 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   income:            { label: '수입',    color: 'green'  },
   expense:           { label: '지출',    color: 'red'    },
   internal_transfer: { label: '이체',    color: 'blue'   },
-  card_payment:      { label: '카드결제', color: 'purple' },
+  card_payment:      { label: '카드대금 납부', color: 'purple' },
 };
 
-const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드결제: 현금 출금 계좌 + 카드 계좌\n편집: 가맹점·메모·카테고리만 수정 가능';
+const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능';
 
 export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [transactions, setTransactions] = useState<ApiTransaction[]>([]);
@@ -34,7 +35,27 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [editForm] = Form.useForm<{ merchant: string; memo: string; category_id: number }>();
   const kind = Form.useWatch('kind', createForm);
 
-  async function load() {
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loadedOnce, setLoadedOnce] = useState(false);
+  const loadSeq = useRef(0);
+  const mounted = useRef(true);
+  const [modalError, setModalError] = useState<string | null>(null);
+  // StrictMode runs effect cleanup and then the effect again; re-arm the flag on every run.
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function describeError(e: unknown): string {
+    if (e instanceof ApiError) return `서버 응답 ${e.status}: ${e.message.slice(0, 200)}`;
+    // Network-level failure: the server may or may not have processed the request.
+    return '서버 처리 여부를 확인하지 못했습니다. 목록을 다시 조회해 확인한 뒤 필요할 때만 다시 시도하세요.';
+  }
+
+  /** Returns true when all three lists were refreshed. A late, older response never overwrites a newer one. */
+  async function load(): Promise<boolean> {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const [txs, accs, cats] = await Promise.all([
@@ -42,55 +63,90 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         getAccounts(),
         getCategories(),
       ]);
+      if (!mounted.current || seq !== loadSeq.current) return true;
       setTransactions(txs);
       setAccounts(accs.filter((a: ApiAccount) => a.active));
       setCategories(cats);
-    } finally { setLoading(false); }
+      setLoadedOnce(true);
+      setLoadError(null);
+      return true;
+    } catch (e) {
+      if (mounted.current && seq === loadSeq.current) setLoadError(describeError(e));
+      return false;
+    } finally {
+      if (mounted.current && seq === loadSeq.current) setLoading(false);
+    }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { void load(); }, []);
+
+  /**
+   * Run a write. On failure keep the user's input and report; on success always
+   * notify the parent, then refresh. A refresh failure after a successful write is
+   * reported separately and the write is never re-sent.
+   */
+  async function runWrite(label: string, write: () => Promise<unknown>, inModal = false): Promise<boolean> {
+    setActionError(null);
+    setModalError(null);
+    try {
+      await write();
+    } catch (e) {
+      const msg = `${label} 실패: ${describeError(e)}`;
+      if (mounted.current) { if (inModal) setModalError(msg); else setActionError(msg); }
+      return false;
+    }
+    // The server write has succeeded; nothing below may turn it into a "save failed".
+    let refreshed = false;
+    try { refreshed = await load(); } catch { refreshed = false; }
+    if (mounted.current && !refreshed) {
+      setActionError(`${label}은(는) 처리됐으나 목록 재조회에 실패했습니다. 화면의 목록이 최신이 아닐 수 있습니다.`);
+    }
+    try {
+      await onChanged?.();
+    } catch (e) {
+      console.error('onChanged callback failed after a successful write', e);
+    }
+    return true;
+  }
 
   async function handleCreate(values: TransactionCreate) {
     setSubmitting(true);
     try {
-      await createTransaction(values);
-      setCreateOpen(false);
-      createForm.resetFields();
-      await load();
-      onChanged?.();
-    } finally { setSubmitting(false); }
+      const ok = await runWrite('거래 추가', () => createTransaction(values), true);
+      if (ok && mounted.current) {
+        setCreateOpen(false);
+        createForm.resetFields();
+      }
+    } finally { if (mounted.current) setSubmitting(false); }
   }
 
   async function handleEdit(values: { merchant: string; memo: string; category_id: number }) {
     if (!editTarget) return;
     setSubmitting(true);
     try {
-      await updateTransaction(editTarget.id, {
+      const ok = await runWrite('거래 편집', () => updateTransaction(editTarget.id, {
         merchant: values.merchant || undefined,
         memo: values.memo || undefined,
         category_id: values.category_id || undefined,
-      });
-      setEditTarget(null);
-      editForm.resetFields();
-      await load();
-      onChanged?.();
-    } finally { setSubmitting(false); }
+      }), true);
+      if (ok && mounted.current) {
+        setEditTarget(null);
+        editForm.resetFields();
+      }
+    } finally { if (mounted.current) setSubmitting(false); }
   }
 
   async function handleDelete(id: number) {
-    await deleteTransaction(id);
-    await load();
-    onChanged?.();
+    await runWrite('거래 삭제', () => deleteTransaction(id));
   }
 
   async function handleReverse(id: number) {
     const today = new Date().toISOString().slice(0, 10);
-    await reverseTransaction(id, { kind: 'expense', occurred_on: today });
-    await load();
-    onChanged?.();
+    await runWrite('취소/환불', () => reverseTransaction(id, { kind: 'expense', occurred_on: today }));
   }
 
   function openEdit(tx: ApiTransaction) {
+    setModalError(null);
     setEditTarget(tx);
     editForm.setFieldsValue({
       merchant: tx.merchant ?? '',
@@ -179,10 +235,24 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             <Info size={13} /> 도움말
           </span>
         </Tooltip>
-        <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { createForm.resetFields(); setCreateOpen(true); }}>
+        <Button type="primary" disabled={!loadedOnce} icon={<PlusCircle size={14} />} onClick={() => { createForm.resetFields(); setModalError(null); setCreateOpen(true); }}>
           거래 추가
         </Button>
       </div>
+
+      {loadError && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={loadedOnce ? '최신 거래를 불러오지 못했습니다. 아래 목록은 이전에 불러온 자료입니다.' : '거래를 불러오지 못했습니다. 빈 장부가 아닙니다.'}
+          description={loadError}
+          action={<Button size="small" onClick={() => void load()}>다시 조회</Button>}
+        />
+      )}
+      {actionError && (
+        <Alert type="warning" showIcon closable style={{ marginBottom: 12 }} message={actionError} onClose={() => setActionError(null)} />
+      )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>
         <Input
@@ -209,7 +279,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
           <Select.Option value="income">수입</Select.Option>
           <Select.Option value="expense">지출</Select.Option>
           <Select.Option value="internal_transfer">이체</Select.Option>
-          <Select.Option value="card_payment">카드결제</Select.Option>
+          <Select.Option value="card_payment">카드대금 납부</Select.Option>
         </Select>
         <Select
           placeholder="카테고리 전체"
@@ -237,14 +307,15 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       />
 
       {/* Create modal */}
-      <Modal open={createOpen} title="거래 추가" onCancel={() => setCreateOpen(false)} onOk={() => createForm.submit()} okText="추가" cancelText="취소" confirmLoading={submitting}>
+      <Modal open={createOpen} title="거래 추가" onCancel={() => { setCreateOpen(false); setModalError(null); }} onOk={() => createForm.submit()} okText="추가" cancelText="취소" confirmLoading={submitting}>
+        {modalError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={modalError} />}
         <Form form={createForm} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="kind" label="종류" rules={[{ required: true }]}>
             <Select placeholder="선택">
               <Select.Option value="income">수입</Select.Option>
               <Select.Option value="expense">지출</Select.Option>
               <Select.Option value="internal_transfer">이체</Select.Option>
-              <Select.Option value="card_payment">카드결제</Select.Option>
+              <Select.Option value="card_payment">카드대금 납부</Select.Option>
             </Select>
           </Form.Item>
           <Form.Item name="occurred_on" label="날짜 (YYYY-MM-DD)" rules={[{ required: true }]}>
@@ -295,7 +366,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       </Modal>
 
       {/* Edit modal */}
-      <Modal open={editTarget !== null} title="거래 편집" onCancel={() => setEditTarget(null)} onOk={() => editForm.submit()} okText="저장" cancelText="취소" confirmLoading={submitting}>
+      <Modal open={editTarget !== null} title="거래 편집" onCancel={() => { setEditTarget(null); setModalError(null); }} onOk={() => editForm.submit()} okText="저장" cancelText="취소" confirmLoading={submitting}>
+        {modalError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={modalError} />}
         <Form form={editForm} layout="vertical" onFinish={handleEdit}>
           <Form.Item name="category_id" label="카테고리">
             <Select allowClear placeholder="선택">

@@ -6,12 +6,26 @@ from app.models.transaction import Transaction, LedgerEntry, TransactionKind, Tr
 from app.models.ingestion import IngestionEvent
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
+from app.services.budget_service import BudgetConflict
 
 
 async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
-    if tx.kind not in (TransactionKind.expense, TransactionKind.card_payment):
+    """Create a budget usage movement only for a normal expense.
+
+    card_payment (settlement of debt already recognized at approval), income and
+    internal_transfer never create usage, whether or not they carry a category.
+    """
+    if tx.kind != TransactionKind.expense or tx.status != TransactionStatus.normal:
         return
     if tx.category_id is None:
+        return
+    existing = await db.execute(
+        select(BudgetMovement.id).where(
+            BudgetMovement.transaction_id == tx.id,
+            BudgetMovement.kind == BudgetMovementKind.usage,
+        )
+    )
+    if existing.first() is not None:
         return
     result = await db.execute(
         select(BudgetPeriod).where(
@@ -20,18 +34,26 @@ async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
             BudgetPeriod.status.in_([BudgetPeriodStatus.open, BudgetPeriodStatus.closed]),
         )
     )
-    period = result.scalar_one_or_none()
-    if not period:
+    periods = list(result.scalars().all())
+    if len(periods) != 1:
+        # No period, or overlapping periods: do not pick one arbitrarily.
         return
+    period = periods[0]
     result = await db.execute(
         select(BudgetAllocation).where(
             BudgetAllocation.period_id == period.id,
             BudgetAllocation.category_id == tx.category_id,
         )
     )
-    alloc = result.scalar_one_or_none()
-    if not alloc:
+    allocs = list(result.scalars().all())
+    if not allocs:
         return
+    if len(allocs) > 1:
+        # Ambiguous budget: never pick one. Discard every pending change of this
+        # request (transaction, ledger entries, unlinked usage) and reject.
+        await db.rollback()
+        raise BudgetConflict("Multiple allocations exist for this period and category")
+    alloc = allocs[0]
     db.add(BudgetMovement(
         allocation_id=alloc.id,
         transaction_id=tx.id,

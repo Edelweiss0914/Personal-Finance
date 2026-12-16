@@ -8,6 +8,16 @@ from app.services import budget_service
 router = APIRouter(prefix="/budget-periods", tags=["budgets"])
 
 
+async def _guard(coro):
+    """Translate budget_service not-found/conflict errors to 404/409."""
+    try:
+        return await coro
+    except budget_service.BudgetNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except budget_service.BudgetConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
 @router.get("", response_model=list[BudgetPeriodRead])
 async def list_periods(db: AsyncSession = Depends(get_db)):
     return await budget_service.list_periods(db)
@@ -15,14 +25,14 @@ async def list_periods(db: AsyncSession = Depends(get_db)):
 
 @router.post("", response_model=BudgetPeriodRead, status_code=201)
 async def create_period(data: BudgetPeriodCreate, db: AsyncSession = Depends(get_db)):
-    return await budget_service.create_period(db, data)
+    return await _guard(budget_service.create_period(db, data))
 
 
 @router.get("/{period_id}", response_model=BudgetPeriodRead)
 async def get_period(period_id: int, db: AsyncSession = Depends(get_db)):
     period = await budget_service.get_period(db, period_id)
     if not period:
-        raise HTTPException(status_code=404, detail="Period not found")
+        raise HTTPException(status_code=404, detail="예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
     return period
 
 
@@ -30,8 +40,8 @@ async def get_period(period_id: int, db: AsyncSession = Depends(get_db)):
 async def close_period(period_id: int, db: AsyncSession = Depends(get_db)):
     period = await budget_service.get_period(db, period_id)
     if not period:
-        raise HTTPException(status_code=404, detail="Period not found")
-    return await budget_service.close_period(db, period_id)
+        raise HTTPException(status_code=404, detail="예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
+    return await _guard(budget_service.close_period(db, period_id))
 
 
 @router.delete("/{period_id}", status_code=204)
@@ -49,13 +59,13 @@ class AllocationCreate(BaseModel):
 async def add_allocation(period_id: int, data: AllocationCreate, db: AsyncSession = Depends(get_db)):
     period = await budget_service.get_period(db, period_id)
     if not period:
-        raise HTTPException(status_code=404, detail="Period not found")
-    return await budget_service.add_allocation(db, period_id, data.category_id, data.allocated, data.protection_policy)
+        raise HTTPException(status_code=404, detail="예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
+    return await _guard(budget_service.add_allocation(db, period_id, data.category_id, data.allocated, data.protection_policy))
 
 
 @router.delete("/allocations/{allocation_id}", status_code=204)
 async def delete_allocation(allocation_id: int, db: AsyncSession = Depends(get_db)):
-    await budget_service.delete_allocation(db, allocation_id)
+    await _guard(budget_service.delete_allocation(db, allocation_id))
 
 
 @router.patch("/allocations/{allocation_id}", response_model=BudgetAllocationRead)
@@ -64,7 +74,7 @@ async def update_allocation(
     data: AllocationUpdate,
     db: AsyncSession = Depends(get_db),
 ):
-    return await budget_service.update_allocation(db, allocation_id, data)
+    return await _guard(budget_service.update_allocation(db, allocation_id, data))
 
 
 @router.post("/{period_id}/usage", status_code=201)
@@ -75,4 +85,9 @@ async def record_usage(
     amount: int,
     db: AsyncSession = Depends(get_db),
 ):
-    return await budget_service.record_usage(db, allocation_id, transaction_id, amount)
+    try:
+        return await budget_service.record_usage(db, allocation_id, transaction_id, amount, period_id=period_id)
+    except budget_service.UsageNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except budget_service.UsageConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
