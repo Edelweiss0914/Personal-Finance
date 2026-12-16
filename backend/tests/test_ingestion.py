@@ -99,3 +99,111 @@ async def test_export_returns_all_data(client: AsyncClient):
     assert "purchase_goals" in data
     assert any(a["name"] == "KB국민" for a in data["accounts"])
     assert any(g["name"] == "키보드" for g in data["purchase_goals"])
+
+
+# ── M1-1: 내부이체 후보는 검토 대기로만 보낸다 (합성 데이터) ──────────────
+
+TRANSFER_CODE = "internal_transfer_candidate"
+
+
+async def _balances(client):
+    accs = (await client.get(f"{BASE}/accounts")).json()
+    return accs
+
+
+async def _two_accounts(client):
+    a = await _acc(client, "합성A", 100_000)
+    b = await _acc(client, "합성B", 20_000)
+    return a, b
+
+
+async def _total(client):
+    r = await client.get(f"{BASE}/accounts")
+    return sum(x.get("balance", x.get("current_balance", 0)) for x in r.json())
+
+
+def _transfer_payload(key, acc, **kw):
+    p = {
+        "source": "kb_bank", "external_key": key, "merchant": "합성B",
+        "amount": 50_000, "is_cancel": False, "is_internal_transfer": True,
+        "account_id": acc,
+    }
+    p.update(kw)
+    return p
+
+
+async def test_I1_internal_transfer_goes_to_review_without_ledger(client: AsyncClient):
+    a, b = await _two_accounts(client)
+    before = await _balances(client)
+    r = await client.post(f"{BASE}/ingestion/notifications", json=_transfer_payload("T-1", a))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "review"
+    assert body["created_transaction_id"] is None
+    assert TRANSFER_CODE in [p.strip() for p in body["review_note"].split(";")]
+    assert (await client.get(f"{BASE}/transactions")).json() == []
+    assert await _balances(client) == before
+
+
+async def test_I2_duplicate_transfer_returns_same_event(client: AsyncClient):
+    a, _ = await _two_accounts(client)
+    r1 = await client.post(f"{BASE}/ingestion/notifications", json=_transfer_payload("T-2", a))
+    r2 = await client.post(f"{BASE}/ingestion/notifications", json=_transfer_payload("T-2", a))
+    assert r1.json()["id"] == r2.json()["id"]
+    assert (await client.get(f"{BASE}/transactions")).json() == []
+    assert len((await client.get(f"{BASE}/ingestion/notifications?status=review")).json()) == 1
+
+
+async def test_I3_both_sides_not_paired_or_booked(client: AsyncClient):
+    a, b = await _two_accounts(client)
+    before = await _balances(client)
+    out = await client.post(f"{BASE}/ingestion/notifications", json=_transfer_payload("T-3a", a))
+    inc = await client.post(f"{BASE}/ingestion/notifications",
+                            json=_transfer_payload("T-3b", b, is_income=True, merchant="합성A"))
+    assert out.json()["status"] == inc.json()["status"] == "review"
+    assert out.json()["id"] != inc.json()["id"]
+    assert (await client.get(f"{BASE}/transactions")).json() == []
+    assert await _balances(client) == before
+
+
+async def test_I4_raw_path_transfer_goes_to_review(client: AsyncClient):
+    await _acc(client, "토스뱅크 통장", 100_000)
+    await _acc(client, "국민은행", 20_000)
+    r = await client.post(f"{BASE}/ingestion/raw", json={
+        "title": "출금", "text": "50,000원 출금\n국민은행\n잔액 50,000원",
+        "app_package": "viva.republica.toss",
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "review"
+    assert body["created_transaction_id"] is None
+    assert TRANSFER_CODE in [p.strip() for p in body["review_note"].split(";")]
+    assert (await client.get(f"{BASE}/transactions")).json() == []
+
+
+async def test_I7_normal_expense_and_income_still_processed(client: AsyncClient):
+    a, _ = await _two_accounts(client)
+    e = await client.post(f"{BASE}/ingestion/notifications", json={
+        "source": "kb_bank", "external_key": "N-exp", "merchant": "식당",
+        "amount": 10_000, "account_id": a})
+    i = await client.post(f"{BASE}/ingestion/notifications", json={
+        "source": "kb_bank", "external_key": "N-inc", "merchant": "회사",
+        "amount": 20_000, "is_income": True, "account_id": a})
+    assert e.json()["status"] == i.json()["status"] == "processed"
+    txs = (await client.get(f"{BASE}/transactions")).json()
+    by_kind = {t["kind"]: t for t in txs}
+    assert by_kind["expense"]["ledger_entries"][0]["signed_amount"] == -10_000
+    assert by_kind["income"]["ledger_entries"][0]["signed_amount"] == 20_000
+
+
+async def test_I9_cancel_and_missing_account_notes_unchanged(client: AsyncClient):
+    a, _ = await _two_accounts(client)
+    c = await client.post(f"{BASE}/ingestion/notifications", json={
+        "source": "kb_bank", "external_key": "N-c", "amount": 1000,
+        "is_cancel": True, "account_id": a})
+    m = await client.post(f"{BASE}/ingestion/notifications", json={
+        "source": "kb_bank", "external_key": "N-m", "amount": 1000})
+    assert c.json()["status"] == m.json()["status"] == "review"
+    assert TRANSFER_CODE not in (c.json()["review_note"] or "")
+    assert "cancellation" in c.json()["review_note"]
+    assert "account_id missing" in m.json()["review_note"]

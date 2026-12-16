@@ -27,6 +27,14 @@ function fmtTime(iso: string) {
   return new Date(iso).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
+// 서버가 review_note의 ';' 구분 항목으로 넣는 내부이체 후보 코드(정확히 일치할 때만 이체 후보).
+const INTERNAL_TRANSFER_CODE = 'internal_transfer_candidate';
+const TRANSFER_GUIDE = '내 계좌 간 이체로 보입니다. 출금·입금 계좌를 확인한 뒤 거래 관리에서 이체로 기록하세요.';
+
+function isTransferCandidate(note: string | null): boolean {
+  return (note ?? '').split(';').some(p => p.trim() === INTERNAL_TRANSFER_CODE);
+}
+
 interface Props {
   onChanged?: () => void;
 }
@@ -71,6 +79,7 @@ export function IngestionManager({ onChanged }: Props) {
 
   async function handleCreate() {
     if (!targetEvent || !selectedAccountId) return;
+    if (isTransferCandidate(targetEvent.review_note)) return;
     setSubmitting(true);
     try {
       await ingestNotification({
@@ -126,14 +135,20 @@ export function IngestionManager({ onChanged }: Props) {
       title: '검토메모',
       dataIndex: 'review_note',
       key: 'review_note',
-      render: (v: string | null) => <Text type="secondary" style={{ fontSize: 12 }}>{v ?? '-'}</Text>,
+      render: (v: string | null) => (
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {isTransferCandidate(v) ? TRANSFER_GUIDE : (v ?? '-')}
+        </Text>
+      ),
     },
     {
       title: '액션',
       key: 'actions',
       render: (_: unknown, record: ApiIngestionEvent) => (
         <span style={{ display: 'flex', gap: 8 }}>
-          <Button size="small" type="primary" onClick={() => openCreate(record)}>거래 생성</Button>
+          {!isTransferCandidate(record.review_note) && (
+            <Button size="small" type="primary" onClick={() => openCreate(record)}>거래 생성</Button>
+          )}
           <Button size="small" danger onClick={() => handleIgnore(record)}>무시</Button>
         </span>
       ),
@@ -203,7 +218,7 @@ export function IngestionManager({ onChanged }: Props) {
       </div>
 
       <Modal
-        open={modalOpen}
+        open={modalOpen && !isTransferCandidate(targetEvent?.review_note ?? null)}
         title="거래 생성"
         onCancel={() => setModalOpen(false)}
         onOk={handleCreate}

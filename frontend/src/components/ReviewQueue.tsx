@@ -37,6 +37,14 @@ function fmtDt(s: string): string {
   });
 }
 
+// 서버가 review_note의 ';' 구분 항목으로 넣는 내부이체 후보 코드(정확히 일치할 때만 이체 후보).
+const INTERNAL_TRANSFER_CODE = 'internal_transfer_candidate';
+const TRANSFER_GUIDE = '내 계좌 간 이체로 보입니다. 출금·입금 계좌를 확인한 뒤 거래 관리에서 이체로 기록하세요.';
+
+function isTransferCandidate(note: string | null): boolean {
+  return (note ?? '').split(';').some(p => p.trim() === INTERNAL_TRANSFER_CODE);
+}
+
 interface RegisterForm {
   account_id: number;
   amount: number;
@@ -72,6 +80,7 @@ export function ReviewQueue() {
   useEffect(() => { load(); }, []);
 
   async function handleRegister(item: ReviewItem, values: RegisterForm) {
+    if (isTransferCandidate(item.review_note)) return;
     setSubmitting(true);
     try {
       const r = await fetch(`${API_BASE}/transactions`, {
@@ -130,12 +139,18 @@ export function ReviewQueue() {
       title: '사유',
       dataIndex: 'review_note',
       key: 'review_note',
-      render: (v: string | null) => <Text type="secondary" style={{ fontSize: 12 }}>{v ?? '-'}</Text>,
+      render: (v: string | null) => (
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {isTransferCandidate(v) ? TRANSFER_GUIDE : (v ?? '-')}
+        </Text>
+      ),
     },
     {
       title: '',
       key: 'action',
-      render: (_: unknown, record: ReviewItem) => (
+      render: (_: unknown, record: ReviewItem) => isTransferCandidate(record.review_note) ? (
+        <Text type="warning" style={{ fontSize: 12 }}>이체 확인 필요 (거래 관리에서 기록)</Text>
+      ) : (
         <Button
           size="small"
           type="primary"
@@ -205,7 +220,7 @@ export function ReviewQueue() {
       </Card>
 
       <Modal
-        open={modalItem !== null}
+        open={modalItem !== null && !isTransferCandidate(modalItem.review_note)}
         title="거래 수동 등록"
         onCancel={() => { setModalItem(null); form.resetFields(); }}
         onOk={() => form.submit()}

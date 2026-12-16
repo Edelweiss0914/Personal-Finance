@@ -8,6 +8,10 @@ from app.models.transaction import Transaction, TransactionKind, TransactionStat
 from app.schemas.ingestion import NotificationIngest
 
 
+# review_note 안의 ';' 구분 항목 중 이 값과 정확히 같은 항목이 있으면 내부이체 후보.
+INTERNAL_TRANSFER_REVIEW_CODE = "internal_transfer_candidate"
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -45,7 +49,14 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
     await db.flush()
 
     # Auto-process if parseable
-    if data.amount and data.account_id and not data.is_cancel:
+    if data.is_internal_transfer:
+        # 내부이체 후보: 한쪽 계좌만 기록하지 않고 검토 대기. 기계 판별용 코드는 ';' 구분 항목 전체 일치로 확인.
+        event.status = IngestionStatus.review
+        reason_parts = [INTERNAL_TRANSFER_REVIEW_CODE, "내 계좌 간 이체로 보입니다. 출금·입금 계좌를 확인한 뒤 거래 관리에서 이체로 기록하세요"]
+        if data.is_cancel:
+            reason_parts.append("cancellation — manual matching required")
+        event.review_note = "; ".join(reason_parts)
+    elif data.amount and data.account_id and not data.is_cancel:
         kind = (
             TransactionKind.internal_transfer if data.is_internal_transfer
             else TransactionKind.income if data.is_income
