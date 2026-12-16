@@ -1,0 +1,225 @@
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-library/react';
+
+vi.mock('../api', () => ({
+  getSubscriptions: vi.fn(),
+  createSubscription: vi.fn(),
+  updateSubscription: vi.fn(),
+  getPaymentPlans: vi.fn(),
+  createPaymentPlan: vi.fn(),
+  updatePaymentPlan: vi.fn(),
+  deletePaymentPlan: vi.fn(),
+  linkPaymentPlan: vi.fn(),
+  unlinkPaymentPlan: vi.fn(),
+  getAllTransactions: vi.fn(),
+}));
+
+import * as api from '../api';
+import { ApiError } from '../api/client';
+import { SubscriptionsManager } from '../components/manage/SubscriptionsManager';
+
+const m = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
+
+// 모든 값은 합성 예시이며 기준일은 서버가 준 2027-03-01 고정이다.
+function plan(over: Record<string, unknown>) {
+  return {
+    id: 1, name: '월세', expected_amount: 700_000, due_date: '2027-02-28', subscription_id: null,
+    transaction_id: null, state: 'overdue', refund_check_needed: false, transaction_date: null,
+    transaction_amount: null, transaction_merchant: null, transaction_refunded_amount: null, created_at: '', ...over,
+  };
+}
+const LIST = {
+  as_of: '2027-03-01',
+  items: [
+    plan({ id: 1, name: '월세', state: 'overdue', due_date: '2027-02-28' }),
+    plan({ id: 2, name: '관리비', state: 'today', due_date: '2027-03-01' }),
+    plan({ id: 3, name: '보험료', state: 'upcoming', due_date: '2027-03-02' }),
+    plan({ id: 4, name: '미정항목', state: 'undated', due_date: null }),
+    plan({ id: 5, name: '연결된항목', state: 'linked', transaction_id: 50, transaction_date: '2027-03-01', transaction_amount: 700_000, transaction_merchant: '집주인' }),
+    plan({ id: 6, name: '환불항목', state: 'refund_check', refund_check_needed: true, transaction_id: 60, transaction_date: '2027-03-01', transaction_amount: 700_000, transaction_merchant: '환불가게', transaction_refunded_amount: 100_000 }),
+  ],
+};
+const tx = (id: number, over: Record<string, unknown> = {}) => ({
+  id, kind: 'expense', amount: 700_000, occurred_on: '2027-02-28', category_id: null, merchant: `상점${id}`,
+  memo: null, status: 'normal', original_id: null, created_at: '', ledger_entries: [], ...over,
+});
+
+beforeAll(() => {
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+    observe() {} unobserve() {} disconnect() {}
+  };
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: (q: string) => ({
+      matches: false, media: q, onchange: null,
+      addListener: () => {}, removeListener: () => {},
+      addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
+    }),
+  });
+});
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  m.getSubscriptions.mockResolvedValue([]);
+  m.getPaymentPlans.mockResolvedValue(LIST);
+  m.getAllTransactions.mockResolvedValue([]);
+});
+afterEach(cleanup);
+
+function row(name: string) {
+  return screen.getByText(name).closest('tr') as HTMLElement;
+}
+
+describe('납부 예정 목록', () => {
+  it('서버 기준일과 6가지 상태를 구분해 보여주고 납부 완료 버튼은 없다', async () => {
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    expect(screen.getByText(/기준일 2027-03-01/)).toBeTruthy();
+    expect(within(row('월세')).getByText('미납(거래 미연결)')).toBeTruthy();
+    expect(within(row('관리비')).getByText('오늘')).toBeTruthy();
+    expect(within(row('보험료')).getByText('예정')).toBeTruthy();
+    expect(within(row('미정항목')).getByText('날짜 미정')).toBeTruthy();
+    expect(within(row('연결된항목')).getByText('거래 연결됨')).toBeTruthy();
+    expect(within(row('환불항목')).getByText('환불 확인 필요')).toBeTruthy();
+    expect(within(row('월세')).getByText('2027-02-28')).toBeTruthy();   // 날짜 이동 없음
+    expect(screen.queryByRole('button', { name: /납부 완료/ })).toBeNull();
+    expect(screen.getByText(/실제 은행 미납을 뜻하지 않습니다/)).toBeTruthy();
+  });
+
+  it('조회 실패를 빈 목록으로 숨기지 않고 다시 시도할 수 있다', async () => {
+    m.getPaymentPlans.mockRejectedValueOnce(new ApiError(500, 'boom'));
+    render(<SubscriptionsManager />);
+    await screen.findByText(/납부 예정을 불러오지 못했습니다/);
+    expect(screen.queryByText('월세')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '다시 불러오기' }));
+    await screen.findByText('월세');
+  });
+});
+
+describe('납부 예정 입력', () => {
+  it('날짜를 비우면 날짜 미정으로 저장한다', async () => {
+    m.createPaymentPlan.mockResolvedValue(plan({ id: 9 }));
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    fireEvent.click(screen.getByRole('button', { name: '납부 예정 추가' }));
+    fireEvent.change(await screen.findByPlaceholderText('예: 월세'), { target: { value: '통신비' } });
+    fireEvent.change(screen.getByPlaceholderText('예상 금액(원)'), { target: { value: '55000' } });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '추가' }));
+    await waitFor(() => expect(m.createPaymentPlan).toHaveBeenCalledWith({
+      name: '통신비', expected_amount: 55000, due_date: null, subscription_id: null,
+    }));
+    await waitFor(() => expect(m.getPaymentPlans).toHaveBeenCalledTimes(2));
+  });
+
+  it('잘못된 날짜 형식은 저장하지 않는다', async () => {
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    fireEvent.click(screen.getByRole('button', { name: '납부 예정 추가' }));
+    fireEvent.change(await screen.findByPlaceholderText('예: 월세'), { target: { value: '통신비' } });
+    fireEvent.change(screen.getByPlaceholderText('예상 금액(원)'), { target: { value: '55000' } });
+    fireEvent.change(screen.getByPlaceholderText('2027-03-31 (비우면 날짜 미정)'), { target: { value: '03/31' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '추가' }));
+    await screen.findByText(/YYYY-MM-DD/);
+    expect(m.createPaymentPlan).not.toHaveBeenCalled();
+  });
+
+  it('저장 실패 시 입력창을 유지하고 사유를 보여준다', async () => {
+    m.createPaymentPlan.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '같은 구독의 같은 날짜 예정이 이미 있습니다.' })));
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    fireEvent.click(screen.getByRole('button', { name: '납부 예정 추가' }));
+    fireEvent.change(await screen.findByPlaceholderText('예: 월세'), { target: { value: '통신비' } });
+    fireEvent.change(screen.getByPlaceholderText('예상 금액(원)'), { target: { value: '55000' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '추가' }));
+    await screen.findByText(/같은 날짜 예정이 이미 있습니다/);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+});
+
+describe('거래 연결·해제', () => {
+  const CANDS = [
+    tx(11),
+    tx(12, { kind: 'income' }),
+    tx(13, { kind: 'card_payment' }),
+    tx(14, { kind: 'internal_transfer' }),
+    tx(15, { original_id: 11, status: 'cancelled' }),
+    tx(16, { status: 'cancelled' }),
+    tx(50),   // 이미 다른 예정에 연결됨
+  ];
+
+  async function openLink() {
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    fireEvent.click(within(row('월세')).getByRole('button', { name: '거래 연결' }));
+    await screen.findByText('상점11');
+  }
+
+  it('지출(카드 승인 포함) 원거래만 후보로 보이고 연결에 성공한다', async () => {
+    m.getAllTransactions.mockResolvedValue(CANDS);
+    m.linkPaymentPlan.mockResolvedValue(plan({ state: 'linked', transaction_id: 11 }));
+    await openLink();
+    expect(m.getAllTransactions).toHaveBeenCalled();
+    for (const hidden of ['상점12', '상점13', '상점14', '상점15', '상점16', '상점50']) {
+      expect(screen.queryByText(hidden)).toBeNull();
+    }
+    fireEvent.click(screen.getByRole('button', { name: '선택' }));
+    await waitFor(() => expect(m.linkPaymentPlan).toHaveBeenCalledWith(1, { transaction_id: 11, confirm_mismatch: false }));
+    await waitFor(() => expect(m.getPaymentPlans).toHaveBeenCalledTimes(2));
+  });
+
+  it('금액·날짜가 다르면 둘을 함께 보여주고 다시 확인한 뒤에만 연결한다', async () => {
+    m.getAllTransactions.mockResolvedValue([tx(11, { amount: 690_000, occurred_on: '2027-03-02' })]);
+    m.linkPaymentPlan
+      .mockRejectedValueOnce(new ApiError(409, JSON.stringify({ detail: {
+        code: 'mismatch', message: 'x', expected_amount: 700_000, transaction_amount: 690_000,
+        due_date: '2027-02-28', occurred_on: '2027-03-02',
+      } })))
+      .mockResolvedValueOnce(plan({ state: 'linked', transaction_id: 11 }));
+    await openLink();
+    fireEvent.click(screen.getByRole('button', { name: '선택' }));
+    await screen.findByText(/예정과 실제 거래가 다릅니다/);
+    const alert = screen.getByRole('alert');
+    for (const s of ['700,000원', '690,000원', '2027-02-28', '2027-03-02']) expect(alert.textContent).toContain(s);
+    expect(m.linkPaymentPlan).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '다르지만 연결' }));
+    await waitFor(() => expect(m.linkPaymentPlan).toHaveBeenLastCalledWith(1, { transaction_id: 11, confirm_mismatch: true }));
+  });
+
+  it('후보 조회 실패를 빈 목록으로 숨기지 않는다', async () => {
+    m.getAllTransactions.mockRejectedValue(new Error('network'));
+    render(<SubscriptionsManager />);
+    await screen.findByText('월세');
+    fireEvent.click(within(row('월세')).getByRole('button', { name: '거래 연결' }));
+    await screen.findByText(/거래 목록을 불러오지 못했습니다/);
+    expect(screen.queryByText(/연결할 수 있는 지출이 없습니다/)).toBeNull();
+  });
+
+  it('연결 실패 시 선택창을 유지하고 사유를 보여준다', async () => {
+    m.getAllTransactions.mockResolvedValue([tx(11)]);
+    m.linkPaymentPlan.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '이미 다른 납부 예정에 연결된 거래입니다.' })));
+    await openLink();
+    fireEvent.click(screen.getByRole('button', { name: '선택' }));
+    await screen.findByText(/이미 다른 납부 예정에 연결된 거래입니다/);
+    expect(screen.getByText('상점11')).toBeTruthy();
+  });
+
+  it('연결 해제는 거래 삭제 없이 해제만 요청하고 목록을 다시 읽는다', async () => {
+    m.unlinkPaymentPlan.mockResolvedValue(undefined);
+    render(<SubscriptionsManager />);
+    await screen.findByText('연결된항목');
+    fireEvent.click(within(row('연결된항목')).getByRole('button', { name: '연결 해제' }));
+    const confirms = await screen.findAllByRole('button', { name: '해제' });
+    fireEvent.click(confirms[confirms.length - 1]);
+    await waitFor(() => expect(m.unlinkPaymentPlan).toHaveBeenCalledWith(5));
+    await waitFor(() => expect(m.getPaymentPlans).toHaveBeenCalledTimes(2));
+  });
+
+  it('연결된 예정에는 삭제 버튼이 없고 환불 확인 예정은 연결을 유지해 보여준다', async () => {
+    render(<SubscriptionsManager />);
+    await screen.findByText('환불항목');
+    expect(within(row('연결된항목')).queryByRole('button', { name: '삭제' })).toBeNull();
+    expect(within(row('환불항목')).getByText(/환불 100,000원/)).toBeTruthy();
+    expect(within(row('환불항목')).getByRole('button', { name: '연결 해제' })).toBeTruthy();
+  });
+});

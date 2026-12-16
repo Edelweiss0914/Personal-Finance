@@ -4,6 +4,7 @@ from sqlalchemy import select, update, delete, func
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
 from app.models.ingestion import IngestionEvent
+from app.models.subscription import PaymentPlan
 from app.models.card import CardStatement, CardStatementItem, StatementStatus
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
@@ -608,6 +609,11 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     )).first()
     if linked is not None:
         raise RefundError(409, "카드 명세서에 연결된 거래는 단독으로 삭제할 수 없습니다. 납부는 전액 취소로 되돌리세요.")
+    plan_linked = (await db.execute(
+        select(PaymentPlan.id).where(PaymentPlan.transaction_id == tx_id)
+    )).first()
+    if plan_linked is not None:
+        raise RefundError(409, "납부 예정에 연결된 거래는 삭제할 수 없습니다. 구독 탭의 납부 예정에서 연결을 먼저 해제하세요.")
     await _unlink_budget_movement(db, tx_id)
     # Clear FK reference in ingestion_events before deleting
     await db.execute(

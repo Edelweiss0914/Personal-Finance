@@ -364,6 +364,50 @@ export interface CardCreate {
   payment_day: number;
 }
 
+/** 서버가 정한 납부 예정 상태. overdue는 실제 은행 미납이 아니라 '기한이 지난 미연결' 표시다. */
+export type PaymentPlanState = 'undated' | 'upcoming' | 'today' | 'overdue' | 'linked' | 'refund_check';
+
+export interface ApiPaymentPlan {
+  id: number;
+  name: string;
+  expected_amount: number;
+  due_date: string | null;
+  subscription_id: number | null;
+  transaction_id: number | null;
+  state: PaymentPlanState;
+  refund_check_needed: boolean;
+  transaction_date: string | null;
+  transaction_amount: number | null;
+  transaction_merchant: string | null;
+  transaction_refunded_amount: number | null;
+  created_at: string;
+}
+
+export interface ApiPaymentPlanList {
+  /** 서버 공통 기준일. 화면은 브라우저 날짜 대신 이 값을 쓴다. */
+  as_of: string;
+  items: ApiPaymentPlan[];
+}
+
+export interface PaymentPlanCreate {
+  name: string;
+  expected_amount: number;
+  due_date?: string | null;
+  subscription_id?: number | null;
+}
+
+export interface PaymentPlanUpdate {
+  name?: string;
+  expected_amount?: number;
+  /** null = 날짜 미정으로 되돌림 */
+  due_date?: string | null;
+}
+
+export interface PaymentPlanLinkBody {
+  transaction_id: number;
+  confirm_mismatch?: boolean;
+}
+
 export interface SubscriptionCreate {
   name: string;
   expected_amount: number;

@@ -8,6 +8,7 @@ import type {
   CardCreate, SubscriptionCreate, PurchaseGoalCreate,
   ApiCardStatement, ApiStatementCandidates, StatementCreate, StatementPaymentBody,
   RolloverBody, RolloverResult,
+  ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
 } from './types';
 
 // Accounts
@@ -116,6 +117,18 @@ export const getSubscriptions = () => api.get<ApiSubscription[]>('/subscriptions
 export const createSubscription = (body: SubscriptionCreate) => api.post<ApiSubscription>('/subscriptions', body);
 export const updateSubscription = (id: number, body: Partial<{ expected_amount: number; next_due: string; active: boolean; note: string }>) =>
   api.patch<ApiSubscription>(`/subscriptions/${id}`, body);
+
+// Payment plans (M4, 표시 전용: 거래·원장·예산은 바꾸지 않는다)
+export const getPaymentPlans = () => api.get<ApiPaymentPlanList>('/subscriptions/payment-plans');
+export const createPaymentPlan = (body: PaymentPlanCreate) =>
+  api.post<ApiPaymentPlan>('/subscriptions/payment-plans', body);
+export const updatePaymentPlan = (id: number, body: PaymentPlanUpdate) =>
+  api.patch<ApiPaymentPlan>(`/subscriptions/payment-plans/${id}`, body);
+export const deletePaymentPlan = (id: number) => api.delete(`/subscriptions/payment-plans/${id}`);
+export const linkPaymentPlan = (id: number, body: PaymentPlanLinkBody) =>
+  api.post<ApiPaymentPlan>(`/subscriptions/payment-plans/${id}/link`, body);
+// 연결만 해제한다(거래는 그대로). 화면은 응답 대신 목록을 다시 읽는다.
+export const unlinkPaymentPlan = (id: number) => api.delete(`/subscriptions/payment-plans/${id}/link`);
 
 // Purchase Goals
 export const getPurchaseGoals = () => api.get<ApiPurchaseGoal[]>('/purchase-goals');
