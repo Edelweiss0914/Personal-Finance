@@ -58,9 +58,15 @@ class TransactionRead(BaseModel):
     # 환불 요약 (서버가 연결된 전체 환불 행으로 계산). 원금(amount)은 바뀌지 않는다.
     refunded_amount: int = 0          # 연결된 환불 합계
     remaining_refundable: int = 0     # 앞으로 환불 기록할 수 있는 금액
-    net_amount: int = 0               # 집계용 순액 (환불 행·미확정 취소 행은 0)
+    net_amount: int = 0               # 전체 환불 반영 후 순액 (환불 행·미확정 취소 행은 0). 월·급여기간 집계에는 쓰지 않는다.
+    # 월·급여기간 집계에 더하는 부호 있는 금액 (이 행 자신의 날짜 기준).
+    # 지출 원거래 = 원금, 연결된 지출 환불 행 = -환불액(환불일), 수입 = 순액, 그 외·미확정 = 0
+    period_amount: int = 0
     refund_count: int = 0
     unconfirmed_cancel: bool = False  # 원거래와 연결되지 않은 옛 취소 — 합계가 미확정
+    # 환불 저장 응답에서만 채워진다: True = 환불일 기간의 예산에 음수 사용으로 반영, False = 예산에는 미반영(사유는 budget_note)
+    budget_applied: bool | None = None
+    budget_note: str | None = None
 
     model_config = {"from_attributes": True}
 

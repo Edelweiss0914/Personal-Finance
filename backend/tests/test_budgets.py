@@ -264,3 +264,62 @@ async def test_A1_missing_period_and_real_conflict_are_distinguishable(client: A
     assert missing.status_code == 404 and conflict.status_code == 409
     assert missing.json()["detail"] != conflict.json()["detail"]
     assert "기간" in missing.json()["detail"] and "배정" in conflict.json()["detail"]
+
+
+# ── M1-4: 연결 환불의 음수 사용 (날짜 고정 2026-12-16, 합성 예시) ─────────────────
+
+@pytest.fixture
+def frozen_today(monkeypatch):
+    from app.services import budget_service, dashboard_service
+
+    class FakeDate(date):
+        @classmethod
+        def today(cls):
+            return date(2026, 12, 16)
+
+    monkeypatch.setattr(budget_service, "date", FakeDate)
+    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+
+
+async def test_M14_negative_usage_raises_remaining_carries_over_and_leaves_closed_period(client: AsyncClient, db_session, frozen_today):
+    cat_id, cash, _ = await _setup_usage(client, db_session)
+
+    async def make(start, end, carryover=False):
+        r = await client.post(f"{BASE}/budget-periods", json={
+            "start_date": start, "end_date": end,
+            "allocations": [{"category_id": cat_id, "allocated": 100_000,
+                             "protection_policy": "carryover" if carryover else "spendable"}]})
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    p1 = await make("2026-11-10", "2026-12-09", carryover=True)   # 날짜상 이미 종료
+    p2 = await make("2026-12-10", "2027-01-09", carryover=True)   # 진행 중
+    orig = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 30_000, "occurred_on": "2026-11-20",
+        "account_id": cash, "category_id": cat_id})).json()["id"]
+    p1_before = (await client.get(f"{BASE}/budget-periods/{p1['id']}")).json()
+
+    r = await client.post(f"{BASE}/transactions/{orig}/reverse", json={
+        "occurred_on": "2026-12-12", "amount": 10_000, "expected_remaining": 30_000})
+    assert r.status_code == 201, r.text
+    refund_id = r.json()["id"]
+
+    got2 = (await client.get(f"{BASE}/budget-periods/{p2['id']}")).json()["allocations"][0]
+    usage = [(m["transaction_id"], m["amount"]) for m in got2["movements"] if m["kind"] == "usage"]
+    assert usage == [(refund_id, -10_000)]
+    # 음수 사용은 0으로 잘리지 않고 남은 예산을 늘린다
+    assert got2["recognized_expense"] == -10_000
+    assert got2["remaining"] == 110_000 and got2["overrun"] == 0
+    # 이미 종료된 원기간은 사용·이월 모두 불변
+    assert (await client.get(f"{BASE}/budget-periods/{p1['id']}")).json() == p1_before
+
+    # 환불 행·원거래는 수동 사용 등록 경로로 건드릴 수 없다
+    assert (await _post_usage(client, p2["id"], got2["id"], refund_id, 10_000)).status_code == 409
+    assert (await _post_usage(client, p2["id"], got2["id"], refund_id, -10_000)).status_code == 409
+    assert (await client.get(f"{BASE}/budget-periods/{p2['id']}")).json()["allocations"][0]["recognized_expense"] == -10_000
+
+    # 이 기간의 정상 마감은 기존 이월 규칙 그대로 (남은 예산 110,000 → carry_out)
+    closed = (await client.post(f"{BASE}/budget-periods/{p2['id']}/close")).json()
+    outs = [m["amount"] for m in closed["allocations"][0]["movements"] if m["kind"] == "carry_out"]
+    assert outs == [110_000]
+    assert (await client.get(f"{BASE}/budget-periods/{p1['id']}")).json() == p1_before

@@ -51,6 +51,8 @@ function mapTransaction(t: ApiTransaction, categoryMap: Map<number, string>): Tr
     amount: t.amount,
     // 서버가 연결된 전체 환불 행으로 계산한 순액. 환불 행은 원거래 순액에 이미 반영돼 있다.
     netAmount: t.net_amount,
+    // 환불은 받은 날의 기간에만 음수로 반영된다 (원거래 기간은 그대로).
+    periodAmount: t.period_amount,
     isRefundRow: t.original_id !== null,
     unconfirmedCancel: t.unconfirmed_cancel === true,
     category: t.category_id !== null ? (categoryMap.get(t.category_id) ?? '미분류') : (t.merchant ?? '미분류'),

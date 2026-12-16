@@ -343,3 +343,74 @@ describe('TransactionsManager refunds', () => {
     expect(body.expected_remaining).toBe(5000);
   });
 });
+
+// ── M1-4: 교차 달·급여기간 환불 안내 (합성 예시) ────────────────────────────────
+describe('TransactionsManager cross-period refunds (M1-4)', () => {
+  const ORIG = { ...TX[0], amount: 30000, ledger_entries: [{ account_id: 1, signed_amount: -30000 }], occurred_on: '2026-11-20',
+    refunded_amount: 0, remaining_refundable: 30000, net_amount: 30000, period_amount: 30000, refund_count: 0, unconfirmed_cancel: false };
+  const PARTIAL = { ...ORIG, id: 5, status: 'partial_refund', merchant: '부분가게', refunded_amount: 10000, remaining_refundable: 20000, net_amount: 20000, refund_count: 1 };
+
+  async function submitRefund(day: string) {
+    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByText('부분 금액'));
+    fireEvent.change(await within(dialog).findByRole('spinbutton'), { target: { value: '10000' } });
+    fireEvent.change(within(dialog).getByPlaceholderText('YYYY-MM-DD'), { target: { value: day } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /기록\s*저장/ }));
+  }
+
+  it('a different-month refund date is sent as typed and explains that it lowers the refund month only', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockResolvedValue({ budget_applied: true, budget_note: null });
+    render(<TransactionsManager />);
+    await screen.findByText('가게');
+    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/받은 날짜의 달·급여기간에서 차감/)).toBeTruthy();
+    expect(within(dialog).getByText(/원래 기간의 소비·예산은 바뀌지 않/)).toBeTruthy();
+    cleanup();
+    m.getTransactions.mockResolvedValue([ORIG]);
+    render(<TransactionsManager />);
+    await screen.findByText('가게');
+    await submitRefund('2026-12-12');
+    await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledWith(1, { occurred_on: '2026-12-12', amount: 10000, expected_remaining: 30000 }));
+    expect(await screen.findByText(/환불일 기간의 예산에 반영/)).toBeTruthy();
+  });
+
+  it('saved without budget: the ledger/history result is confirmed and the budget non-application is stated with its reason', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockResolvedValue({ budget_applied: false, budget_note: '환불일(2026-12-12)에 해당하는 예산 기간이 없어 예산에는 반영되지 않았습니다.' });
+    render(<TransactionsManager />);
+    await screen.findByText('가게');
+    await submitRefund('2026-12-12');
+    expect(await screen.findByText(/환불 기록은 저장되었습니다/)).toBeTruthy();
+    expect(screen.getByText(/예산에는 반영되지 않았습니다/)).toBeTruthy();
+    expect(screen.queryByText(/취소\/환불 실패/)).toBeNull();
+  });
+
+  it('rejection reasons (closed refund date / overlapping periods) stay in the dialog with the input kept', async () => {
+    m.getTransactions.mockResolvedValue([ORIG]);
+    m.reverseTransaction.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '환불일이 이미 마감된 예산 기간에 속해 환불을 기록할 수 없습니다.' })));
+    const onChanged = vi.fn();
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('가게');
+    await submitRefund('2026-11-25');
+    await waitFor(() => expect(within(screen.getByRole('dialog')).getByText(/이미 마감된 예산 기간/)).toBeTruthy());
+    expect((within(screen.getByRole('dialog')).getByPlaceholderText('YYYY-MM-DD') as HTMLInputElement).value).toBe('2026-11-25');
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('labels the original’s net as "after all refunds" and keeps cumulative / remaining from the server', async () => {
+    m.getTransactions.mockResolvedValue([PARTIAL]);
+    m.getTransactionRefunds.mockResolvedValue([]);
+    render(<TransactionsManager />);
+    await screen.findByText('부분가게');
+    expect(screen.getByText(/전체 환불 반영 후 20,000원/)).toBeTruthy();
+    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/원금: 30,000원/)).toBeTruthy();
+    expect(within(dialog).getByText(/누적 환불: 10,000원/)).toBeTruthy();
+    expect(within(dialog).getByText(/남은 환불 가능액: 20,000원/)).toBeTruthy();
+    expect(within(dialog).getByText(/전체 환불 반영 후 금액: 20,000원/)).toBeTruthy();
+  });
+});

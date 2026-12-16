@@ -41,7 +41,8 @@ async def get_dashboard(db: AsyncSession) -> DashboardResponse:
 
     period_summary = None
     if current_period:
-        # Net of linked refunds, taken from original rows only (refund rows never added)
+        # Spending = original principal on its date + linked refunds as negatives on the refund date
+        # (a refund received in this period lowers this period only). Never added to income.
         total_income, total_expense, unconfirmed = await net_totals(
             db, current_period.start_date, current_period.end_date
         )

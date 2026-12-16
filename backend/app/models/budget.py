@@ -20,7 +20,7 @@ class ProtectionPolicy(str, enum.Enum):
 class BudgetMovementKind(str, enum.Enum):
     allocation = "allocation"   # initial period allocation
     carry_in = "carry_in"       # carried from previous period
-    usage = "usage"             # linked to a transaction
+    usage = "usage"             # linked to a transaction; negative only for a linked expense refund row
     adjustment = "adjustment"   # manual correction
     carry_out = "carry_out"     # carried to next period (recorded on close)
 
@@ -67,6 +67,7 @@ class BudgetAllocation(Base):
 
     @property
     def recognized_expense(self) -> int:
+        """Net usage: positive spending plus negative linked refunds. May be below 0."""
         return sum(
             m.amount for m in self.movements
             if m.kind == BudgetMovementKind.usage
@@ -88,7 +89,9 @@ class BudgetMovement(Base):
     allocation_id: Mapped[int] = mapped_column(Integer, ForeignKey("budget_allocations.id"), nullable=False)
     transaction_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("transactions.id"), nullable=True)
     kind: Mapped[BudgetMovementKind] = mapped_column(SAEnum(BudgetMovementKind))
-    amount: Mapped[int] = mapped_column(BigInteger)  # always positive
+    # Signed integer. Positive normally; a usage row linked to a refund row (original_id set) is
+    # negative (money received back in that period). Sums keep the sign, never clamped to 0.
+    amount: Mapped[int] = mapped_column(BigInteger)
     note: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     allocation: Mapped["BudgetAllocation"] = relationship(

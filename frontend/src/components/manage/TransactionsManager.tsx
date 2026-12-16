@@ -17,7 +17,7 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   card_payment:      { label: '카드대금 납부', color: 'purple' },
 };
 
-const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능\n환불: 지출의 \'환불 기록\'으로 이미 받은 환불을 원거래에 연결해 기록 (수입·이체·카드대금 납부는 전액 취소만, 같은 달·같은 예산 기간만 가능)\n환불이 연결된 거래는 단독으로 편집·삭제할 수 없음';
+const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능\n환불: 지출의 \'환불 기록\'으로 이미 받은 환불을 원거래에 연결해 기록 (수입·이체·카드대금 납부는 전액 취소만. 지출 환불은 달·급여기간이 달라도 기록할 수 있으며 환불을 받은 날짜의 달·급여기간에서 차감됨. 환불일이 마감된 기간이거나 기간이 겹치면 저장되지 않음)\n환불이 연결된 거래는 단독으로 편집·삭제할 수 없음';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -62,6 +62,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const loadSeq = useRef(0);
   const mounted = useRef(true);
   const [modalError, setModalError] = useState<string | null>(null);
+  // 환불 저장 후 결과 안내: 예산 반영 여부를 숨기지 않는다.
+  const [refundNotice, setRefundNotice] = useState<{ type: 'success' | 'warning'; text: string } | null>(null);
   // StrictMode runs effect cleanup and then the effect again; re-arm the flag on every run.
   useEffect(() => {
     mounted.current = true;
@@ -212,8 +214,17 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       const body = amount === undefined
         ? { occurred_on: refundDate, expected_remaining: remaining }
         : { occurred_on: refundDate, amount, expected_remaining: remaining };
-      const ok = await runWrite('취소/환불', () => reverseTransaction(refundTarget.id, body), true);
-      if (ok && mounted.current) setRefundTarget(null);
+      setRefundNotice(null);
+      const saved: { row?: ApiTransaction } = {};
+      const ok = await runWrite('취소/환불', async () => { saved.row = await reverseTransaction(refundTarget.id, body); }, true);
+      if (ok && mounted.current) {
+        setRefundTarget(null);
+        if (saved.row?.budget_applied === false) {
+          setRefundNotice({ type: 'warning', text: `환불 기록은 저장되었습니다. ${saved.row?.budget_note ?? '예산에는 반영되지 않았습니다.'}` });
+        } else if (saved.row?.budget_applied === true) {
+          setRefundNotice({ type: 'success', text: '환불 기록이 저장되었습니다. 환불일 기간의 예산에 반영되었습니다 (원래 기간의 예산·마감은 그대로입니다).' });
+        }
+      }
     } finally { submittingRef.current = false; if (mounted.current) setSubmitting(false); }
   }
 
@@ -261,7 +272,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
           <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
           {record.original_id === null && (record.refunded_amount ?? 0) > 0 && (
-            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>순액 {fmt(record.net_amount ?? 0)}</Text>
+            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>전체 환불 반영 후 {fmt(record.net_amount ?? 0)}</Text>
           )}
         </span>
       ),
@@ -360,6 +371,9 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       )}
       {actionError && (
         <Alert type="warning" showIcon closable style={{ marginBottom: 12 }} message={actionError} onClose={() => setActionError(null)} />
+      )}
+      {refundNotice && (
+        <Alert type={refundNotice.type} showIcon closable style={{ marginBottom: 12 }} message={refundNotice.text} onClose={() => setRefundNotice(null)} />
       )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>
@@ -489,11 +503,13 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         {refundTarget && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <Text type="secondary">이미 받은 환불을 장부에 기록하는 기능입니다. 실제 금융기관에 환불을 요청하지 않습니다.</Text>
+            <Text type="secondary">환불은 받은 날짜의 달·급여기간에서 차감됩니다. 원래 기간의 소비·예산은 바뀌지 않으며, 환불일이 이미 마감된 기간이거나 기간이 겹치면 저장되지 않습니다.</Text>
             {modalError && <Alert type="error" showIcon message={modalError} />}
             <div>
               <div>원금: {fmt(refundTarget.amount)} · 계좌: {accountMap.get(refundTarget.ledger_entries[0]?.account_id) ?? '-'}</div>
               <div>누적 환불: {fmt(refundTarget.refunded_amount ?? 0)}</div>
               <div>남은 환불 가능액: {fmt(remainingRefundable(refundTarget))}</div>
+              <div>전체 환불 반영 후 금액: {fmt(refundTarget.net_amount ?? remainingRefundable(refundTarget))}</div>
             </div>
             {(refundTarget.refund_count ?? 0) > 0 && (
               <div>

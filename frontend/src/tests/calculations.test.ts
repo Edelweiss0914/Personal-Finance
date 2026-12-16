@@ -14,6 +14,8 @@ import {
   isValidRange,
   totalIncome,
   unconfirmedCancelCount,
+  spendingBreakdown,
+  monthlySpendingBreakdown,
 } from '../logic/calculations';
 import type { Account, PurposeFund, Budget, Obligation, FinancialState, Transaction } from '../types/finance';
 
@@ -358,5 +360,79 @@ describe('M1-3 refund net aggregation', () => {
     expect(unconfirmedCancelCount([old, oldRev, elsewhere], from, to)).toBe(2);
     expect(unconfirmedCancelCount([old, oldRev, elsewhere])).toBe(3);
     expect(unconfirmedCancelCount([orig('9', '2026-12-12', 1, 1)], from, to)).toBe(0);
+  });
+});
+
+// ── M1-4: 환불은 받은 날의 기간에 음수로 반영한다 (서버 period_amount 형태, 합성 예시) ──────
+describe('M1-4 cross-period refund aggregation', () => {
+  const base = { category: '식비', categoryId: 1, accountId: 'a' } as const;
+  // 서버 규칙: 지출 원거래 = 원금(netAmount는 전체 환불 반영 후 순액), 환불 행 = -환불액
+  const orig = (id: string, date: string, amount: number, netAmount: number): Transaction =>
+    ({ ...base, id, date: new Date(date), type: 'expense', amount, netAmount, periodAmount: amount });
+  const refundRow = (id: string, date: string, amount: number): Transaction =>
+    ({ ...base, id, date: new Date(date), type: 'expense', amount, netAmount: 0, isRefundRow: true, periodAmount: -amount });
+  const range = (a: string, b: string): [Date, Date] => [new Date(a), new Date(b)];
+
+  it('different month and different pay period: original period stays 30,000 and only the refund period gets -10,000', () => {
+    const txs = [orig('1', '2026-11-20', 30_000, 20_000), refundRow('2', '2026-12-12', 10_000)];
+    expect(totalExpense(txs, ...range('2026-11-01', '2026-11-30'))).toBe(30_000);
+    expect(totalExpense(txs, ...range('2026-12-01', '2026-12-31'))).toBe(-10_000);
+    expect(totalExpense(txs, ...range('2026-11-10', '2026-12-09'))).toBe(30_000);
+    expect(totalExpense(txs, ...range('2026-12-10', '2027-01-09'))).toBe(-10_000);
+    expect(monthlyTotals(txs).map(m => [m.month, m.expense])).toEqual([['2026-11', 30_000], ['2026-12', -10_000]]);
+  });
+
+  it('same month / different pay period, and different month / same pay period, are independent axes', () => {
+    const a = [orig('1', '2026-12-03', 30_000, 20_000), refundRow('2', '2026-12-12', 10_000)];
+    expect(totalExpense(a, ...range('2026-12-01', '2026-12-31'))).toBe(20_000);
+    expect(totalExpense(a, ...range('2026-12-01', '2026-12-09'))).toBe(30_000);
+    expect(totalExpense(a, ...range('2026-12-10', '2026-12-31'))).toBe(-10_000);
+    const b = [orig('1', '2026-12-31', 30_000, 20_000), refundRow('2', '2027-01-01', 10_000)]; // 연도 변경
+    expect(totalExpense(b, ...range('2026-12-01', '2026-12-31'))).toBe(30_000);
+    expect(totalExpense(b, ...range('2027-01-01', '2027-01-31'))).toBe(-10_000);
+    expect(totalExpense(b, ...range('2026-12-10', '2027-01-09'))).toBe(20_000);
+    expect(totalExpense(b, ...range('2027-01-01', '2027-01-01'))).toBe(-10_000); // 첫날
+    expect(totalExpense(b, ...range('2026-12-31', '2026-12-31'))).toBe(30_000);  // 마지막 날
+  });
+
+  it('both same: nets out as before (20,000); refund inside range counts even with its original outside', () => {
+    const txs = [orig('1', '2026-12-11', 30_000, 20_000), refundRow('2', '2026-12-12', 10_000)];
+    expect(totalExpense(txs, ...range('2026-12-10', '2027-01-09'))).toBe(20_000);
+    expect(totalExpense([txs[1]], ...range('2026-12-10', '2027-01-09'))).toBe(-10_000);
+  });
+
+  it('category list keeps negatives with their sign; zero-sum categories are omitted', () => {
+    const txs = [
+      refundRow('2', '2026-12-12', 10_000),
+      { ...orig('3', '2026-12-13', 4_000, 4_000), category: '교통' },
+      { ...orig('4', '2026-12-13', 6_000, 0), category: '의류' },
+      { ...refundRow('5', '2026-12-14', 6_000), category: '의류' },
+    ];
+    const got = expenseByCategory(txs, ...range('2026-12-10', '2027-01-09'));
+    expect(got).toEqual(expect.arrayContaining([{ name: '식비', value: -10_000 }, { name: '교통', value: 4_000 }]));
+    expect(got.find(c => c.name === '의류')).toBeUndefined();
+    expect(got).toHaveLength(2);
+  });
+
+  it('breakdown separates actual spending, received refunds and net; negatives are not clamped to 0', () => {
+    const only = [refundRow('2', '2026-12-12', 10_000)];
+    expect(spendingBreakdown(only, ...range('2026-12-10', '2027-01-09'))).toEqual({ spent: 0, refunded: 10_000, net: -10_000, rows: 1 });
+    const zero = [orig('1', '2026-12-11', 10_000, 0), refundRow('2', '2026-12-12', 10_000)];
+    expect(spendingBreakdown(zero, ...range('2026-12-10', '2027-01-09'))).toEqual({ spent: 10_000, refunded: 10_000, net: 0, rows: 2 });
+    expect(spendingBreakdown([], ...range('2026-12-10', '2027-01-09'))).toEqual({ spent: 0, refunded: 0, net: 0, rows: 0 });
+    expect(monthlySpendingBreakdown(only)).toEqual([{ month: '2026-12', spent: 0, refunded: 10_000, net: -10_000 }]);
+  });
+
+  it("today's spending keeps the existing rule: another day's refund received today is NOT subtracted", () => {
+    const txs = [orig('1', '2026-12-10', 30_000, 20_000), refundRow('2', '2026-12-14', 10_000), orig('3', '2026-12-14', 5_000, 5_000)];
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(5_000);
+    expect(todayExpense([refundRow('2', '2026-12-14', 10_000)], new Date('2026-12-14T12:00:00'))).toBe(0);
+  });
+
+  it('unlinked old cancellations and non-spending kinds still add 0', () => {
+    const old: Transaction = { ...orig('1', '2026-12-12', 30_000, 0), unconfirmedCancel: true, periodAmount: 0 };
+    const pay: Transaction = { ...orig('2', '2026-12-12', 9_000, 9_000), type: 'card_payment', periodAmount: 0 };
+    expect(totalExpense([old, pay], ...range('2026-12-10', '2027-01-09'))).toBe(0);
+    expect(spendingBreakdown([old, pay], ...range('2026-12-10', '2027-01-09')).rows).toBe(0);
   });
 });

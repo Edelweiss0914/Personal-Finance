@@ -39,9 +39,15 @@ export interface ApiTransaction {
   // 환불 요약 (서버가 연결된 전체 환불 행으로 계산). amount는 원금이며 바뀌지 않는다.
   refunded_amount?: number;
   remaining_refundable?: number;
+  /** 전체 환불 반영 후 순액. 월·급여기간 집계에는 쓰지 않는다. */
   net_amount?: number;
+  /** 월·급여기간 집계에 더하는 부호 있는 금액(이 행의 날짜 기준): 지출 원거래=원금, 지출 환불 행=-환불액. */
+  period_amount?: number;
   refund_count?: number;
   unconfirmed_cancel?: boolean;
+  /** 환불 저장 응답에서만: true=환불일 기간 예산에 음수 사용으로 반영, false=예산 미반영(사유는 budget_note). */
+  budget_applied?: boolean | null;
+  budget_note?: string | null;
 }
 
 export interface ApiBudgetAllocation {

@@ -123,16 +123,86 @@ export function totalIncome(
 ): number {
   return transactions
     .filter(t => t.type === 'income' && t.date >= from && t.date <= to)
-    .reduce((sum, t) => sum + countedAmount(t), 0);
+    .reduce((sum, t) => sum + periodAmount(t), 0);
 }
 
 /**
- * Amount a row contributes to confirmed totals: the server net (principal minus linked refunds).
- * Refund rows and unlinked old cancellations contribute 0 (the latter are reported as unconfirmed).
+ * Amount a row contributes to confirmed totals of ITS OWN date: the original's overall net
+ * (principal minus ALL linked refunds). Used only where the net-on-original-date rule applies
+ * ("오늘 소비"). Refund rows and unlinked old cancellations contribute 0.
+ * Month / pay-period totals use periodAmount() instead.
  */
 export function countedAmount(t: Transaction): number {
   if (t.isRefundRow || t.unconfirmedCancel) return 0;
   return t.netAmount ?? t.amount;
+}
+
+/**
+ * Signed amount a row adds to a calendar-month / pay-period total on its own date.
+ * The server's period_amount wins (expense original = principal, linked expense refund = negative
+ * refund on the refund date). Rows without it (older data) fall back to the overall net on the
+ * original date, with refund rows at 0. Unlinked old cancellations are always 0 (reported separately).
+ */
+export function periodAmount(t: Transaction): number {
+  if (t.unconfirmedCancel) return 0;
+  if (t.periodAmount !== undefined) return t.periodAmount;
+  if (t.isRefundRow) return 0;
+  return t.netAmount ?? t.amount;
+}
+
+/** Expense rows that take part in month / pay-period totals: originals AND linked refund rows. */
+function isPeriodSpending(t: Transaction): boolean {
+  return t.type === 'expense' && !t.unconfirmedCancel;
+}
+
+export interface SpendingBreakdown {
+  /** 실제 지출 (양수 기여 합계) */
+  spent: number;
+  /** 받은 환불 (음수 기여의 절댓값 합계) */
+  refunded: number;
+  /** 순소비 = spent - refunded. 마이너스를 0으로 자르지 않는다. */
+  net: number;
+  /** 0이 아닌 기여가 있는 지출 행 수 (0이면 "지출 내역 없음") */
+  rows: number;
+}
+
+/** Actual spending, received refunds and net inside a date range, kept separate. */
+export function spendingBreakdown(
+  transactions: FinancialState['transactions'],
+  from: Date,
+  to: Date
+): SpendingBreakdown {
+  const out: SpendingBreakdown = { spent: 0, refunded: 0, net: 0, rows: 0 };
+  if (!isValidRange(from, to)) return out;
+  for (const t of transactions) {
+    if (!isValidDate(t.date) || !isPeriodSpending(t) || t.date < from || t.date > to) continue;
+    const v = periodAmount(t);
+    if (v === 0) continue;
+    out.rows += 1;
+    if (v > 0) out.spent += v; else out.refunded += -v;
+    out.net += v;
+  }
+  return out;
+}
+
+/** Same breakdown per calendar month (key 'YYYY-MM', ascending), UTC month like monthlyTotals. */
+export function monthlySpendingBreakdown(
+  transactions: FinancialState['transactions']
+): { month: string; spent: number; refunded: number; net: number }[] {
+  const map = new Map<string, { spent: number; refunded: number; net: number }>();
+  for (const t of transactions) {
+    if (!isValidDate(t.date) || !isPeriodSpending(t)) continue;
+    const v = periodAmount(t);
+    if (v === 0) continue;
+    const month = t.date.toISOString().slice(0, 7);
+    const e = map.get(month) ?? { spent: 0, refunded: 0, net: 0 };
+    if (v > 0) e.spent += v; else e.refunded += -v;
+    e.net += v;
+    map.set(month, e);
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([month, v]) => ({ month, ...v }));
 }
 
 /**
@@ -179,7 +249,8 @@ export function countInvalidDates(transactions: FinancialState['transactions']):
 }
 
 /**
- * Total expense from transactions in a date range (excludes internal_transfer and card_payment).
+ * Net spending in a date range (excludes internal_transfer and card_payment): original principal on
+ * its own date plus linked refunds as negatives on the REFUND date. May be below 0.
  */
 export function totalExpense(
   transactions: FinancialState['transactions'],
@@ -187,13 +258,13 @@ export function totalExpense(
   to: Date
 ): number {
   return transactions
-    .filter(t => isSpending(t) && t.date >= from && t.date <= to)
-    .reduce((sum, t) => sum + countedAmount(t), 0);
+    .filter(t => isPeriodSpending(t) && t.date >= from && t.date <= to)
+    .reduce((sum, t) => sum + periodAmount(t), 0);
 }
 
 /**
- * Spending per category inside a date range. Uncategorised rows use '미분류'.
- * Zero-sum categories are omitted.
+ * Net spending per category inside a date range. Uncategorised rows use '미분류'.
+ * Zero-sum categories are omitted; negative categories (refunds only) keep their sign.
  */
 export function expenseByCategory(
   transactions: FinancialState['transactions'],
@@ -206,12 +277,12 @@ export function expenseByCategory(
   const map = new Map<string, number>();
   for (const t of transactions) {
     if (!isValidDate(t.date)) continue;
-    if (!isSpending(t) || t.date < from || t.date > to) continue;
+    if (!isPeriodSpending(t) || t.date < from || t.date > to) continue;
     const name = t.category || '미분류';
-    map.set(name, (map.get(name) ?? 0) + countedAmount(t));
+    map.set(name, (map.get(name) ?? 0) + periodAmount(t));
   }
   return Array.from(map.entries())
-    .filter(([, v]) => v > 0)
+    .filter(([, v]) => v !== 0)
     .map(([name, value]) => ({ name, value }));
 }
 
@@ -228,8 +299,8 @@ export function monthlyTotals(
     if (!isValidDate(t.date)) continue;
     const month = t.date.toISOString().slice(0, 7);
     const entry = map.get(month) ?? { income: 0, expense: 0 };
-    if (t.type === 'income') entry.income += countedAmount(t);
-    else if (isSpending(t)) entry.expense += countedAmount(t);
+    if (t.type === 'income') entry.income += periodAmount(t);
+    else if (isPeriodSpending(t)) entry.expense += periodAmount(t);
     map.set(month, entry);
   }
   return Array.from(map.entries())
@@ -238,7 +309,9 @@ export function monthlyTotals(
 }
 
 /**
- * Today's expenses (expense type only).
+ * Today's expenses (expense type only). Kept on its own rule on purpose: today's ORIGINAL
+ * spending at its overall net. A refund received today for an earlier day's purchase is NOT
+ * subtracted here (that would be a different, separately approved "오늘 순소비").
  */
 export function todayExpense(
   transactions: FinancialState['transactions'],
@@ -248,5 +321,7 @@ export function todayExpense(
   start.setHours(0, 0, 0, 0);
   const end = new Date(referenceDate);
   end.setHours(23, 59, 59, 999);
-  return totalExpense(transactions, start, end);
+  return transactions
+    .filter(t => isSpending(t) && t.date >= start && t.date <= end)
+    .reduce((sum, t) => sum + countedAmount(t), 0);
 }

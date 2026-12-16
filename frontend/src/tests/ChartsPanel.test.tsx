@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
 import { ChartsPanel } from '../components/ChartsPanel';
+import { Dashboard } from '../components/Dashboard';
 import type { FinancialState } from '../types/finance';
 import type { ApiBudgetPeriod } from '../api/types';
 
@@ -65,5 +66,94 @@ describe('ChartsPanel invalid period', () => {
   it('valid period with no spending keeps the plain empty message', () => {
     render(<ChartsPanel state={state('2025-01-01')} currentPeriod={period('2026-12-10', '2027-01-09')} />);
     expect(screen.getByText(/인식된 지출 0원/)).toBeTruthy();
+  });
+});
+
+describe('ChartsPanel cross-period refunds (M1-4)', () => {
+  const p = period('2026-12-10', '2027-01-09');
+  function withTx(tx: Record<string, unknown>[]): FinancialState {
+    return {
+      accounts: [], purposeFunds: [], budgets: [], obligations: [], referenceDate: new Date('2026-12-16'),
+      transactions: tx.map((t, i) => ({ id: String(i), type: 'expense', category: '식비', categoryId: 1, accountId: 'a', ...t })),
+    } as unknown as FinancialState;
+  }
+
+  it('a period with only a received refund shows a negative net, not "지출 내역 없음"', () => {
+    render(<ChartsPanel state={withTx([
+      { date: new Date('2026-12-12'), amount: 10_000, netAmount: 0, isRefundRow: true, periodAmount: -10_000 },
+    ])} currentPeriod={p} />);
+    expect(screen.queryByText(/인식된 지출 0원/)).toBeNull();
+    expect(screen.getByText(/실제 지출 0원 · 받은 환불 10,000원 · 순소비 -10,000원/)).toBeTruthy();
+    // 분류별 부호 있는 목록 / 월별 순소비
+    expect(screen.getByText('식비 -10,000원')).toBeTruthy();
+    expect(screen.getByText(/12월 순소비 -10,000원/)).toBeTruthy();
+  });
+
+  it('spending equal to refunds is a net 0 that shows both amounts, not an empty period', () => {
+    render(<ChartsPanel state={withTx([
+      { date: new Date('2026-12-11'), amount: 10_000, netAmount: 0, periodAmount: 10_000 },
+      { date: new Date('2026-12-12'), amount: 10_000, netAmount: 0, isRefundRow: true, periodAmount: -10_000 },
+    ])} currentPeriod={p} />);
+    expect(screen.queryByText(/인식된 지출 0원/)).toBeNull();
+    expect(screen.getByText(/실제 지출 10,000원 · 받은 환불 10,000원 · 순소비 0원/)).toBeTruthy();
+  });
+
+  it('a period with no transactions keeps the plain empty message; headings say net spending', () => {
+    render(<ChartsPanel state={withTx([])} currentPeriod={p} />);
+    expect(screen.getByText(/인식된 지출 0원/)).toBeTruthy();
+    expect(screen.getAllByText(/순소비/).length).toBeGreaterThan(0);
+  });
+
+  it('original month keeps its principal while the refund month goes negative', () => {
+    render(<ChartsPanel state={withTx([
+      { date: new Date('2026-11-20'), amount: 30_000, netAmount: 20_000, periodAmount: 30_000 },
+      { date: new Date('2026-12-12'), amount: 10_000, netAmount: 0, isRefundRow: true, periodAmount: -10_000 },
+    ])} currentPeriod={p} />);
+    expect(screen.getByText(/11월 순소비 30,000원/)).toBeTruthy();
+    expect(screen.getByText(/12월 순소비 -10,000원/)).toBeTruthy();
+  });
+});
+
+// Dashboard의 이번 기간 요약·예산 미반영 안내 (정상 컴포넌트 렌더 검증, 합성 예시)
+describe('Dashboard cross-period refunds (M1-4)', () => {
+  beforeAll(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: (q: string) => ({
+        matches: false, media: q, onchange: null,
+        addListener: () => {}, removeListener: () => {},
+        addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
+      }),
+    });
+  });
+  const p = period('2026-12-10', '2027-01-09');
+  function dash(tx: Record<string, unknown>[]): FinancialState {
+    return {
+      accounts: [], purposeFunds: [], obligations: [], referenceDate: new Date('2026-12-16T12:00:00'),
+      budgets: [{ id: 'b1', category: '교통', periodStart: new Date('2026-12-10'), periodEnd: new Date('2027-01-09'), targetAmount: 100_000, recognizedExpense: 0 }],
+      transactions: tx.map((t, i) => ({ id: String(i), type: 'expense', category: '식비', categoryId: 1, accountId: 'a', ...t })),
+    } as unknown as FinancialState;
+  }
+
+  it('shows a negative net spending with actual spending and received refunds, and says the budget was not touched', () => {
+    render(<Dashboard state={dash([
+      { date: new Date('2026-12-12'), amount: 10_000, netAmount: 0, isRefundRow: true, periodAmount: -10_000 },
+    ])} currentPeriod={p} onReload={() => {}} />);
+    expect(screen.getByText('-10,000원')).toBeTruthy();
+    expect(screen.getByText(/실제 지출 0원 · 받은 환불 10,000원/)).toBeTruthy();
+    expect(screen.getByText(/예산에는 반영되지 않은 환불 1건/)).toBeTruthy();
+  });
+
+  it("today's spending stays on its own rule: a refund received today for an earlier purchase is not subtracted", () => {
+    render(<Dashboard state={dash([
+      { date: new Date('2026-12-11'), amount: 30_000, netAmount: 20_000, periodAmount: 30_000 },
+      { date: new Date('2026-12-16'), amount: 10_000, netAmount: 0, isRefundRow: true, periodAmount: -10_000 },
+      { date: new Date('2026-12-16'), amount: 5_000, netAmount: 5_000, periodAmount: 5_000 },
+    ])} currentPeriod={p} onReload={() => {}} />);
+    // 이번 기간 순소비 = 30,000 - 10,000 + 5,000 = 25,000, 오늘 소비 = 5,000
+    expect(screen.getByText('25,000원')).toBeTruthy();
+    const todayRow = screen.getByText(/오늘 소비/).closest('tr') as HTMLElement;
+    expect(todayRow.textContent).toContain('5,000원');
+    expect(todayRow.textContent).not.toContain('-');
   });
 });

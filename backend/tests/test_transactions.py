@@ -419,8 +419,10 @@ async def test_M13_1_full_cancel_cash_restores_balance_and_zeroes_spending(clien
     assert orig["refunded_amount"] == 30_000 and orig["remaining_refundable"] == 0 and orig["net_amount"] == 0
     # 예산: 해당 사용액만 0, 다른 사용액은 그대로
     assert await _recognized(client, p["id"]) == 5_000
+    # M1-4: 원거래 사용 행은 보존하고 환불 행에 연결된 음수 사용이 생긴다 (순사용액은 종전과 동일)
     movs = await _usage_movements(client, p["id"])
-    assert [m["transaction_id"] for m in movs] == [other_id]
+    assert sorted((m["transaction_id"], m["amount"]) for m in movs) == sorted(
+        [(tx_id, 30_000), (other_id, 5_000), (row["id"], -30_000)])
     # 기간 요약: 환불 행이 양수 소비나 수입으로 더해지지 않는다
     summ = await _dash_period(client)
     assert summ["total_expense"] == 5_000 and summ["total_income"] == 0
@@ -555,38 +557,35 @@ async def test_M13_4_invalid_requests_leave_nothing_saved(client, db_session):
     assert ok.status_code == 201
 
 
-async def test_M13_4_cross_month_cross_period_closed_ambiguous_rejected(client, db_session):
-    from app.models.budget import BudgetPeriod, BudgetPeriodStatus
-    from datetime import datetime, timezone
+async def test_M13_4_cross_month_and_cross_period_now_allowed_but_closed_and_overlap_rejected(client, db_session, frozen_today):
+    # M1-4: 이전에 일괄 거절하던 교차 달·교차 급여기간은 정상 허용, 마감·겹침·진행 중 아님은 별도 거절 조건
     cat_id = await _seed_category(db_session)
     cash = await _create_account(client, "체크", "checking", 100_000)
 
-    # 월만 다름 (기간 없음): 11/30 지출 → 12/01 환불
+    # 월만 다름 (기간 없음): 11/30 지출 → 12/01 환불 — 허용, 예산 사용은 만들지 않음
     t1 = await _spend(client, cash, 3_000, day="2026-11-30")
-    snap = await _snapshot(client, cash)
     r = await _refund(client, t1, occurred_on="2026-12-01", amount=1_000, expected_remaining=3_000)
-    assert r.status_code == 409 and "월" in r.json()["detail"], r.text
-    assert await _snapshot(client, cash) == snap
-    # 같은 달·기간 없음은 허용 (예산 사용은 만들지 않음)
+    assert r.status_code == 201, r.text
+    assert r.json()["budget_applied"] is False and r.json()["occurred_on"] == "2026-12-01"
+    # 같은 달·기간 없음도 기존대로 허용
     t2 = await _spend(client, cash, 3_000, day="2026-11-10")
     assert (await _refund(client, t2, occurred_on="2026-11-12", amount=1_000, expected_remaining=3_000)).status_code == 201
 
-    # 마감된 기간
+    # 환불일 자체가 마감된 기간: 사유 안내 후 저장하지 않음
     pc = await _make_budget(client, cat_id, start="2026-10-01", end="2026-10-31")
     t3 = await _spend(client, cash, 3_000, cat_id, day="2026-10-05")
     snap = await _snapshot(client, cash)
     r = await _refund(client, t3, occurred_on="2026-10-06", amount=1_000, expected_remaining=3_000)
-    assert r.status_code == 409 and "기간" in r.json()["detail"], r.text
+    assert r.status_code == 409 and "마감" in r.json()["detail"], r.text
     assert await _snapshot(client, cash) == snap and await _recognized(client, pc["id"]) == 3_000
 
-    # 급여주기만 다름 (같은 달): 기간 A 12/01~12/04, 기간 B 12/05~12/31
-    await _make_budget(client, cat_id, start="2026-12-01", end="2026-12-04")
+    # 급여주기만 다름 (같은 달): 원지출만 마감, 환불일이 유일한 열린 기간이면 허용
+    pa = await _make_budget(client, cat_id, start="2026-12-01", end="2026-12-04")
     pb = await _make_budget(client, cat_id, start="2026-12-05", end="2026-12-31")
     t4 = await _spend(client, cash, 6_000, cat_id, day="2026-12-03")
-    snap = await _snapshot(client, cash)
     r = await _refund(client, t4, occurred_on="2026-12-06", amount=1_000, expected_remaining=6_000)
-    assert r.status_code == 409 and "기간" in r.json()["detail"], r.text
-    assert await _snapshot(client, cash) == snap
+    assert r.status_code == 201, r.text
+    assert await _recognized(client, pa["id"]) == 6_000 and await _recognized(client, pb["id"]) == -1_000
 
     # 겹쳐 모호한 기간
     await _make_budget(client, cat_id, start="2026-12-20", end="2026-12-28")
@@ -700,7 +699,7 @@ async def test_M13_atomic_rollback_on_failure(client, db_session, monkeypatch):
     async def boom(*a, **k):
         raise RuntimeError("synthetic failure")
 
-    monkeypatch.setattr(svc, "_reduce_budget_usage", boom)
+    monkeypatch.setattr(svc, "_apply_refund_budget", boom)
     with pytest.raises(RuntimeError):
         await _refund(client, tx_id, amount=10_000, expected_remaining=30_000)
     monkeypatch.undo()
@@ -708,3 +707,302 @@ async def test_M13_atomic_rollback_on_failure(client, db_session, monkeypatch):
     assert await _recognized(client, p["id"]) == 30_000
     assert (await _tx(client, tx_id))["status"] == "normal"
     assert (await client.get(f"/api/v1/transactions/{tx_id}/refunds")).json() == []
+
+
+# ── M1-4: 교차 달·교차 급여기간 환불 (날짜 고정 2026-12-16, 금액·계좌는 모두 합성 예시) ─────────
+
+@pytest.fixture
+def frozen_today(monkeypatch):
+    """예산 기간 상태(진행 중/마감)와 대시보드 기준일을 2026-12-16으로 고정한다."""
+    from app.services import budget_service, dashboard_service
+
+    class FakeDate(date):
+        @classmethod
+        def today(cls):
+            return date(2026, 12, 16)
+
+    monkeypatch.setattr(budget_service, "date", FakeDate)
+    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+
+
+async def _period(client, period_id: int) -> dict:
+    r = await client.get(f"/api/v1/budget-periods/{period_id}")
+    assert r.status_code == 200
+    return r.json()
+
+
+async def _usage(client, period_id: int) -> list[tuple[int | None, int]]:
+    return sorted((m["transaction_id"], m["amount"]) for m in await _usage_movements(client, period_id))
+
+
+async def _nets(db_session, start: str, end: str) -> tuple[int, int, int]:
+    from app.services.transaction_service import net_totals
+    return await net_totals(db_session, date.fromisoformat(start), date.fromisoformat(end))
+
+
+async def _two_periods(client, cat_id: int):
+    p1 = await _make_budget(client, cat_id, 100_000, start="2026-11-10", end="2026-12-09")  # 날짜상 종료 = 마감
+    p2 = await _make_budget(client, cat_id, 100_000, start="2026-12-10", end="2027-01-09")  # 진행 중
+    return p1, p2
+
+
+# 인수 1: 마감된 원기간의 지출을 열린 기간에 부분환불 — 원기간·이월은 그대로, 환불 기간만 차감
+async def test_M14_1_closed_original_period_untouched_refund_in_open_period(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    card = await _create_account(client, "카드채무", "card", 0)
+    p1, p2 = await _two_periods(client, cat_id)
+    orig = await _spend(client, card, 30_000, cat_id, day="2026-11-20")
+    other = await _spend(client, cash, 5_000, cat_id, day="2026-12-11")
+    assert await _usage(client, p1["id"]) == [(orig, 30_000)]
+    p1_before = await _period(client, p1["id"])
+
+    r = await _refund(client, orig, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)
+    assert r.status_code == 201, r.text
+    row = r.json()
+    assert row["original_id"] == orig and row["amount"] == 10_000 and row["occurred_on"] == "2026-12-12"
+    assert [e["signed_amount"] for e in row["ledger_entries"]] == [10_000]
+    assert row["budget_applied"] is True and row["budget_note"] is None
+
+    # 원기간: 소비·예산 사용·상태·이월 모두 저장 전과 같다
+    assert await _period(client, p1["id"]) == p1_before
+    assert await _usage(client, p1["id"]) == [(orig, 30_000)]
+    # 환불 기간: 원 분류 배정에 환불 행과 연결된 음수 사용 1건
+    assert await _usage(client, p2["id"]) == sorted([(other, 5_000), (row["id"], -10_000)])
+    assert await _recognized(client, p2["id"]) == -5_000
+    # 원장: 원래 카드 채무만 줄고 현금은 그대로
+    assert await _balance(client, card) == -20_000
+    assert await _balance(client, cash) == 95_000
+    o = await _tx(client, orig)
+    assert (o["status"], o["amount"], o["refunded_amount"], o["remaining_refundable"], o["net_amount"]) == \
+        ("partial_refund", 30_000, 10_000, 20_000, 20_000)
+    assert [e["signed_amount"] for e in o["ledger_entries"]] == [-30_000]
+    assert o["period_amount"] == 30_000 and (await _tx(client, row["id"]))["period_amount"] == -10_000
+    hist = (await client.get(f"/api/v1/transactions/{orig}/refunds")).json()
+    assert [(h["id"], h["amount"], h["occurred_on"]) for h in hist] == [(row["id"], 10_000, "2026-12-12")]
+    # 환불은 새 수입이 아니다
+    assert await _nets(db_session, "2026-12-01", "2026-12-31") == (0, 5_000 - 10_000, 0)
+
+
+# 인수 2: 달력월/급여기간 독립 축
+async def test_M14_2a_same_month_different_period(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    await _make_budget(client, cat_id, 100_000, start="2026-12-01", end="2026-12-09")
+    await _make_budget(client, cat_id, 100_000, start="2026-12-10", end="2026-12-31")
+    orig = await _spend(client, cash, 30_000, cat_id, day="2026-12-03")
+    assert (await _refund(client, orig, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)).status_code == 201
+    assert (await _nets(db_session, "2026-12-01", "2026-12-31"))[1] == 20_000       # 달: 상계
+    assert (await _nets(db_session, "2026-12-01", "2026-12-09"))[1] == 30_000       # 지난 급여기간
+    assert (await _nets(db_session, "2026-12-10", "2026-12-31"))[1] == -10_000      # 환불 급여기간
+    assert (await _dash_period(client))["total_expense"] == -10_000
+
+
+async def test_M14_2b_different_month_same_period_and_year_change(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    p = await _make_budget(client, cat_id, 100_000, start="2026-12-10", end="2027-01-09")
+    orig = await _spend(client, cash, 30_000, cat_id, day="2026-12-31")
+    r = await _refund(client, orig, occurred_on="2027-01-01", amount=10_000, expected_remaining=30_000)
+    assert r.status_code == 201, r.text
+    assert r.json()["budget_applied"] is True
+    assert (await _nets(db_session, "2026-12-01", "2026-12-31"))[1] == 30_000
+    assert (await _nets(db_session, "2027-01-01", "2027-01-31"))[1] == -10_000
+    assert (await _nets(db_session, "2026-12-10", "2027-01-09"))[1] == 20_000       # 같은 급여기간: 상계
+    # 첫날·마지막 날 경계
+    assert (await _nets(db_session, "2026-12-31", "2026-12-31"))[1] == 30_000
+    assert (await _nets(db_session, "2027-01-01", "2027-01-01"))[1] == -10_000
+    assert (await _dash_period(client))["total_expense"] == 20_000
+    assert await _recognized(client, p["id"]) == 20_000  # 같은 기간 순사용액은 종전과 같다
+    assert await _usage(client, p["id"]) == sorted([(orig, 30_000), (r.json()["id"], -10_000)])
+
+
+async def test_M14_2c_both_differ_and_2d_both_same(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 200_000)
+    await _two_periods(client, cat_id)
+    diff = await _spend(client, cash, 30_000, cat_id, day="2026-11-20")
+    assert (await _refund(client, diff, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)).status_code == 201
+    assert (await _nets(db_session, "2026-11-01", "2026-11-30"))[1] == 30_000       # 달
+    assert (await _nets(db_session, "2026-12-01", "2026-12-31"))[1] == -10_000
+    assert (await _nets(db_session, "2026-11-10", "2026-12-09"))[1] == 30_000       # 급여기간
+    assert (await _nets(db_session, "2026-12-10", "2027-01-09"))[1] == -10_000
+    # 둘 다 같음
+    same = await _spend(client, cash, 20_000, cat_id, day="2026-12-11")
+    assert (await _refund(client, same, occurred_on="2026-12-12", amount=5_000, expected_remaining=20_000)).status_code == 201
+    assert (await _nets(db_session, "2026-12-10", "2027-01-09"))[1] == -10_000 + 15_000
+    # 원거래가 조회 범위 밖이어도 범위 안 환불은 포함, 서버 목록 페이지가 갈라져도 같다
+    pages = []
+    for offset in range(0, 6, 2):
+        pages += (await client.get("/api/v1/transactions", params={"limit": 2, "offset": offset})).json()
+    assert sum(t["period_amount"] for t in pages if t["kind"] == "expense" and "2026-12-01" <= t["occurred_on"] <= "2026-12-31") == 5_000
+
+
+# 인수 3: 환불만 있는 기간 / 순액 0 / 거래 없음 구분, 예산 없음·분류 없음·배정 없음 처리
+async def test_M14_3_refund_only_zero_and_unbudgeted(client, db_session, frozen_today):
+    from app.models.category import Category
+    cat_id = await _seed_category(db_session)
+    other = Category(name="기타", kind="expense")
+    db_session.add(other)
+    await db_session.commit()
+    await db_session.refresh(other)
+    other_id = other.id
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    p1 = await _make_budget(client, cat_id, 100_000, start="2026-11-10", end="2026-12-09")
+    orig = await _spend(client, cash, 30_000, cat_id, day="2026-11-20")
+    p1_before = await _period(client, p1["id"])
+
+    # 환불일에 예산 기간이 없다: 원장·이력·소비는 정상 저장, 예산에는 미반영 안내
+    r = await _refund(client, orig, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)
+    assert r.status_code == 201, r.text
+    assert r.json()["budget_applied"] is False and "예산" in r.json()["budget_note"] and "반영" in r.json()["budget_note"]
+    assert await _balance(client, cash) == 100_000 - 30_000 + 10_000
+    assert await _period(client, p1["id"]) == p1_before
+    assert (await _nets(db_session, "2026-12-01", "2026-12-31"))[1] == -10_000       # 환불만 있는 달 = 마이너스 그대로
+    assert (await _nets(db_session, "2027-03-01", "2027-03-31")) == (0, 0, 0)       # 거래 없는 달
+
+    # 기간은 있으나 원 분류 배정이 없다: 임의 분류·소급 연결 없이 미반영
+    p2 = await _make_budget(client, other_id, 50_000, start="2026-12-10", end="2027-01-09")
+    r = await _refund(client, orig, occurred_on="2026-12-13", amount=5_000, expected_remaining=20_000)
+    assert r.status_code == 201 and r.json()["budget_applied"] is False
+    assert await _usage(client, p2["id"]) == []
+    assert (await _nets(db_session, "2026-12-01", "2026-12-31"))[1] == -15_000
+
+    # 분류 없는 지출의 환불도 임의 배정하지 않는다
+    nocat = await _spend(client, cash, 8_000, day="2026-11-21")
+    r = await _refund(client, nocat, occurred_on="2026-12-14", amount=1_000, expected_remaining=8_000)
+    assert r.status_code == 201 and r.json()["budget_applied"] is False
+    assert await _usage(client, p2["id"]) == []
+
+    # 같은 날 실제 지출과 환불이 같아 순액만 0원
+    await _spend(client, cash, 16_000, day="2026-12-20")
+    assert (await _nets(db_session, "2026-12-20", "2026-12-20"))[1] == 16_000
+    assert (await _nets(db_session, "2026-12-14", "2026-12-14"))[1] == -1_000
+
+
+# 인수 3: 거절 조건 (겹침 / 환불일 자체가 마감 / 진행 중 아님 / 중복 배정) — 아무것도 저장하지 않는다
+async def test_M14_3_rejections_save_nothing(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    p1, p2 = await _two_periods(client, cat_id)
+    closed_orig = await _spend(client, cash, 9_000, cat_id, day="2026-11-12")
+    orig = await _spend(client, cash, 30_000, cat_id, day="2026-11-20")
+    snap = await _snapshot(client, cash)
+    p1_before, p2_before = await _period(client, p1["id"]), await _period(client, p2["id"])
+
+    # 환불일 자체가 마감된 과거 기간
+    r = await _refund(client, closed_orig, occurred_on="2026-11-25", amount=1_000, expected_remaining=9_000)
+    assert r.status_code == 409 and "마감" in r.json()["detail"], r.text
+    # 아직 시작하지 않은 기간
+    pending = await _make_budget(client, cat_id, 1_000, start="2027-02-01", end="2027-02-28")
+    r = await _refund(client, orig, occurred_on="2027-02-05", amount=1_000, expected_remaining=30_000)
+    assert r.status_code == 409 and "진행" in r.json()["detail"], r.text
+    # 겹친 기간
+    await _make_budget(client, cat_id, 1_000, start="2026-12-20", end="2026-12-28")
+    r = await _refund(client, orig, occurred_on="2026-12-22", amount=1_000, expected_remaining=30_000)
+    assert r.status_code == 409 and "겹" in r.json()["detail"], r.text
+    assert await _snapshot(client, cash) == snap
+    assert await _period(client, p1["id"]) == p1_before and await _period(client, p2["id"]) == p2_before
+    assert await _usage(client, pending["id"]) == []
+
+    # 환불 기간에 같은 분류 배정이 중복 (과거 자료 상태)
+    from app.models.budget import BudgetAllocation
+    await _drop_unique_allocation_constraint(db_session)
+    db_session.add(BudgetAllocation(period_id=p2["id"], category_id=cat_id, allocated=5_000,
+                                    carry_in=0, protection_policy="spendable"))
+    await db_session.commit()
+    p2_before = await _period(client, p2["id"])
+    r = await _refund(client, orig, occurred_on="2026-12-12", amount=1_000, expected_remaining=30_000)
+    assert r.status_code == 409, r.text
+    assert await _snapshot(client, cash) == snap
+    assert await _period(client, p2["id"]) == p2_before
+    assert (await client.get(f"/api/v1/transactions/{orig}/refunds")).json() == []
+
+
+# 인수 4: M1-3 옛 부분환불(원거래 사용액이 이미 줄어 있음)에 다른 기간 추가환불 — 이중 차감 없음
+async def test_M14_4_legacy_partial_then_cross_period_no_double_deduction(client, db_session, frozen_today):
+    from sqlalchemy import text
+    from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
+    from datetime import datetime, timezone
+    cat_id = await _seed_category(db_session)
+    card = await _create_account(client, "카드채무", "card", 0)
+    p1, p2 = await _two_periods(client, cat_id)
+    orig = await _spend(client, card, 30_000, cat_id, day="2026-11-20")
+    # M1-3 방식으로 남은 상태 재현: 연결 환불 10,000 + 원거래 사용액 30,000 → 20,000, 환불 행에는 사용 행 없음
+    legacy = Transaction(kind=TransactionKind.expense, amount=10_000, occurred_on=date(2026, 11, 25),
+                         category_id=cat_id, memo="옛 부분환불", status=TransactionStatus.cancelled,
+                         original_id=orig, created_at=datetime.now(timezone.utc))
+    db_session.add(legacy)
+    await db_session.flush()
+    db_session.add(LedgerEntry(transaction_id=legacy.id, account_id=card, signed_amount=10_000))
+    await db_session.execute(text("UPDATE transactions SET status='partial_refund' WHERE id=:i"), {"i": orig})
+    await db_session.execute(text("UPDATE budget_movements SET amount=20000 WHERE transaction_id=:i"), {"i": orig})
+    await db_session.commit()
+    assert await _balance(client, card) == -20_000
+    assert await _recognized(client, p1["id"]) == 20_000
+    p1_before = await _period(client, p1["id"])
+
+    r = await _refund(client, orig, occurred_on="2026-12-12", amount=5_000, expected_remaining=20_000)
+    assert r.status_code == 201, r.text
+    assert await _period(client, p1["id"]) == p1_before            # 옛 환불을 다시 빼거나 되돌리지 않는다
+    assert await _recognized(client, p1["id"]) == 20_000
+    assert await _recognized(client, p2["id"]) == -5_000
+    assert await _recognized(client, p1["id"]) + await _recognized(client, p2["id"]) == 30_000 - 10_000 - 5_000
+    o = await _tx(client, orig)
+    assert (o["refunded_amount"], o["remaining_refundable"], o["status"]) == (15_000, 15_000, "partial_refund")
+
+    snap = await _snapshot(client, card)
+    assert (await _refund(client, orig, occurred_on="2026-12-12", amount=5_000, expected_remaining=20_000)).status_code == 409  # 순차 재전송
+    assert (await _refund(client, orig, occurred_on="2026-12-12", amount=15_001, expected_remaining=15_000)).status_code == 422  # 초과
+    assert await _snapshot(client, card) == snap
+    last = await _refund(client, orig, occurred_on="2026-12-13", expected_remaining=15_000)  # 남은 전액
+    assert last.status_code == 201 and last.json()["amount"] == 15_000
+    assert (await _tx(client, orig))["status"] == "cancelled"
+    assert await _balance(client, card) == 0
+    assert await _recognized(client, p2["id"]) == -20_000
+    for rid in (r.json()["id"], last.json()["id"]):  # 환불 행 재취소·단독 편집/삭제 차단
+        assert (await _refund(client, rid)).status_code == 409
+        assert (await client.patch(f"/api/v1/transactions/{rid}", json={"memo": "x"})).status_code == 409
+        assert (await client.delete(f"/api/v1/transactions/{rid}")).status_code == 409
+
+
+# 인수 4: 예산 기록을 쓴 직후 실패해도 원장·이력·상태·두 기간 예산이 모두 되돌아간다
+async def test_M14_4_rollback_after_budget_write_leaves_both_periods_unchanged(client, db_session, frozen_today, monkeypatch):
+    from app.services import transaction_service as svc
+    cat_id = await _seed_category(db_session)
+    card = await _create_account(client, "카드채무", "card", 0)
+    p1, p2 = await _two_periods(client, cat_id)
+    orig = await _spend(client, card, 30_000, cat_id, day="2026-11-20")
+    snap = await _snapshot(client, card)
+    before = (await _period(client, p1["id"]), await _period(client, p2["id"]))
+
+    real = svc._apply_refund_budget
+
+    async def write_then_fail(*a, **k):
+        await real(*a, **k)
+        raise RuntimeError("synthetic failure after budget write")
+
+    monkeypatch.setattr(svc, "_apply_refund_budget", write_then_fail)
+    with pytest.raises(RuntimeError):
+        await _refund(client, orig, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)
+    monkeypatch.undo()
+    assert await _snapshot(client, card) == snap
+    assert (await _period(client, p1["id"]), await _period(client, p2["id"])) == before
+    assert (await _tx(client, orig))["status"] == "normal"
+    assert (await client.get(f"/api/v1/transactions/{orig}/refunds")).json() == []
+    assert (await _refund(client, orig, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)).status_code == 201
+
+
+# 인수 5: 수입 취소는 기존 방식(원래 날짜에서 순액)을 유지하고, 환불이 수입으로 중복 반영되지 않는다
+async def test_M14_5_income_cancel_and_refund_not_double_counted(client, db_session, frozen_today):
+    cat_id = await _seed_category(db_session)
+    cash = await _create_account(client, "체크", "checking", 100_000)
+    await _two_periods(client, cat_id)
+    inc = (await client.post("/api/v1/transactions", json={
+        "kind": "income", "amount": 50_000, "occurred_on": "2026-11-25", "account_id": cash})).json()["id"]
+    assert (await _refund(client, inc, occurred_on="2026-12-12", expected_remaining=50_000)).status_code == 201
+    assert await _nets(db_session, "2026-11-01", "2026-12-31") == (0, 0, 0)
+    exp = await _spend(client, cash, 30_000, cat_id, day="2026-11-20")
+    assert (await _refund(client, exp, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)).status_code == 201
+    assert (await _nets(db_session, "2026-11-01", "2026-12-31"))[:2] == (0, 20_000)
+    assert (await _dash_period(client))["total_income"] == 0

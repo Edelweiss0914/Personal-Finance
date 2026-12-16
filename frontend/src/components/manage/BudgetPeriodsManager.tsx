@@ -203,7 +203,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   const allocColumns = [
     { title: '카테고리', dataIndex: 'category_id', key: 'category_id', render: (v: number) => categoryMap.get(v) ?? `#${v}` },
     { title: '예산', dataIndex: 'total_budget', key: 'total_budget', align: 'right' as const, render: (v: number) => fmt(v) },
-    { title: '소비', dataIndex: 'recognized_expense', key: 'recognized_expense', align: 'right' as const, render: (v: number) => fmt(v) },
+    { title: '순사용 (환불 반영)', dataIndex: 'recognized_expense', key: 'recognized_expense', align: 'right' as const, render: (v: number) => <Text style={{ color: v < 0 ? '#2563eb' : undefined }}>{v < 0 ? `-${fmt(-v)}` : fmt(v)}</Text> },
     {
       title: '남은 예산', dataIndex: 'remaining', key: 'remaining', align: 'right' as const,
       render: (v: number) => <Text style={{ color: v === 0 ? '#dc2626' : undefined }}>{fmt(v)}</Text>,

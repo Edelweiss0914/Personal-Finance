@@ -37,7 +37,8 @@ import {
   totalExpense,
   todayExpense,
   isSpending,
-  countedAmount,
+  periodAmount,
+  spendingBreakdown,
   unconfirmedCancelCount,
 } from '../logic/calculations';
 
@@ -51,6 +52,11 @@ interface Props {
 
 function fmt(n: number): string {
   return n.toLocaleString('ko-KR') + '원';
+}
+
+/** 마이너스(환불이 더 큼)를 0으로 자르지 않고 부호 그대로 보여준다. */
+function fmtSigned(n: number): string {
+  return (n < 0 ? '-' : '') + Math.abs(n).toLocaleString('ko-KR') + '원';
 }
 
 function fmtDate(d: Date): string {
@@ -87,6 +93,8 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     () => totalExpense(state.transactions, PERIOD_START, PERIOD_END),
     [state.transactions]
   );
+  // 실제 지출 / 받은 환불 / 순소비를 구분한다 (환불은 받은 날의 기간에서만 차감).
+  const breakdown = spendingBreakdown(state.transactions, PERIOD_START, PERIOD_END);
   const todayExp = useMemo(
     () => todayExpense(state.transactions, state.referenceDate),
     [state.transactions, state.referenceDate]
@@ -252,9 +260,19 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     checkItems.push({ key: `unk-pf-${f.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 목적자금: ${f.purpose}`, color: '#d97706' });
   });
   const budgetCategories = new Set(state.budgets.map(b => b.category));
-  state.transactions.filter(t => isSpending(t) && countedAmount(t) > 0 && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
-    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(countedAmount(t))} (${fmtDate(t.date)})`, color: '#d97706' });
+  state.transactions.filter(t => isSpending(t) && periodAmount(t) > 0 && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
+    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(periodAmount(t))} (${fmtDate(t.date)})`, color: '#d97706' });
   });
+  // 이 기간에 받은 환불 중 같은 분류의 예산 배정이 없는 것: 원장·소비에는 반영됐지만 예산에는 반영되지 않았다.
+  const unbudgetedRefunds = currentPeriod
+    ? state.transactions.filter(t => t.type === 'expense' && t.isRefundRow && !t.unconfirmedCancel && periodAmount(t) < 0
+        && (t.categoryId == null || !budgetCategories.has(t.category))
+        && t.date >= PERIOD_START && t.date <= PERIOD_END)
+    : [];
+  if (unbudgetedRefunds.length > 0) {
+    const sum = unbudgetedRefunds.reduce((acc, t) => acc + -periodAmount(t), 0);
+    checkItems.push({ key: 'refund-no-budget', icon: <Info size={14} strokeWidth={1.5} />, text: `예산에는 반영되지 않은 환불 ${unbudgetedRefunds.length}건 (${fmt(sum)}): 이 기간에 같은 분류의 예산 배정이 없어 원장·소비에는 반영됐지만 예산 사용액은 그대로입니다`, color: '#2563eb' });
+  }
   if (unconfirmedCount > 0) {
     checkItems.push({ key: 'unconfirmed-cancel', icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미연결 취소 내역 ${unconfirmedCount}건: 소비·수입 합계가 미확정입니다 (자동 정정하지 않음)`, color: '#d97706' });
   }
@@ -392,8 +410,15 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
             },
             {
               key: 'expense',
-              label: <span><ArrowUpRight size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />소비</span>,
-              value: <Text style={{ color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmt(expense)}</Text>,
+              label: <span><ArrowUpRight size={14} strokeWidth={1.5} color="currentColor" style={{ verticalAlign: 'middle', marginRight: 6 }} />순소비 (환불 반영)</span>,
+              value: (
+                <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+                  <Text style={{ color: expense < 0 ? '#2563eb' : '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmtSigned(expense)}</Text>
+                  {breakdown.refunded > 0 && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>{`실제 지출 ${fmt(breakdown.spent)} · 받은 환불 ${fmt(breakdown.refunded)}`}</Text>
+                  )}
+                </span>
+              ),
             },
             {
               key: 'today',
