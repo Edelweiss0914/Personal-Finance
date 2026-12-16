@@ -414,3 +414,56 @@ describe('TransactionsManager cross-period refunds (M1-4)', () => {
     expect(within(dialog).getByText(/전체 환불 반영 후 금액: 20,000원/)).toBeTruthy();
   });
 });
+
+// ── M1-4 보완: 기본 날짜는 화면 실행 환경의 로컬 오늘 (합성 예시) ──────────────
+describe('TransactionsManager default dates use the browser-local today', () => {
+  const ORIG = { ...TX[0], refunded_amount: 0, remaining_refundable: 5000, net_amount: 5000, refund_count: 0, unconfirmed_cancel: false };
+  const INCOME = { ...ORIG, id: 9, kind: 'income', merchant: '월급', ledger_entries: [{ account_id: 1, signed_amount: 5000 }] };
+  const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
+  const savedTz = env.TZ;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (savedTz === undefined) delete env.TZ; else env.TZ = savedTz;
+  });
+
+  // [시간대, 시스템 시각(UTC), 기대하는 로컬 날짜, UTC 날짜와 다른지 설명]
+  const CASES: Array<[string, string, string]> = [
+    ['Asia/Seoul', '2026-12-15T16:30:00Z', '2026-12-16'],   // 한국 새벽 01:30, UTC는 전날
+    ['Asia/Seoul', '2026-12-15T14:59:59Z', '2026-12-15'],   // 한국 23:59:59 (자정 직전)
+    ['Asia/Seoul', '2026-12-15T15:00:00Z', '2026-12-16'],   // 한국 정확히 자정
+    ['America/Los_Angeles', '2026-12-16T03:00:00Z', '2026-12-15'], // 로컬 전날 19:00, UTC는 다음날
+    ['America/Los_Angeles', '2026-12-16T07:59:59Z', '2026-12-15'], // 로컬 23:59:59
+    ['America/Los_Angeles', '2026-12-16T08:00:00Z', '2026-12-16'], // 로컬 자정
+    ['America/Los_Angeles', '2027-01-01T03:00:00Z', '2026-12-31'], // 연말 경계
+  ];
+
+  for (const [tz, now, local] of CASES) {
+    it(`refund form default date is local ${local} (TZ=${tz}, now=${now})`, async () => {
+      env.TZ = tz;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(now));
+      m.getTransactions.mockResolvedValue([ORIG]);
+      render(<TransactionsManager />);
+      await screen.findByText('가게');
+      fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+      const dialog = await screen.findByRole('dialog');
+      expect((within(dialog).getByPlaceholderText('YYYY-MM-DD') as HTMLInputElement).value).toBe(local);
+    });
+
+    it(`full cancel sends local ${local} as occurred_on (TZ=${tz}, now=${now})`, async () => {
+      env.TZ = tz;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(now));
+      m.getTransactions.mockResolvedValue([INCOME]);
+      m.reverseTransaction.mockResolvedValue({});
+      render(<TransactionsManager />);
+      await screen.findByText('월급');
+      fireEvent.click(screen.getByRole('button', { name: /전액\s*취소/ }));
+      const ok = (await screen.findAllByRole('button', { name: /전액\s*취소/ })).pop() as HTMLElement;
+      fireEvent.click(ok);
+      await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
+      expect(m.reverseTransaction).toHaveBeenCalledWith(9, { occurred_on: local, expected_remaining: 5000 });
+    });
+  }
+});

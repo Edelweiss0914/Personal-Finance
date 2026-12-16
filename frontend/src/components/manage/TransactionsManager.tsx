@@ -21,6 +21,14 @@ const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 �
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** 화면이 실행 중인 환경(브라우저)의 로컬 오늘 날짜 YYYY-MM-DD. UTC가 아니다. */
+function localToday(): string {
+  const d = new Date();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
 /** 환불로 이미 원장·이력이 연결된 거래 (환불 행 또는 환불이 연결된 원거래). 단독 편집·삭제 불가. */
 function isRefundLinked(t: ApiTransaction): boolean {
   return t.original_id !== null || (t.refund_count ?? 0) > 0;
@@ -176,7 +184,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
 
   /** 수입·이체·카드대금 납부: 부분환불 없이 전액 취소만. 확인한 남은 금액을 함께 보낸다. */
   async function handleFullCancel(tx: ApiTransaction) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localToday();
     await runWrite('취소/환불', () => reverseTransaction(tx.id, { occurred_on: today, expected_remaining: remainingRefundable(tx) }));
   }
 
@@ -185,7 +193,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     setModalError(null);
     setRefundMode('full');
     setRefundAmount(null);
-    setRefundDate(new Date().toISOString().slice(0, 10));
+    setRefundDate(localToday());
     setRefundHistory(null);
     setHistoryError(null);
     setRefundTarget(tx);
