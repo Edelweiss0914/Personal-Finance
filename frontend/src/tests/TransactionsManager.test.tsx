@@ -146,4 +146,87 @@ describe('TransactionsManager request failures', () => {
     expect(m.deleteTransaction).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/이전에 불러온 자료/)).toBeTruthy();
   });
+
+  describe('modal request lifecycle', () => {
+    const TX2 = [...TX, { ...TX[0], id: 2, merchant: '다른가게' }];
+    function deferred() {
+      let resolve!: (v?: unknown) => void; let reject!: (e: unknown) => void;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+    async function startEdit(): Promise<{ dialog: HTMLElement; d: ReturnType<typeof deferred> }> {
+      m.getTransactions.mockResolvedValue(TX2);
+      const d = deferred();
+      m.updateTransaction.mockReturnValue(d.promise);
+      render(<TransactionsManager />);
+      await screen.findByText('다른가게');
+      fireEvent.click(screen.getAllByRole('button', { name: '편집' })[0]);
+      const input = (await screen.findAllByDisplayValue('가게'))[0] as HTMLInputElement;
+      fireEvent.change(input, { target: { value: '새가게' } });
+      fireEvent.click(screen.getByRole('button', { name: /저\s*장/ }));
+      await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(1));
+      return { dialog: await screen.findByRole('dialog'), d };
+    }
+
+    it('cannot close the edit modal while saving; late failure shows in the same modal with input kept', async () => {
+      const { dialog, d } = await startEdit();
+      fireEvent.click(within(dialog).getByRole('button', { name: /취\s*소/ }));
+      fireEvent.keyDown(dialog, { key: 'Escape', keyCode: 27 });
+      await new Promise(r => setTimeout(r, 30));
+      expect(screen.queryByRole('dialog')).not.toBeNull();
+      expect((within(screen.getByRole('dialog')).getByDisplayValue('새가게') as HTMLInputElement).value).toBe('새가게');
+      d.reject(new ApiError(409, 'locked'));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).getByText(/거래 편집 실패/)).toBeTruthy());
+      expect((within(screen.getByRole('dialog')).getByDisplayValue('새가게') as HTMLInputElement).value).toBe('새가게');
+    });
+
+    it('cannot switch to another transaction while saving; late success closes the modal once', async () => {
+      const { d } = await startEdit();
+      fireEvent.click(screen.getAllByRole('button', { name: '편집', hidden: true })[1]);
+      await new Promise(r => setTimeout(r, 30));
+      expect(screen.queryByDisplayValue('다른가게')).toBeNull();
+      expect((screen.getByDisplayValue('새가게') as HTMLInputElement).value).toBe('새가게');
+      d.resolve({});
+      await waitFor(() => expect(document.querySelector('.ant-modal.ant-zoom-leave')).not.toBeNull()); // jsdom never finishes the close animation
+      expect(m.updateTransaction).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/거래 편집 실패/)).toBeNull();
+    });
+
+    it('double submit while saving sends only one request', async () => {
+      const { dialog } = await startEdit();
+      const form = dialog.querySelector('form') as HTMLFormElement;
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+      await new Promise(r => setTimeout(r, 30));
+      expect(m.updateTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('cannot close the create modal while saving; late failure stays in it', async () => {
+      m.getTransactions.mockResolvedValue(TX);
+      const d = deferred();
+      m.createTransaction.mockReturnValue(d.promise);
+      render(<TransactionsManager />);
+      await screen.findByText('가게');
+      await waitFor(() => expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByRole('button', { name: /거래 추가/ }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.mouseDown(within(dialog).getAllByRole('combobox')[0]);
+      fireEvent.click(await screen.findByText('수입', { selector: '.ant-select-item-option-content' }));
+      fireEvent.click(within(dialog).getByText('오늘'));
+      fireEvent.change(within(dialog).getByRole('spinbutton'), { target: { value: '1000' } });
+      fireEvent.mouseDown(await within(dialog).findByLabelText('계좌'));
+      fireEvent.click(await screen.findByText('현금', { selector: '.ant-select-item-option-content' }));
+      fireEvent.click(within(dialog).getByRole('button', { name: /추\s*가/ }));
+      await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(1));
+      fireEvent.click(within(dialog).getByRole('button', { name: /취\s*소/ }));
+      fireEvent.keyDown(dialog, { key: 'Escape', keyCode: 27 });
+      fireEvent.submit(dialog.querySelector('form') as HTMLFormElement);
+      await new Promise(r => setTimeout(r, 30));
+      expect(screen.queryByRole('dialog')).not.toBeNull();
+      expect(m.createTransaction).toHaveBeenCalledTimes(1);
+      d.reject(new ApiError(500, 'down'));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).getByText(/거래 추가 실패/)).toBeTruthy());
+      expect((within(screen.getByRole('dialog')).getByRole('spinbutton') as HTMLInputElement).value).toContain('1');
+    });
+  });
 });

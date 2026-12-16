@@ -31,6 +31,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ApiTransaction | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Synchronous in-flight guard: state updates lag behind a second submit/click in the same tick.
+  const submittingRef = useRef(false);
   const [createForm] = Form.useForm<TransactionCreate>();
   const [editForm] = Form.useForm<{ merchant: string; memo: string; category_id: number }>();
   const kind = Form.useWatch('kind', createForm);
@@ -110,6 +112,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   }
 
   async function handleCreate(values: TransactionCreate) {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const ok = await runWrite('거래 추가', () => createTransaction(values), true);
@@ -117,11 +121,12 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         setCreateOpen(false);
         createForm.resetFields();
       }
-    } finally { if (mounted.current) setSubmitting(false); }
+    } finally { submittingRef.current = false; if (mounted.current) setSubmitting(false); }
   }
 
   async function handleEdit(values: { merchant: string; memo: string; category_id: number }) {
-    if (!editTarget) return;
+    if (!editTarget || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const ok = await runWrite('거래 편집', () => updateTransaction(editTarget.id, {
@@ -133,7 +138,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         setEditTarget(null);
         editForm.resetFields();
       }
-    } finally { if (mounted.current) setSubmitting(false); }
+    } finally { submittingRef.current = false; if (mounted.current) setSubmitting(false); }
   }
 
   async function handleDelete(id: number) {
@@ -146,6 +151,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   }
 
   function openEdit(tx: ApiTransaction) {
+    // While a save is in flight the open modal owns the request; do not retarget or reset it.
+    if (submittingRef.current) return;
     setModalError(null);
     setEditTarget(tx);
     editForm.setFieldsValue({
@@ -202,7 +209,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       title: '', key: 'actions',
       render: (_: unknown, record: ApiTransaction) => (
         <span style={{ display: 'flex', gap: 8 }}>
-          <Button size="small" onClick={() => openEdit(record)}>편집</Button>
+          <Button size="small" disabled={submitting} onClick={() => openEdit(record)}>편집</Button>
           {record.status !== 'cancelled' && (
             <Popconfirm
               title="취소/환불 거래를 생성합니다. 원거래 잔액이 복구됩니다."
@@ -235,7 +242,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
             <Info size={13} /> 도움말
           </span>
         </Tooltip>
-        <Button type="primary" disabled={!loadedOnce} icon={<PlusCircle size={14} />} onClick={() => { createForm.resetFields(); setModalError(null); setCreateOpen(true); }}>
+        <Button type="primary" disabled={!loadedOnce || submitting} icon={<PlusCircle size={14} />} onClick={() => { if (submittingRef.current) return; createForm.resetFields(); setModalError(null); setCreateOpen(true); }}>
           거래 추가
         </Button>
       </div>
@@ -307,7 +314,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       />
 
       {/* Create modal */}
-      <Modal open={createOpen} title="거래 추가" onCancel={() => { setCreateOpen(false); setModalError(null); }} onOk={() => createForm.submit()} okText="추가" cancelText="취소" confirmLoading={submitting}>
+      <Modal open={createOpen} title="거래 추가" closable={!submitting} keyboard={!submitting} cancelButtonProps={{ disabled: submitting }} onCancel={() => { if (submittingRef.current) return; setCreateOpen(false); setModalError(null); }} onOk={() => createForm.submit()} okText="추가" cancelText="취소" confirmLoading={submitting}>
         {modalError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={modalError} />}
         <Form form={createForm} layout="vertical" onFinish={handleCreate}>
           <Form.Item name="kind" label="종류" rules={[{ required: true }]}>
@@ -366,7 +373,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       </Modal>
 
       {/* Edit modal */}
-      <Modal open={editTarget !== null} title="거래 편집" onCancel={() => { setEditTarget(null); setModalError(null); }} onOk={() => editForm.submit()} okText="저장" cancelText="취소" confirmLoading={submitting}>
+      <Modal open={editTarget !== null} title="거래 편집" closable={!submitting} keyboard={!submitting} cancelButtonProps={{ disabled: submitting }} onCancel={() => { if (submittingRef.current) return; setEditTarget(null); setModalError(null); }} onOk={() => editForm.submit()} okText="저장" cancelText="취소" confirmLoading={submitting}>
         {modalError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={modalError} />}
         <Form form={editForm} layout="vertical" onFinish={handleEdit}>
           <Form.Item name="category_id" label="카테고리">
