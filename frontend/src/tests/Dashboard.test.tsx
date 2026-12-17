@@ -308,3 +308,110 @@ describe('M4 변경 후 대시보드 갱신(합성 통합)', () => {
     expect(screen.queryByLabelText('예정 확인 보험료 예정')).toBeNull();
   });
 });
+
+// ── D026 재현: '이번 기간' 카드가 기간이 바뀔 때 같은 기간을 가리키는가 (모두 가상 합성 예시) ──
+// 1기간 2027-01-10~02-09: 수입 100,000·지출 6,000 / 2기간 02-10~03-09: 수입 200,000·지출 12,000·연결 환불 3,000.
+// 정상 기대(2기간): 수입 200,000원, 순소비 9,000원, 상세 '실제 지출 12,000원 · 받은 환불 3,000원'.
+// it.fails는 재현 확인된 '같은 거래 배열 + 기간만 변경' 조건의 그 값 단언에만 쓴다. 값은 queryBy로만 읽어
+// (요소가 없어서 던지는 오류가 기대실패에 가려지지 않게) 거짓 단언만 기대 실패로 남는다. 요소 존재는 통과 테스트가 따로 확인한다.
+describe('D026 기간 표시 재현(이번 기간 카드)', () => {
+  const PERIOD_1 = { ...PERIOD, id: 1, start_date: '2027-01-10', end_date: '2027-02-09' };
+  const PERIOD_2 = { ...PERIOD, id: 2, start_date: '2027-02-10', end_date: '2027-03-09' };
+  const tx = (id: string, type: 'income' | 'expense', date: string, amount: number, over: Record<string, unknown> = {}) =>
+    ({ id, date: new Date(date), type, amount, category: '가상', accountId: 'a1', ...over }) as FinancialState['transactions'][number];
+  const TXS = [
+    tx('i1', 'income', '2027-01-15', 100_000, { periodAmount: 100_000 }),
+    tx('e1', 'expense', '2027-01-20', 6_000, { periodAmount: 6_000, netAmount: 6_000 }),
+    tx('i2', 'income', '2027-02-15', 200_000, { periodAmount: 200_000 }),
+    tx('e2', 'expense', '2027-02-20', 12_000, { periodAmount: 12_000, netAmount: 9_000 }),
+    tx('r2', 'expense', '2027-02-25', 3_000, { periodAmount: -3_000, isRefundRow: true }),
+  ];
+  const view = (txs = TXS) => stateOf({ transactions: txs });
+  const card = () => screen.queryByText('이번 기간')?.closest('.ant-card') as HTMLElement | null;
+  const rowText = (label: string) => (card() ? within(card()!).queryByText(label)?.closest('tr')?.textContent ?? null : null);
+  const incomeRow = () => rowText('수입');
+  const netRow = () => rowText('순소비 (환불 반영)');
+
+  function switchSameArray() {
+    const s = view();
+    const v = renderDash(s, PERIOD_1);
+    const onReload = vi.fn();
+    v.rerender(<Dashboard state={s} currentPeriod={PERIOD_2 as never} onReload={onReload} />);   // 같은 거래 배열, 기간만 변경
+  }
+  function switchWithNewArray() {
+    const v = renderDash(view(), PERIOD_1);
+    const onReload = vi.fn();
+    v.rerender(<Dashboard state={view([...TXS])} currentPeriod={PERIOD_2 as never} onReload={onReload} />);   // 일반 재조회처럼 배열도 새로
+  }
+
+  it('대조군: 1기간을 처음 그리면 수입 100,000원·순소비 6,000원 (카드 요소 존재 확인 포함)', () => {
+    renderDash(view(), PERIOD_1);
+    expect(incomeRow()).toContain('100,000원');
+    expect(netRow()).toContain('6,000원');
+  });
+
+  it('대조군: 2기간을 처음 그리면 수입 200,000원·순소비 9,000원·상세 12,000/3,000원', () => {
+    renderDash(view(), PERIOD_2);
+    expect(incomeRow()).toContain('200,000원');
+    expect(netRow()).toContain('9,000원');
+    expect(netRow()).toContain('실제 지출 12,000원 · 받은 환불 3,000원');
+  });
+
+  it('일반 재조회(거래 배열도 새로 만듦)로 기간이 바뀌면 2기간 값이 모두 맞다', () => {
+    switchWithNewArray();
+    expect(incomeRow()).toContain('200,000원');
+    expect(netRow()).toContain('9,000원');
+    expect(netRow()).toContain('실제 지출 12,000원 · 받은 환불 3,000원');
+  });
+
+  it('현재 화면 흐름: useFinancialData 재조회(API가 같은 거래를 돌려줘도 새 배열)로 기간이 바뀌면 2기간 값이 맞다', async () => {
+    let period: typeof PERIOD_1 = PERIOD_1;
+    const apiTx = (id: number, kind: string, on: string, amount: number, over: Record<string, unknown> = {}) => ({
+      id, kind, amount, occurred_on: on, category_id: null, merchant: '가상', memo: null, status: 'normal', original_id: null,
+      created_at: '', ledger_entries: [{ account_id: 1, signed_amount: kind === 'income' ? amount : -amount }], ...over,
+    });
+    m.getAccounts.mockResolvedValue([{ id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000 }]);
+    m.getCategories.mockResolvedValue([]);
+    m.getAllTransactions.mockImplementation(async () => [
+      apiTx(1, 'income', '2027-01-15', 100_000, { period_amount: 100_000, net_amount: 100_000 }),
+      apiTx(2, 'expense', '2027-01-20', 6_000, { period_amount: 6_000, net_amount: 6_000 }),
+      apiTx(3, 'income', '2027-02-15', 200_000, { period_amount: 200_000, net_amount: 200_000 }),
+      apiTx(4, 'expense', '2027-02-20', 12_000, { period_amount: 12_000, net_amount: 9_000 }),
+      apiTx(5, 'expense', '2027-02-25', 3_000, { period_amount: -3_000, original_id: 4 }),
+    ]);
+    m.getCurrentBudgetPeriod.mockImplementation(async () => period);
+    m.getPurposeFunds.mockResolvedValue([]);
+    m.getObligations.mockResolvedValue([]);
+    m.getCards.mockResolvedValue([]);
+    m.getCardStatements.mockResolvedValue([]);
+    m.getPaymentPlans.mockResolvedValue({ as_of: '2027-01-13', items: [] });
+    function Harness() {
+      const { state, reload, currentPeriod } = useFinancialData();
+      return (<><Dashboard state={state} currentPeriod={currentPeriod} onReload={reload} /><button onClick={() => { void reload(); }}>재조회</button></>);
+    }
+    render(<Harness />);
+    await waitFor(() => expect(incomeRow()).toContain('100,000원'));
+    expect(netRow()).toContain('6,000원');
+    period = PERIOD_2;
+    fireEvent.click(screen.getByText('재조회'));
+    await waitFor(() => expect(incomeRow()).toContain('200,000원'));
+    expect(netRow()).toContain('9,000원');
+    expect(netRow()).toContain('실제 지출 12,000원 · 받은 환불 3,000원');
+  });
+
+  // 같은 거래 배열을 둔 채 기간만 바뀐 조건. 일반 화면 흐름은 항상 새 배열을 만들므로(위 테스트) 일반 사용자 동작 재현으로 보고하지 않는다.
+  it.fails('기간만 교체(같은 거래 배열): 수입이 2기간 값 200,000원이어야 한다', () => {
+    switchSameArray();
+    expect(incomeRow() ?? '').toContain('200,000원');
+  });
+
+  it.fails('기간만 교체(같은 거래 배열): 순소비가 2기간 값 9,000원이어야 한다', () => {
+    switchSameArray();
+    expect(netRow() ?? '').toContain('9,000원');
+  });
+
+  it('기간만 교체(같은 거래 배열): 환불 상세는 2기간 값 12,000원/3,000원을 가리킨다', () => {
+    switchSameArray();
+    expect(netRow()).toContain('실제 지출 12,000원 · 받은 환불 3,000원');
+  });
+});

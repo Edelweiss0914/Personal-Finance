@@ -706,3 +706,214 @@ async def test_M3_refund_on_ended_source_date_keeps_m1_rejection_and_unassigned_
     assert r.status_code == 201, r.text
     assert r.json()["budget_applied"] is False and "예산" in r.json()["budget_note"]
     assert await _budget_snapshot(client) == snap
+
+
+# ── D026 재현: 이월 확정 뒤 사용액 변경 (고정 시계, 모두 합성 예시) ─────────────────────
+# 가상 12/10~1/9 용돈(이월) 100,000원, 용돈 지출 20,000원. 1/10에 다음 기간으로 확정 이월한 뒤
+# 사용액이 (a) 뒤늦은 /usage 요청 (b) 과거 날짜 지출 등록 (c) 분류 변경 (d) 삭제로 바뀐다.
+# 정상 기대(정책 중립): 사용액이 바뀌면서 '원기간 잔여'와 '보낸/받은 이월'이 조용히 어긋나면 안 된다
+# (거절하든 일관되게 처리하든 무방 — 과거 정정·소급 재계산 방식은 이 묶음에서 정하지 않는다).
+# xfail(strict)은 재현 확인된 그 불일치 단언 하나에만 쓴다.
+# usage 요청은 현재 화면에서 호출하는 곳이 없어 API 직접 호출이다. 등록·분류 변경·삭제는 거래 화면이
+# 쓰는 것과 같은 /transactions API(POST/PATCH/DELETE) 호출이며 브라우저 실행은 아니다.
+
+D026_XFAIL = pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="D026: 확정 이월 뒤 사용액 변경이 보낸 이월과 어긋남(재현됨)")
+
+
+def _pre(cond, msg):
+    """고정 자료·상태 준비 확인. AssertionError가 아니어서 xfail에 가려지지 않는다."""
+    if not cond:
+        raise RuntimeError(f"D026 사전조건 오류(제품 결함 아님): {msg}")
+
+
+async def _d026_world(client, db_session, clock, *, tx_before_period=False, tx_category="용돈",
+                      spend=True, confirm=True):
+    """12/10~1/9 용돈 100,000(이월) 한 개 배정 + (선택) 20,000원 지출 한 건. confirm이면 1/10에 이월 확정."""
+    from app.models.category import Category
+    clock(date(2026, 12, 10))
+    ids = {}
+    for name in ("용돈", "식비"):
+        c = Category(name=name, kind="expense")
+        db_session.add(c)
+        await db_session.commit()
+        await db_session.refresh(c)
+        ids[name] = c.id
+    acc = (await client.post(f"{BASE}/accounts", json={
+        "name": "급여통장", "kind": "checking", "opening_balance": 1_000_000, "opening_date": "2026-01-01"})).json()["id"]
+
+    async def make_spend():
+        r = await client.post(f"{BASE}/transactions", json={
+            "kind": "expense", "amount": 20_000, "occurred_on": "2026-12-20", "account_id": acc,
+            "category_id": ids[tx_category]})
+        _pre(r.status_code == 201, f"지출 등록 {r.status_code} {r.text}")
+        return r.json()["id"]
+
+    tx_id = await make_spend() if (spend and tx_before_period) else None
+    r = await client.post(f"{BASE}/budget-periods", json={
+        "start_date": "2026-12-10", "end_date": "2027-01-09",
+        "allocations": [{"category_id": ids["용돈"], "allocated": 100_000, "protection_policy": "carryover"}]})
+    _pre(r.status_code == 201, f"기간 생성 {r.status_code} {r.text}")
+    source = r.json()
+    if spend and not tx_before_period:
+        tx_id = await make_spend()
+    out = None
+    if confirm:
+        clock(date(2027, 1, 10))
+        rr = await _rollover(client, source["id"], {
+            "start_date": "2027-01-10", "end_date": "2027-02-09",
+            "allocations": [{"category_id": ids["용돈"], "allocated": 100_000, "protection_policy": "carryover"}]})
+        _pre(rr.status_code == 201, f"확정 이월 {rr.status_code} {rr.text}")
+        out = rr.json()
+    return ids, acc, source, tx_id, out
+
+
+async def _carry_view(client, source_id, next_id, cat_id):
+    """원기간·다음 기간을 새로 읽어 용돈 배정의 사용·잔여·보낸/받은 이월을 정리한다."""
+    src = (await client.get(f"{BASE}/budget-periods/{source_id}")).json()
+    nxt = (await client.get(f"{BASE}/budget-periods/{next_id}")).json()
+    s, n = _alloc(src, cat_id), _alloc(nxt, cat_id)
+    return {
+        "src_net_usage": s["recognized_expense"], "src_remaining": s["remaining"],
+        "carry_out": sum(m["amount"] for m in s["movements"] if m["kind"] == "carry_out"),
+        "next_carry_in": n["carry_in"],
+        "next_carry_in_moves": sum(m["amount"] for m in n["movements"] if m["kind"] == "carry_in"),
+        "src_status": src["stored_status"],
+    }
+
+
+def _carry_consistent(v):
+    """정책 중립 불변식: 보낸 이월 = 받은 이월 = 원기간 잔여."""
+    return v["carry_out"] == v["next_carry_in"] == v["next_carry_in_moves"] == v["src_remaining"]
+
+
+# --- 대조군: 현재 기간의 정상 첫 연결 / 확정 전에 연결된 거래의 같은 요청 재전송 ---
+
+async def test_D026_control_current_period_first_usage_link_is_normal(client: AsyncClient, db_session, clock):
+    ids, acc, source, tx, _ = await _d026_world(client, db_session, clock, tx_before_period=True, confirm=False)
+    clock(date(2026, 12, 25))   # 아직 진행 중인 기간
+    alloc_id = _alloc(source, ids["용돈"])["id"]
+    ledger_before = await _ledger_snapshot(client, db_session)
+    r = await _post_usage(client, source["id"], alloc_id, tx, 20_000)
+    assert r.status_code == 201, r.text
+    cur = _alloc((await client.get(f"{BASE}/budget-periods/{source['id']}")).json(), ids["용돈"])
+    assert (cur["recognized_expense"], cur["remaining"]) == (20_000, 80_000)
+    assert not [m for m in cur["movements"] if m["kind"] == "carry_out"]    # 아직 보낸 이월 없음
+    assert await _ledger_snapshot(client, db_session) == ledger_before       # 요청만으로 원장 불변
+
+
+async def test_D026_control_resend_of_already_linked_usage_after_confirm_changes_nothing(client: AsyncClient, db_session, clock):
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock)   # 확정 전에 자동 연결된 거래
+    nxt_id = out["next_period"]["id"]
+    before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    _pre(before["src_remaining"] == 80_000 and before["carry_out"] == 80_000, f"전제 {before}")
+    ledger_before, budget_before = await _ledger_snapshot(client, db_session), await _budget_snapshot(client)
+    r = await _post_usage(client, source["id"], _alloc(source, ids["용돈"])["id"], tx, 20_000)
+    assert r.status_code == 201, r.text
+    assert await _carry_view(client, source["id"], nxt_id, ids["용돈"]) == before
+    assert await _budget_snapshot(client) == budget_before
+    assert await _ledger_snapshot(client, db_session) == ledger_before
+
+
+# --- B-1 확정 후 뒤늦은 /usage 연결 (API 직접 호출, 화면 호출처 없음) ---
+
+async def _obs_late_usage(client, db_session, clock):
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_before_period=True)
+    nxt_id = out["next_period"]["id"]
+    before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    ledger_before = await _ledger_snapshot(client, db_session)
+    r = await _post_usage(client, source["id"], _alloc(source, ids["용돈"])["id"], tx, 20_000)
+    after = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    return before, after, r, ledger_before, await _ledger_snapshot(client, db_session)
+
+
+async def test_D026_B1_late_usage_after_confirm_ledger_untouched(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_late_usage(client, db_session, clock)
+    _pre(before == {"src_net_usage": 0, "src_remaining": 100_000, "carry_out": 100_000,
+                    "next_carry_in": 100_000, "next_carry_in_moves": 100_000, "src_status": "closed"}, f"전제 {before}")
+    assert la == lb      # 거래·원장·계좌는 요청만으로 바뀌지 않는다
+
+
+@D026_XFAIL
+async def test_D026_B1_late_usage_after_confirm_keeps_carry_consistent(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_late_usage(client, db_session, clock)
+    assert _carry_consistent(after), f"요청 {r.status_code}, 전 {before} → 후 {after}"
+
+
+# --- B-2 확정 후 과거 날짜(12/20) 지출 등록 (거래 화면과 같은 POST /transactions) ---
+
+async def _obs_register_past_expense(client, db_session, clock):
+    ids, acc, source, _tx, out = await _d026_world(client, db_session, clock, spend=False)
+    nxt_id = out["next_period"]["id"]
+    before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    ledger_before = await _ledger_snapshot(client, db_session)
+    r = await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 20_000, "occurred_on": "2026-12-20", "account_id": acc, "category_id": ids["용돈"]})
+    after = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    return before, after, r, ledger_before, await _ledger_snapshot(client, db_session)
+
+
+async def test_D026_B2_register_past_expense_after_confirm_ledger_records_only_that_expense(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_register_past_expense(client, db_session, clock)
+    _pre(r.status_code == 201, f"등록 {r.status_code} {r.text}")
+    _pre(before["src_net_usage"] == 0 and before["carry_out"] == 100_000, f"전제 {before}")
+    # 지출 등록이므로 거래 1건·원장 1건·계좌 -20,000만 바뀐다 (그 밖의 변경 없음)
+    assert la[1] == lb[1] + 1 and la[2][0] == lb[2][0] + 1 and la[2][1] == lb[2][1] - 20_000
+    assert sorted(la[0].values()) == sorted(v - 20_000 for v in lb[0].values())
+
+
+@D026_XFAIL
+async def test_D026_B2_register_past_expense_after_confirm_keeps_carry_consistent(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_register_past_expense(client, db_session, clock)
+    assert _carry_consistent(after), f"등록 {r.status_code}, 전 {before} → 후 {after}"
+
+
+# --- B-3 확정 후 분류 변경 (식비 → 용돈, PATCH /transactions/{id}) ---
+
+async def _obs_reclassify(client, db_session, clock):
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_category="식비")
+    nxt_id = out["next_period"]["id"]
+    before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    ledger_before = await _ledger_snapshot(client, db_session)
+    r = await client.patch(f"{BASE}/transactions/{tx}", json={"category_id": ids["용돈"]})
+    after = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    return before, after, r, ledger_before, await _ledger_snapshot(client, db_session)
+
+
+async def test_D026_B3_reclassify_after_confirm_ledger_untouched(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_reclassify(client, db_session, clock)
+    _pre(r.status_code == 200, f"분류 변경 {r.status_code} {r.text}")
+    _pre(before["src_net_usage"] == 0 and before["carry_out"] == 100_000, f"전제 {before}")
+    assert la == lb      # 분류만 바뀌므로 거래·원장·계좌 불변
+
+
+@D026_XFAIL
+async def test_D026_B3_reclassify_after_confirm_keeps_carry_consistent(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_reclassify(client, db_session, clock)
+    assert _carry_consistent(after), f"변경 {r.status_code}, 전 {before} → 후 {after}"
+
+
+# --- B-4 확정 후 삭제 (확정 전에 용돈으로 연결돼 있던 20,000원 삭제) ---
+
+async def _obs_delete(client, db_session, clock):
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock)
+    nxt_id = out["next_period"]["id"]
+    before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    ledger_before = await _ledger_snapshot(client, db_session)
+    r = await client.delete(f"{BASE}/transactions/{tx}")
+    after = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
+    return before, after, r, ledger_before, await _ledger_snapshot(client, db_session)
+
+
+async def test_D026_B4_delete_after_confirm_ledger_removes_only_that_expense(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_delete(client, db_session, clock)
+    _pre(r.status_code == 204, f"삭제 {r.status_code} {r.text}")
+    _pre(before["src_remaining"] == 80_000 and before["carry_out"] == 80_000, f"전제 {before}")
+    assert la[1] == lb[1] - 1 and la[2][0] == lb[2][0] - 1 and la[2][1] == lb[2][1] + 20_000
+    assert sorted(la[0].values()) == sorted(v + 20_000 for v in lb[0].values())
+
+
+@D026_XFAIL
+async def test_D026_B4_delete_after_confirm_keeps_carry_consistent(client: AsyncClient, db_session, clock):
+    before, after, r, lb, la = await _obs_delete(client, db_session, clock)
+    assert _carry_consistent(after), f"삭제 {r.status_code}, 전 {before} → 후 {after}"
