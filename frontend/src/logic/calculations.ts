@@ -283,6 +283,32 @@ export function spendableAmount(
     if (!b) { addReason(`선택한 필수 예산을 찾을 수 없습니다 (${id})`); continue; }
     const remaining = b.remaining ?? Math.max(b.targetAmount - b.recognizedExpense, 0);
     if (!Number.isFinite(remaining)) { addReason(`필수 예산 금액 미확인: ${b.category}`); continue; }
+
+    // D028: 마감 뒤 정정은 서버가 계산한 유효 예산(targetAmount)·남은 예산(remaining)에 이미 한 번 들어 있다.
+    // 여기서 다시 더하거나 현금에서 또 빼지 않고, 값이 서로 맞는지와 미반영(보류) 정정만 확인한다.
+    const derived = b.targetAmount - b.recognizedExpense;
+    const parts = [b.allocated, b.carryIn, b.correctionTotal];
+    const inconsistent =
+      (b.balance !== undefined && b.balance !== derived)
+      || (b.balance !== undefined && remaining !== Math.max(derived, 0))
+      || (b.overrun !== undefined && b.overrun !== Math.max(-derived, 0))
+      || (parts.every(p => p !== undefined) && (b.allocated as number) + (b.carryIn as number) + (b.correctionTotal as number) !== b.targetAmount);
+    if (inconsistent) { addReason(`필수 예산 값이 서로 맞지 않습니다(유효 예산·정정·잔액): ${b.category}`); continue; }
+    if (b.heldCorrections === null) {
+      addReason(`미반영 정정 여부를 확인하지 못했습니다: ${b.category} — 마감 기간 거래 정정의 반영 보류를 읽지 못해 남은 필수예산을 확정할 수 없습니다`);
+      continue;
+    }
+    if (typeof b.heldCorrections === 'number' && b.heldCorrections > 0) {
+      addReason(`미반영 정정 ${b.heldCorrections}건: ${b.category} — 마감 기간 거래 정정 차액의 예산 반영이 보류되어 있어 남은 필수예산을 확정할 수 없습니다. 예산 관리에서 '미반영 차액 다시 확인'을 하세요`);
+      continue;
+    }
+    if (b.correctionTotal !== undefined && b.correctionTotal !== 0) {
+      const sgn = b.correctionTotal > 0 ? '+' : '-';
+      notes.push(`${b.category}: 정정 반영 ${sgn}${numberLabel(Math.abs(b.correctionTotal))}은 필수 예산 남은액에 이미 포함되어 현금에서 다시 빼지 않았습니다 (추가 공제 0원)`);
+    }
+    if (derived < 0) {
+      notes.push(`${b.category}: 부족 ${numberLabel(-derived)}은 남은 필수 예산 0원으로 보고 새 의무로 더하지 않았습니다`);
+    }
     essential.push({ id, name: b.category, remaining: Math.max(remaining, 0) });
   }
   const usageOf = (budgetId: string) => budgetById.get(budgetId)?.usageTransactionIds;

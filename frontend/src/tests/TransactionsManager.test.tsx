@@ -6,10 +6,14 @@ import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-li
 // 맨 아래 fetch 계층(api.get)만 페이지 응답 함수(pageGet)로 바꾼다. pageGet은 {limit, offset}만 받는다.
 const pageGet = vi.hoisted(() => vi.fn());
 
+// 요청 키를 예측 가능하게: key-1, key-2 …
+const keySeq = vi.hoisted(() => ({ n: 0 }));
+
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
   return {
     ...actual,
+    newRequestKey: () => `key-${++keySeq.n}`,
     api: {
       get: (path: string) => {
         const u = new URL(path, 'http://local');
@@ -34,6 +38,7 @@ vi.mock('../api', async (importOriginal) => {
     getTransactionRefunds: vi.fn(),
     getAccounts: vi.fn(),
     getCategories: vi.fn(),
+    getBudgetCorrectionOperation: vi.fn(),
   };
 });
 
@@ -65,8 +70,12 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  keySeq.n = 0;
   m.getAccounts.mockResolvedValue([{ id: 1, name: '현금', active: true }]);
   m.getCategories.mockResolvedValue([]);
+  m.getBudgetCorrectionOperation.mockImplementation(async (key: string) => ({
+    operation_id: 1, operation: 'delete', request_key: key, transaction_id: 1, replayed: false, created_at: '', events: [],
+  }));
 });
 afterEach(cleanup);
 
@@ -604,5 +613,255 @@ describe('TransactionsManager list completeness beyond one page (synthetic)', ()
     expect(await screen.findByText(/빈 장부가 아닙니다/)).toBeTruthy();
     expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(NEWEST)).toBeNull();
+  });
+});
+
+// ── D028: 마감 뒤 정정 결과 안내·요청 키 (모든 값은 가상 합성 예시) ───────────────────
+describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
+  const CATS2 = [{ id: 1, name: '용돈', kind: 'expense', active: true }, { id: 2, name: '식비', kind: 'expense', active: true }];
+  const TXC = { ...TX[0], category_id: 1, merchant: '가게' };
+  const TXC2 = { ...TXC, id: 2, merchant: '다른가게' };
+  const evt = (over: Record<string, unknown> = {}) => ({
+    id: 1, operation_id: 1, operation: 'create', request_key: 'key-1', transaction_id: 11, period_id: 10, allocation_id: 30, category_id: 1,
+    usage_before: 0, usage_after: 20_000, delta_usage: 20_000, status: 'applied', hold_reason: null, message: null,
+    balance_at_close: 100_000, carry_out_at_close: 100_000, corrected_balance: 80_000, corrected_carry_out: 80_000,
+    target_period_id: 11, target_allocation_id: 40, applied_amount: -20_000, resolved_at: null, resolved_by_event_id: null,
+    created_at: '2027-01-12T00:00:00Z', ...over,
+  });
+  const receipt = (events: unknown[], over: Record<string, unknown> = {}) => ({
+    operation_id: 1, operation: 'create', request_key: 'key-1', transaction_id: 11, replayed: false, created_at: '', events, ...over,
+  });
+  beforeEach(() => { m.getCategories.mockResolvedValue(CATS2); m.getTransactions.mockResolvedValue([TXC, TXC2]); });
+
+  async function fillCreate() {
+    await waitFor(() => expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: /거래 추가/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.mouseDown(within(dialog).getAllByRole('combobox')[0]);
+    const kinds = await screen.findAllByText('지출', { selector: '.ant-select-item-option-content' });
+    fireEvent.click(kinds[kinds.length - 1]);
+    fireEvent.click(within(dialog).getByText('오늘'));
+    fireEvent.change(within(dialog).getByRole('spinbutton'), { target: { value: '20000' } });
+    fireEvent.mouseDown(await within(dialog).findByLabelText('계좌'));
+    const cash = await screen.findAllByText('현금', { selector: '.ant-select-item-option-content' });
+    fireEvent.click(cash[cash.length - 1]);
+    return dialog;
+  }
+  async function openCreate(parent: () => void = onChanged) {
+    render(<TransactionsManager onChanged={parent} />);
+    await screen.findByText('다른가게');
+    return fillCreate();
+  }
+  const submitCreate = (dlg: HTMLElement) => fireEvent.click(within(dlg).getByRole('button', { name: /추\s*가/ }));
+  const onChanged = vi.fn();
+  beforeEach(() => onChanged.mockReset());
+
+  async function openEdit(idx = 0) {
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('다른가게');
+    fireEvent.click(screen.getAllByRole('button', { name: '편집' })[idx]);
+    const dlg = await screen.findByRole('dialog');
+    return dlg;
+  }
+  const changeMemo = (dlg: HTMLElement, v: string) => {
+    const memo = within(dlg).getAllByRole('textbox').find(el => (el as HTMLInputElement).id.endsWith('memo')) as HTMLInputElement;
+    fireEvent.change(memo, { target: { value: v } });
+  };
+  const saveEdit = (dlg: HTMLElement) => fireEvent.click(within(dlg).getByRole('button', { name: /저\s*장/ }));
+
+  it('거래 추가: 요청 키를 본문에 보내고, 응답 유실 뒤 같은 내용 재시도는 같은 키, 내용이 바뀌면 새 키', async () => {
+    m.createTransaction.mockRejectedValueOnce(new Error('network')).mockRejectedValueOnce(new Error('network')).mockResolvedValue(receiptTx(null));
+    const dlg = await openCreate();
+    submitCreate(dlg);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(1));
+    expect(await within(dlg).findByText(/서버 처리 여부를 확인하지 못했습니다/)).toBeTruthy();
+    submitCreate(dlg);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(2));
+    expect(m.createTransaction.mock.calls[0][0].request_key).toBe('key-1');
+    expect(m.createTransaction.mock.calls[1][0].request_key).toBe('key-1');          // 같은 내용 → 같은 키
+    expect(m.createTransaction.mock.calls[1][0]).toEqual(m.createTransaction.mock.calls[0][0]);
+    await within(dlg).findByText(/서버 처리 여부를 확인하지 못했습니다/);
+    fireEvent.change(within(dlg).getByRole('spinbutton'), { target: { value: '30000' } });
+    submitCreate(dlg);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(3));
+    expect(m.createTransaction.mock.calls[2][0].request_key).toBe('key-2');          // 다른 내용 → 새 키
+    expect(m.createTransaction.mock.calls[2][0].amount).toBe(30_000);
+  });
+
+  it('성공한 뒤 같은 입력을 다시 추가하면(서로 다른 실제 지출) 새 키를 쓴다', async () => {
+    m.createTransaction.mockResolvedValue(receiptTx(null));
+    let dlg = await openCreate();
+    submitCreate(dlg);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(document.querySelector('.ant-modal.ant-zoom-leave')).not.toBeNull());
+    dlg = await fillCreate();                                // 같은 화면에서 같은 내용을 한 번 더 입력
+    submitCreate(dlg);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(2));
+    expect(m.createTransaction.mock.calls[1][0]).toEqual({ ...m.createTransaction.mock.calls[0][0], request_key: 'key-2' });
+  });
+
+  function receiptTx(bc: unknown) { return { ...TXC, id: 11, budget_correction: bc }; }
+
+  it('저장 결과 안내: 마감 기간 정정이 현재 기간에 반영되면 금액과 부호를 알린다', async () => {
+    m.createTransaction.mockResolvedValue(receiptTx(receipt([evt()])));
+    const dlg = await openCreate();
+    submitCreate(dlg);
+    const note = await screen.findByTestId('correction-notice');
+    expect(note.textContent).toMatch(/거래가 저장되었습니다/);
+    expect(note.textContent).toMatch(/지난 마감 기간.*용돈/);
+    expect(note.textContent).toMatch(/2027-01-10|현재 기간 예산에 -20,000원 반영/);
+    expect(note.className).toMatch(/ant-alert-success/);
+  });
+
+  it('저장 결과 안내: 거래는 저장됐지만 예산 반영이 보류되면 둘을 구분해 알리고 예산 화면으로 안내', async () => {
+    const held = evt({ status: 'held', hold_reason: 'no_current_period', applied_amount: 0, target_period_id: null, target_allocation_id: null, message: '오늘 날짜가 속한 예산 기간이 없어 현재 기간에 반영하지 못했습니다.' });
+    m.createTransaction.mockResolvedValue(receiptTx(receipt([held])));
+    const dlg = await openCreate();
+    submitCreate(dlg);
+    const note = await screen.findByTestId('correction-notice');
+    expect(note.textContent).toMatch(/거래는 저장되었습니다/);
+    expect(note.textContent).toMatch(/예산 반영은 보류/);
+    expect(note.textContent).toMatch(/오늘 날짜가 속한 예산 기간이 없어/);
+    expect(note.textContent).toMatch(/예산 관리.*미반영 차액 다시 확인/);
+    expect(note.className).toMatch(/ant-alert-warning/);
+    expect(screen.queryByText(/거래 추가 실패/)).toBeNull();
+  });
+
+  it('저장 결과 안내: 이월에 영향이 없으면 그렇게 알리고, 영향 없는 거래(null)는 안내를 만들지 않는다', async () => {
+    m.createTransaction.mockResolvedValueOnce(receiptTx(receipt([evt({ status: 'no_carry_effect', applied_amount: 0, target_period_id: null })])));
+    const dlg = await openCreate();
+    submitCreate(dlg);
+    expect((await screen.findByTestId('correction-notice')).textContent).toMatch(/이월액은 달라지지 않아/);
+    cleanup();
+    m.createTransaction.mockResolvedValue(receiptTx(null));
+    const dlg2 = await openCreate();
+    submitCreate(dlg2);
+    await waitFor(() => expect(m.createTransaction).toHaveBeenCalledTimes(2));
+    await new Promise(r => setTimeout(r, 30));
+    expect(screen.queryByTestId('correction-notice')).toBeNull();
+  });
+
+  it('저장 결과 안내: 같은 요청이 이미 처리되어 이전 결과를 돌려받았으면(replayed) 새로 반영하지 않았다고 알린다', async () => {
+    m.createTransaction.mockResolvedValue(receiptTx(receipt([evt()], { replayed: true })));
+    const dlg = await openCreate();
+    submitCreate(dlg);
+    expect((await screen.findByTestId('correction-notice')).textContent).toMatch(/이미 처리된 같은 요청.*다시 반영하지 않았습니다/);
+  });
+
+  it('저장은 성공했는데 목록 재조회·부모 알림이 실패해도 정정 안내는 남고 쓰기는 한 번만 보낸다', async () => {
+    m.createTransaction.mockResolvedValue(receiptTx(receipt([evt({ status: 'held', hold_reason: 'no_link', applied_amount: 0, message: '확정 이월 연결이 없어 반영하지 않았습니다.' })])));
+    m.getTransactions.mockResolvedValueOnce([TXC, TXC2]).mockRejectedValue(new ApiError(500, 'down'));
+    const dlg = await openCreate(vi.fn(() => { throw new Error('parent'); }));
+    submitCreate(dlg);
+    expect((await screen.findByTestId('correction-notice')).textContent).toMatch(/확정 이월 연결이 없어/);
+    expect(await screen.findByText(/처리됐으나 목록 재조회에 실패/)).toBeTruthy();
+    expect(m.createTransaction).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/거래 추가 실패/)).toBeNull();
+  });
+
+  it('편집: 요청 키와 화면이 본 분류(expected_category_id)를 함께 보내고, 같은 수정 재시도는 같은 키', async () => {
+    m.updateTransaction.mockRejectedValueOnce(new Error('network')).mockResolvedValue(receiptTx(null));
+    const dlg = await openEdit(0);
+    changeMemo(dlg, '점심');
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(1));
+    await within(dlg).findByText(/거래 편집 실패/);
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(2));
+    const [id1, body1] = m.updateTransaction.mock.calls[0];
+    const [id2, body2] = m.updateTransaction.mock.calls[1];
+    expect(id1).toBe(1); expect(id2).toBe(1);
+    expect(body1).toMatchObject({ memo: '점심', category_id: 1, expected_category_id: 1, request_key: 'key-1' });
+    expect(body2).toEqual(body1);
+  });
+
+  it('편집: 같은 거래라도 다른 수정이면, 다른 거래의 수정이면 새 키', async () => {
+    m.updateTransaction.mockRejectedValue(new Error('network'));
+    const dlg = await openEdit(0);
+    changeMemo(dlg, '점심');
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(1));
+    await within(dlg).findByText(/거래 편집 실패/);
+    changeMemo(dlg, '저녁');
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(2));
+    expect(m.updateTransaction.mock.calls[1][1].request_key).toBe('key-2');
+    expect(m.updateTransaction.mock.calls[1][1].memo).toBe('저녁');
+  });
+
+  it('편집 409(오래된 분류): 안내와 함께 목록을 다시 읽고 입력·창은 유지, 같은 키로 다른 내용 409도 따로 안내', async () => {
+    m.updateTransaction.mockRejectedValueOnce(new ApiError(409, JSON.stringify({ detail: '화면에서 확인한 분류가 현재 저장된 분류와 달라 변경하지 않았습니다. 목록을 새로 확인한 뒤 다시 시도하세요.' })));
+    const dlg = await openEdit(0);
+    changeMemo(dlg, '점심');
+    const loadsBefore = m.getTransactions.mock.calls.length;
+    saveEdit(dlg);
+    expect(await within(dlg).findByText(/다른 화면에서 분류가 바뀌었습니다/)).toBeTruthy();
+    await waitFor(() => expect(m.getTransactions.mock.calls.length).toBeGreaterThan(loadsBefore));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(onChanged).not.toHaveBeenCalled();
+    m.updateTransaction.mockRejectedValueOnce(new ApiError(409, JSON.stringify({ detail: '같은 요청 키로 다른 내용의 요청이 이미 처리되었습니다. 새 요청에는 새 키를 사용하세요. 아무것도 저장하지 않았습니다.' })));
+    saveEdit(dlg);
+    expect(await within(dlg).findByText(/같은 요청 키로 다른 내용/)).toBeTruthy();
+    expect(within(dlg).getByText(/아무것도 저장하지 않았습니다/)).toBeTruthy();
+  });
+
+  it('삭제: 요청 키를 같이 보내고 204 뒤 저장된 영수증을 읽어 결과(반영 금액)를 알린다', async () => {
+    m.deleteTransaction.mockResolvedValue(undefined);
+    m.getBudgetCorrectionOperation.mockResolvedValue(receipt([evt({ operation: 'delete', usage_before: 20_000, usage_after: 0, delta_usage: -20_000, applied_amount: 20_000 })], { operation: 'delete' }));
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('다른가게');
+    await confirmDelete();
+    await waitFor(() => expect(m.deleteTransaction).toHaveBeenCalledTimes(1));
+    expect(m.deleteTransaction).toHaveBeenCalledWith(1, 'key-1');
+    const note = await screen.findByTestId('correction-notice');
+    expect(m.getBudgetCorrectionOperation).toHaveBeenCalledWith('key-1');
+    expect(note.textContent).toMatch(/거래가 삭제되었습니다/);
+    expect(note.textContent).toMatch(/\+20,000원 반영/);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('삭제 성공 뒤 영수증 읽기가 실패해도 삭제 실패가 아니고 다시 삭제하지 않는다', async () => {
+    m.deleteTransaction.mockResolvedValue(undefined);
+    m.getBudgetCorrectionOperation.mockRejectedValue(new ApiError(500, 'down'));
+    render(<TransactionsManager onChanged={onChanged} />);
+    await screen.findByText('다른가게');
+    await confirmDelete();
+    expect(await screen.findByText(/삭제는 완료되었습니다.*정정 결과를 읽지 못했습니다/)).toBeTruthy();
+    expect(screen.queryByText(/거래 삭제 실패/)).toBeNull();
+    expect(m.deleteTransaction).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('삭제 영수증이 404(마감 기간 영향 없음 기록 없음)여도 삭제 실패로 바꾸지 않는다', async () => {
+    m.deleteTransaction.mockResolvedValue(undefined);
+    m.getBudgetCorrectionOperation.mockRejectedValue(new ApiError(404, JSON.stringify({ detail: '이 요청 키로 저장된 작업이 없습니다.' })));
+    render(<TransactionsManager />);
+    await screen.findByText('다른가게');
+    await confirmDelete();
+    await waitFor(() => expect(m.getBudgetCorrectionOperation).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/거래 삭제 실패/)).toBeNull();
+  });
+
+  it('삭제 실패 뒤 같은 거래 재시도는 같은 키, 다른 거래 삭제는 새 키', async () => {
+    m.deleteTransaction.mockRejectedValueOnce(new Error('network')).mockResolvedValue(undefined);
+    render(<TransactionsManager />);
+    await screen.findByText('다른가게');
+    // 지출 행 두 개의 삭제 버튼: 표 안의 버튼이 먼저, 확인 창의 버튼은 나중에 나타난다.
+    const okButtons = () => Array.from(document.querySelectorAll('.ant-popconfirm-buttons .ant-btn-primary')) as HTMLElement[];
+    async function confirmAt(idx: number, expectOkButtons: number) {
+      fireEvent.click(screen.getAllByRole('button', { name: '삭제' })[idx]);
+      await waitFor(() => expect(okButtons().length).toBeGreaterThanOrEqual(expectOkButtons));
+      okButtons()[okButtons().length - 1].click();
+    }
+    await confirmAt(0, 1);
+    await screen.findByText(/거래 삭제 실패/);
+    await confirmAt(0, 1);
+    await waitFor(() => expect(m.deleteTransaction).toHaveBeenCalledTimes(2));
+    expect(m.deleteTransaction.mock.calls[0]).toEqual([1, 'key-1']);
+    expect(m.deleteTransaction.mock.calls[1]).toEqual([1, 'key-1']);
+    await waitFor(() => expect(m.getBudgetCorrectionOperation).toHaveBeenCalledTimes(1));
+    await confirmAt(1, 2);
+    await waitFor(() => expect(m.deleteTransaction).toHaveBeenCalledTimes(3));
+    expect(m.deleteTransaction.mock.calls[2]).toEqual([2, 'key-2']);
   });
 });

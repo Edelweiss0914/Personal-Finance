@@ -48,20 +48,133 @@ export interface ApiTransaction {
   /** 환불 저장 응답에서만: true=환불일 기간 예산에 음수 사용으로 반영, false=예산 미반영(사유는 budget_note). */
   budget_applied?: boolean | null;
   budget_note?: string | null;
+  /** 저장·수정 응답에서만: 마감된 기간의 사용액이 바뀐 경우의 정정 결과와 요청 키 영수증. 영향이 없고 키도 없으면 null. DELETE는 204(본문 없음). */
+  budget_correction?: ApiCorrectionOperation | null;
+}
+
+/** 마감 당시 사실(source='close') 또는 옛 자료의 정정 개시 기준(source='baseline': 실제 마감 당시 자료가 아니다). */
+export interface ApiCloseSnapshot {
+  source: 'close' | 'baseline' | string;
+  allocated: number;
+  carry_in: number;
+  correction_total: number;
+  usage: number;
+  balance: number;
+  protection_policy: string;
+  carry_out: number;
+  created_at: string;
 }
 
 export interface ApiBudgetAllocation {
   id: number;
   category_id: number;
+  /** 새 배정(원본) */
   allocated: number;
+  /** 받은 확정 이월(원본). 정정 때문에 덮어쓰지 않는다. */
   carry_in: number;
   protection_policy: string;
+  /** 유효 예산 = allocated + carry_in + correction_total */
   total_budget: number;
   recognized_expense: number;
+  /** max(balance, 0) */
   remaining: number;
+  /** max(-balance, 0): 부족액 */
   overrun: number;
   /** 사용·배정 기록. kind='usage'의 transaction_id가 예산 사용에 반영된 거래다. */
   movements?: ApiBudgetMovement[];
+  /** 이 배정에 실제 반영된 과거 정정의 부호 있는 합. 받지 못했으면 undefined(0이 아니다). */
+  correction_total?: number;
+  /** carry_in + correction_total */
+  effective_carry_in?: number;
+  /** 부호 있는 잔액 = total_budget - recognized_expense */
+  balance?: number;
+  /** 마감된 기간의 배정에만. */
+  close_snapshot?: ApiCloseSnapshot | null;
+  /** 이 배정에서 기원한 미해결 보류 수(모든 예산의 보류 총수가 아니다). */
+  held_correction_count?: number;
+}
+
+export type CorrectionStatus = 'applied' | 'no_carry_effect' | 'held';
+
+export interface ApiCorrectionEvent {
+  id: number;
+  operation_id: number;
+  operation: 'create' | 'update' | 'delete' | 'usage' | string;
+  request_key: string | null;
+  transaction_id: number | null;
+  /** 사용액이 바뀐 마감 기간 */
+  period_id: number;
+  allocation_id: number;
+  category_id: number;
+  usage_before: number;
+  usage_after: number;
+  delta_usage: number;
+  status: CorrectionStatus | string;
+  hold_reason: string | null;
+  message: string | null;
+  balance_at_close: number | null;
+  carry_out_at_close: number | null;
+  corrected_balance: number | null;
+  corrected_carry_out: number | null;
+  target_period_id: number | null;
+  target_allocation_id: number | null;
+  /** 이 사건이 열린 기간에 더한 부호 있는 금액 */
+  applied_amount: number;
+  resolved_at: string | null;
+  resolved_by_event_id: number | null;
+  created_at: string;
+}
+
+export interface ApiCorrectionOperation {
+  operation_id: number;
+  operation: 'create' | 'update' | 'delete' | 'usage' | string;
+  request_key: string | null;
+  transaction_id: number | null;
+  replayed: boolean;
+  created_at: string;
+  events: ApiCorrectionEvent[];
+}
+
+export interface ApiRecheckResult {
+  checked: number;
+  applied: number;
+  still_held: number;
+  events: ApiCorrectionEvent[];
+}
+
+export interface CorrectionQuery {
+  request_key?: string;
+  transaction_id?: number;
+  period_id?: number;
+  status?: 'held' | 'applied' | 'no_carry_effect';
+  limit?: number;
+}
+
+export interface UsageLinkParams {
+  allocation_id: number;
+  transaction_id: number;
+  amount: number;
+  request_key?: string;
+}
+
+export interface UsageLinkResult {
+  id: number;
+  allocation_id: number;
+  transaction_id: number | null;
+  kind: string;
+  amount: number;
+  note: string | null;
+  budget_correction: ApiCorrectionOperation | null;
+}
+
+export interface TransactionUpdateBody {
+  merchant?: string;
+  memo?: string;
+  category_id?: number;
+  /** 같은 쓰기 재시도에는 같은 키·같은 내용, 다른 수정에는 새 키(1~100자). */
+  request_key?: string;
+  /** 화면이 마지막으로 본 분류. 현재 값과 다르면 서버가 409. */
+  expected_category_id?: number;
 }
 
 export interface ApiBudgetMovement {
@@ -162,6 +275,8 @@ export interface TransactionCreate {
   category_id?: number;
   merchant?: string;
   memo?: string;
+  /** 응답 유실 뒤 같은 내용을 다시 보낼 때 같은 키(1~100자). 키 없는 같은 내용 두 건은 별개의 거래다. */
+  request_key?: string;
 }
 
 export interface PurposeFundCreate {

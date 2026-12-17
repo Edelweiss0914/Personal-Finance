@@ -9,6 +9,7 @@ vi.mock('../api', () => ({
   getBudgetPeriods: vi.fn(),
   getCategories: vi.fn(),
   getAllTransactions: vi.fn(),
+  getBudgetCorrections: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -38,6 +39,7 @@ function alloc(over: Record<string, unknown> = {}, usage: [number, number][] = [
   const total = allocated + carryIn;
   return {
     id: 40, category_id: 1, allocated, carry_in: carryIn, protection_policy: 'carryover',
+    correction_total: 0, held_correction_count: 0,
     total_budget: total, recognized_expense: used, remaining: Math.max(total - used, 0), overrun: Math.max(used - total, 0),
     movements: [
       mv(1, 'allocation', allocated), mv(2, 'carry_in', carryIn),
@@ -51,6 +53,7 @@ const SOURCE = {
   rollover_source_id: null, rollover_next_period_id: 11, rollover_eligible: false, rollover_reason: null,
   allocations: [{
     id: 30, category_id: 1, allocated: 200_000, carry_in: 0, protection_policy: 'carryover',
+    correction_total: 0, held_correction_count: 0,
     total_budget: 200_000, recognized_expense: 170_000, remaining: 30_000, overrun: 0,
     movements: [mv(3, 'allocation', 200_000), mv(4, 'carry_out', 30_000)],
   }],
@@ -220,6 +223,7 @@ beforeEach(() => {
   m.getCategories.mockResolvedValue(CATS);
   m.getBudgetPeriods.mockResolvedValue([SOURCE, period()]);
   m.getAllTransactions.mockResolvedValue(BASE_TXS);
+  m.getBudgetCorrections.mockResolvedValue([]);
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -1038,5 +1042,215 @@ describe('PurchaseGoalsManager 여러 목표 비교 화면', () => {
     fireEvent.click(compareBtn(dlg));
     expect(await within(dlg).findByText(/비교 기준 90,000원/)).toBeTruthy();
     expect(within(dlg).getByText(/희망일\(참고만\)/)).toBeTruthy();
+  });
+});
+
+// ───────── D028: 마감 뒤 정정(J)이 현재 재원에 반영되는 방식 (가상 합성 예시) ─────────
+// 새 배정 120,000 + 원본 이월 30,000 + 과거 정정 −20,000 = 유효 예산 130,000, 사용 50,000 → 유효 잔여 80,000.
+function ev(over: Record<string, unknown> = {}) {
+  return {
+    id: 1, operation_id: 1, operation: 'update', request_key: null, transaction_id: 7, period_id: 10, allocation_id: 30,
+    category_id: 1, usage_before: 170_000, usage_after: 190_000, delta_usage: 20_000, status: 'applied', hold_reason: null,
+    message: null, balance_at_close: 30_000, carry_out_at_close: 30_000, corrected_balance: 10_000, corrected_carry_out: 10_000,
+    target_period_id: 11, target_allocation_id: 40, applied_amount: -20_000, resolved_at: null, resolved_by_event_id: null,
+    created_at: '2027-01-12T00:00:00Z', ...over,
+  };
+}
+const EVIDENCE = { events: [ev()], complete: true };
+function jAlloc(j: number, over: Record<string, unknown> = {}, usage?: [number, number][]) {
+  const used = (usage ?? [[101, 30_000], [102, 20_000]]).reduce((s, [, a]) => s + a, 0);
+  const total = 120_000 + 30_000 + j;
+  return alloc({
+    correction_total: j, effective_carry_in: 30_000 + j, total_budget: total, balance: total - used,
+    remaining: Math.max(total - used, 0), overrun: Math.max(used - total, 0), ...over,
+  }, usage);
+}
+const jInput = (over: Partial<AllowanceInput> = {}, a = jAlloc(-20_000)) =>
+  input({ periods: [SOURCE, period({}, a)], corrections: EVIDENCE, ...over } as Partial<AllowanceInput>);
+
+describe('D028 현재 재원: 정정 반영 유효 예산 (M6)', () => {
+  it('정정 −2만: 유효 잔여 8만, 실제 9만 중 작은 값 8만, 원본 이월·정정·유효 이월을 따로 낸다', () => {
+    const r = computePurchaseAllowance(jInput());
+    expect(r).toMatchObject({
+      status: 'ok', allocated: 120_000, carryIn: 30_000, correctionTotal: -20_000, effectiveCarryIn: 10_000,
+      budgetRemaining: 80_000, overrun: 0, basis: 80_000, shortfall: 50_000,
+    });
+  });
+
+  it('정정이 +5천(양수)이면 부호를 지켜 유효 잔여가 10만5천', () => {
+    const a = jAlloc(5_000);
+    const ok = { events: [ev({ applied_amount: 5_000 })], complete: true };
+    const r = computePurchaseAllowance(jInput({ corrections: ok, actualRemaining: 500_000 } as Partial<AllowanceInput>, a));
+    expect(r).toMatchObject({ status: 'ok', correctionTotal: 5_000, budgetRemaining: 105_000, basis: 105_000 });
+  });
+
+  it('정정이 없으면(0) 기존 결과 그대로이고 이력 조회 없이도 계산한다', () => {
+    const r = computePurchaseAllowance(input({ corrections: null } as Partial<AllowanceInput>));
+    expect(r).toMatchObject({ status: 'ok', budgetRemaining: 100_000, basis: 90_000, correctionTotal: 0 });
+  });
+
+  it('부족: 정정 때문에 예산이 사용액보다 작아지면 잔여 0원과 부족액을 따로 낸다', () => {
+    const usage: [number, number][] = [[101, 30_000], [102, 110_000]];
+    const a = jAlloc(-20_000, {}, usage);                  // 유효 130,000 − 사용 140,000
+    const ok = { events: [ev()], complete: true };
+    const r = computePurchaseAllowance(jInput({ transactions: [tx(101, 30_000), tx(102, 110_000)], corrections: ok, actualRemaining: 50_000 } as Partial<AllowanceInput>, a));
+    expect(r).toMatchObject({ status: 'ok', budgetRemaining: 0, overrun: 10_000, basis: 0 });
+  });
+
+  it('환불 1만(연결): 정정 반영 뒤 유효 잔여 9만, 환불은 한 번만 반영', () => {
+    const a = jAlloc(-20_000, {}, [[101, 30_000], [102, 20_000], [104, -10_000]]);
+    const r = computePurchaseAllowance(jInput({ transactions: [...BASE_TXS, REFUND], actualRemaining: 500_000 } as Partial<AllowanceInput>, a));
+    expect(r).toMatchObject({ status: 'ok', netUsed: 40_000, budgetRemaining: 90_000, basis: 90_000 });
+  });
+
+  it('정정 반영액이 있는데 이력 근거가 없거나(null) 일부만 읽었으면(complete=false) 보류', () => {
+    const codes = (c: unknown) => holdCodes(jInput({ corrections: c } as Partial<AllowanceInput>));
+    expect(codes(null)).toContain('correction_unverified');
+    expect(codes(undefined)).toContain('correction_unverified');
+    expect(codes({ events: [ev()], complete: false })).toContain('correction_unverified');
+  });
+
+  it('이력 합계가 정정 반영액과 다르면 설명 불가로 보류(누락을 0으로 만들지 않음)', () => {
+    const codes = (events: unknown[]) => holdCodes(jInput({ corrections: { events, complete: true } } as Partial<AllowanceInput>));
+    expect(codes([])).toContain('correction_unexplained');
+    expect(codes([ev({ applied_amount: -15_000 })])).toContain('correction_unexplained');
+    expect(codes([ev(), ev({ id: 2 })])).toContain('correction_unexplained');                 // 같은 건 두 번 = −40,000
+    expect(codes([ev({ target_allocation_id: 99 })])).toContain('correction_unexplained');   // 다른 배정에 반영된 이력
+  });
+
+  it('정정 반영액(correction_total)을 받지 못했으면 0으로 보지 않고 보류', () => {
+    const a = { ...alloc() } as Record<string, unknown>;
+    delete a.correction_total;
+    expect(holdCodes(input({ periods: [SOURCE, period({}, a as ReturnType<typeof alloc>)] }))).toContain('correction_unavailable');
+  });
+
+  it('서버의 유효 예산·유효 이월·잔액이 배정+이월+정정과 맞지 않으면 보류', () => {
+    const bad = (o: Record<string, unknown>) => holdCodes(jInput({}, jAlloc(-20_000, o)));
+    expect(bad({ total_budget: 150_000 })).toContain('effective_mismatch');
+    expect(bad({ effective_carry_in: 30_000 })).toContain('effective_mismatch');
+    expect(bad({ balance: 100_000 })).toContain('effective_mismatch');
+  });
+
+  it('이월 경로의 마감 배정에 미반영 정정이 있으면 보류, 다른 분류·무관한 옛 기간의 보류는 막지 않는다', () => {
+    const heldSrc = { ...SOURCE, allocations: [{ ...SOURCE.allocations[0], held_correction_count: 2 }] };
+    expect(holdCodes(jInput({ periods: [heldSrc, period({}, jAlloc(-20_000))] }))).toContain('correction_held');
+    const otherCat = { ...SOURCE, allocations: [...SOURCE.allocations, { ...SOURCE.allocations[0], id: 31, category_id: 2, held_correction_count: 5 }] };
+    expect(computePurchaseAllowance(jInput({ periods: [otherCat, period({}, jAlloc(-20_000))] })).status).toBe('ok');
+    const unrelated = { ...SOURCE, id: 5, start_date: '2026-10-10', end_date: '2026-11-09', rollover_next_period_id: null,
+      allocations: [{ ...SOURCE.allocations[0], id: 20, held_correction_count: 4 }] };
+    expect(computePurchaseAllowance(jInput({ periods: [unrelated, SOURCE, period({}, jAlloc(-20_000))] })).status).toBe('ok');
+  });
+
+  it('보호 배정은 정정이 있어도 재원으로 쓰지 않는다', () => {
+    expect(holdCodes(jInput({}, jAlloc(-20_000, { protection_policy: 'protected' })))).toContain('protected');
+  });
+
+  it('단일 계산과 현재 재원 계산(M7 공유)이 같은 값을 낸다', () => {
+    const i = jInput();
+    const { price: _price, ...rest } = i;
+    void _price;
+    const single = computePurchaseAllowance(i);
+    const basis = computeCurrentBasis(rest);
+    expect(single.status).toBe('ok');
+    expect(basis).toMatchObject({ status: 'ok', basis: 80_000, budgetRemaining: 80_000, correctionTotal: -20_000, effectiveCarryIn: 10_000 });
+  });
+});
+
+describe('D028 화면: 단일·복수 비교가 같은 현재 재원과 정정 근거를 보여준다', () => {
+  const J_PERIOD = () => period({}, jAlloc(-20_000));
+  beforeEach(() => {
+    m.getPurchaseGoals.mockResolvedValue(MGOALS);
+    m.getBudgetPeriods.mockResolvedValue([SOURCE, J_PERIOD()]);
+    m.getBudgetCorrections.mockResolvedValue([ev()]);
+  });
+  async function openSingle() {
+    render(<PurchaseGoalsManager />);
+    const row = (await screen.findByText('가상 키보드')).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: '용돈으로 비교' }));
+    const dlg = await screen.findByRole('dialog');
+    await waitFor(() => expect((within(dlg).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    return dlg;
+  }
+  async function openMultiDlg() {
+    render(<PurchaseGoalsManager />);
+    await screen.findByText('가상 키보드');
+    fireEvent.click(screen.getByRole('button', { name: '여러 목표 비교' }));
+    const dlg = await screen.findByRole('dialog', { name: /여러 목표 비교/ });
+    await waitFor(() => expect((within(dlg).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    return dlg;
+  }
+  const fillMulti = (dlg: HTMLElement, actual: string) => {
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 키보드' }));
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 게임' }));
+    fireEvent.click(within(dlg).getByRole('radio', { name: '용돈' }));
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: /용돈 전용/ }));
+    const t = (re: RegExp, v: string) => fireEvent.change(within(dlg).getByLabelText(re), { target: { value: v } });
+    t(/실제 남은 용돈/, actual); t(/이번 기간 앞으로 일상 소비로 남길/, '20000');
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: /다음 10일 입금 가정/ }));
+    t(/예상 새 용돈/, '100000'); t(/그 기간 일상 소비 유보/, '60000'); t(/구매에 보탤 금액/, '40000'); t(/마지막 가상 급여일/, '2027-03-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: '비교하기' }));
+  };
+
+  it('단일 비교: 새 배정·원본 이월·정정 반영·유효 이월·유효 잔여를 따로 보이고 이력은 한 번만 읽는다', async () => {
+    const dlg = await openSingle();
+    fireEvent.click(within(dlg).getByRole('radio', { name: '용돈' }));
+    fireEvent.click(within(dlg).getByRole('checkbox'));
+    fireEvent.change(within(dlg).getByLabelText(/실제 남은 용돈/), { target: { value: '90000' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '비교하기' }));
+    expect(await within(dlg).findByText(/비교 기준 80,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/새 배정 120,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/받은 이월 30,000원/)).toBeTruthy();       // 원본 이월은 정정으로 덮어쓰지 않는다
+    expect(within(dlg).getByText(/과거 정정 반영 -20,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/이월에서 남은 유효 재원 10,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/예산 잔여 80,000원/)).toBeTruthy();
+    expect(m.getBudgetCorrections).toHaveBeenCalledTimes(1);
+  });
+
+  it('이력 조회가 실패하면 정정 반영액이 있는 경우에만 보류(0으로 가정하지 않음)', async () => {
+    m.getBudgetCorrections.mockRejectedValue(new Error('down'));
+    const dlg = await openSingle();
+    fireEvent.click(within(dlg).getByRole('radio', { name: '용돈' }));
+    fireEvent.click(within(dlg).getByRole('checkbox'));
+    fireEvent.change(within(dlg).getByLabelText(/실제 남은 용돈/), { target: { value: '90000' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '비교하기' }));
+    expect(await within(dlg).findByText('계산 보류')).toBeTruthy();
+    expect(within(dlg).getByText(/정정 이력을 전부 확인하지 못/)).toBeTruthy();
+    expect(within(dlg).queryByText(/비교 기준/)).toBeNull();
+  });
+
+  it('정정이 없는 배정은 이력 조회가 실패해도 기존처럼 계산한다', async () => {
+    m.getBudgetPeriods.mockResolvedValue([SOURCE, period()]);
+    m.getBudgetCorrections.mockRejectedValue(new Error('down'));
+    const dlg = await openSingle();
+    fireEvent.click(within(dlg).getByRole('radio', { name: '용돈' }));
+    fireEvent.click(within(dlg).getByRole('checkbox'));
+    fireEvent.change(within(dlg).getByLabelText(/실제 남은 용돈/), { target: { value: '90000' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '비교하기' }));
+    expect(await within(dlg).findByText(/비교 기준 90,000원/)).toBeTruthy();
+  });
+
+  it('복수 비교: 같은 현재 재원 8만을 쓰고, 정정을 미래 기여·세 대안에 다시 더하지 않는다', async () => {
+    const dlg = await openMultiDlg();
+    fillMulti(dlg, '90000');
+    await within(dlg).findByTestId('plan-now');
+    const withJ = ['plan-now', 'plan-next', 'plan-collect'].map(id => within(dlg).getByTestId(id).textContent);
+    expect(withJ[0]).toMatch(/구매 몫 60,000원 \(확인 기준액 80,000원/);
+    expect(within(dlg).getByTestId('plan-basis').textContent).toMatch(/과거 정정 반영 -20,000원.*유효 예산 잔여 80,000원/);
+    cleanup();
+    // 같은 현재 재원(8만)을 정정 없이 만든 경우: 세 대안 문구가 글자 그대로 같아야 한다.
+    m.getBudgetPeriods.mockResolvedValue([SOURCE, period({}, alloc({ allocated: 120_000, carry_in: 30_000 }, [[101, 30_000], [102, 20_000]]))]);
+    const dlg2 = await openMultiDlg();
+    fillMulti(dlg2, '80000');
+    await within(dlg2).findByTestId('plan-now');
+    const base = ['plan-now', 'plan-next', 'plan-collect'].map(id => within(dlg2).getByTestId(id).textContent);
+    expect(withJ).toEqual(base);
+  });
+
+  it('복수 비교도 이력 근거가 없으면 보류하고 계획 결과를 만들지 않는다', async () => {
+    m.getBudgetCorrections.mockResolvedValue([ev({ applied_amount: -1 })]);
+    const dlg = await openMultiDlg();
+    fillMulti(dlg, '90000');
+    expect(await within(dlg).findByText('계산 보류')).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
   });
 });

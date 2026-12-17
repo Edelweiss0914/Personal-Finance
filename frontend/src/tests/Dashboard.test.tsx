@@ -6,6 +6,8 @@ vi.mock('../api', () => ({
   getCategories: vi.fn(),
   getAllTransactions: vi.fn(),
   getCurrentBudgetPeriod: vi.fn(),
+  getBudgetPeriodContext: vi.fn(),
+  getBudgetCorrections: vi.fn(),
   getPurposeFunds: vi.fn(),
   getObligations: vi.fn(),
   getCards: vi.fn(),
@@ -76,7 +78,15 @@ beforeAll(() => {
     }),
   });
 });
-beforeEach(() => { vi.resetAllMocks(); });
+beforeEach(() => {
+  vi.resetAllMocks();
+  m.getBudgetCorrections.mockResolvedValue([]);
+  // 기본: 기간 목록은 현재 기간 하나(실제 api는 한 번의 기간 조회에서 둘을 함께 돌려준다). 이월 경로 시험은 이를 덮어쓴다.
+  m.getBudgetPeriodContext.mockImplementation(async () => {
+    const period = await (m.getCurrentBudgetPeriod as () => Promise<{ id: number } | null>)();
+    return { period, periods: period ? [period] : [] };
+  });
+});
 afterEach(cleanup);
 
 function renderDash(s: FinancialState, period: typeof PERIOD | null = PERIOD) {
@@ -413,5 +423,228 @@ describe('D026 기간 표시 재현(이번 기간 카드)', () => {
   it('기간만 교체(같은 거래 배열): 환불 상세는 2기간 값 12,000원/3,000원을 가리킨다', () => {
     switchSameArray();
     expect(netRow()).toContain('실제 지출 12,000원 · 받은 환불 3,000원');
+  });
+});
+
+// ── D028: 마감 뒤 정정 반영분이 대시보드·M5에 한 번만 보이는지 (가상 합성 예시) ──────────
+// 필수 생활비: 새 배정 300,000 + 과거 정정 −20,000 = 유효 예산 280,000, 사용 100,000 → 남은 180,000.
+describe('D028 대시보드: 정정 반영 예산 표시와 M5', () => {
+  const CORR: Budget = {
+    ...RENT_BUDGET, targetAmount: 280_000, remaining: 180_000, allocated: 300_000, carryIn: 0,
+    correctionTotal: -20_000, balance: 180_000, overrun: 0, heldCorrections: 0,
+  };
+  const budgetRow = (name: string) => screen.getByText(name, { selector: 'td' }).closest('tr') as HTMLElement;
+
+  it('분류별 소비 표: 유효 예산과 원본·정정을 함께 보이고, 부족은 남은 예산 0원과 분리', () => {
+    const over: Budget = { ...CORR, id: 'b2', category: '식비', targetAmount: 100_000, recognizedExpense: 110_000, remaining: 0, balance: -10_000, overrun: 10_000, correctionTotal: 0, allocated: 100_000 };
+    renderDash(stateOf({ budgets: [CORR, over] }));
+    const row = budgetRow('필수 생활비').textContent ?? '';
+    expect(row).toContain('280,000원');
+    expect(row).toMatch(/원본 300,000원 · 정정 -20,000원/);
+    expect(row).toContain('180,000원');
+    const row2 = budgetRow('식비').textContent ?? '';
+    expect(row2).toContain('10,000원');       // 부족(초과)
+    expect(row2).not.toMatch(/정정/);          // 정정 0원이면 정정 줄을 만들지 않는다
+  });
+
+  it('M5: 정정이 반영된 필수예산 남은액 18만을 한 번만 확보하고 현금·카드채무·보호자금은 그대로', () => {
+    renderDash(stateOf({ budgets: [CORR] }));
+    check('포함 계좌 급여계좌');
+    check('필수 예산 필수 생활비');
+    expect(within(headline()).getByText('520,000원')).toBeTruthy();       // 100 − 20 − 10 − 18(남은 필수예산)
+    const detail = screen.getByTestId('spendable-detail');
+    expect(within(detail).getByText('포함 현금 잔액').closest('tr')?.textContent).toContain('1,000,000원');
+    expect(within(detail).getByText('카드 채무').closest('tr')?.textContent).toContain('100,000원');
+    expect(within(detail).getByText('보호 자금').closest('tr')?.textContent).toContain('200,000원');
+    expect(within(detail).getByText(/남은 필수예산/).closest('tr')?.textContent).toContain('180,000원');
+    expect(within(detail).getByText(/정정 반영 -20,000원.*이미 포함/)).toBeTruthy();
+  });
+
+  it('M5: 선택한 필수예산에 미반영 정정이 있으면 계산 보류와 이유, 선택하지 않은 예산의 보류는 영향 없음', () => {
+    const other: Budget = { ...RENT_BUDGET, id: 'b9', category: '취미', heldCorrections: 4 };
+    renderDash(stateOf({ budgets: [{ ...CORR, heldCorrections: 1 }, other] }));
+    check('포함 계좌 급여계좌');
+    check('필수 예산 필수 생활비');
+    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
+    expect(within(screen.getByTestId('spendable-detail')).getByText(/필수 생활비.*미반영 정정 1건|미반영 정정 1건.*필수 생활비/)).toBeTruthy();
+    // 같은 화면에서 문제 예산을 빼고 정상 예산만 고르면 계산한다(전역 차단 아님)
+    check('필수 예산 필수 생활비');
+    check('필수 예산 필수 생활비');
+    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
+  });
+
+  it('확인할 정보: 미반영 정정(건수)과 보류 여부를 읽지 못한 예산을 따로 알린다', () => {
+    renderDash(stateOf({ budgets: [{ ...CORR, heldCorrections: 2 }, { ...RENT_BUDGET, id: 'b3', category: '교통', heldCorrections: null }] }));
+    expect(screen.getByText(/필수 생활비: 마감 기간 거래 정정 2건이 아직 예산에 반영되지 않았습니다/)).toBeTruthy();
+    expect(screen.getByText(/교통: 미반영 정정 여부를 확인하지 못했습니다/)).toBeTruthy();
+  });
+});
+
+describe('D028 조회 상태(useFinancialData): 정정 필드와 보류 조회', () => {
+  const PERIOD_J = {
+    ...PERIOD,
+    allocations: [{
+      id: 7, category_id: 3, allocated: 300_000, carry_in: 0, protection_policy: 'spendable', total_budget: 280_000,
+      recognized_expense: 100_000, remaining: 180_000, overrun: 0, correction_total: -20_000, effective_carry_in: -20_000,
+      balance: 180_000, close_snapshot: null, held_correction_count: 0,
+      movements: [{ id: 1, kind: 'usage', amount: 100_000, note: null, transaction_id: 55 }],
+    }],
+  };
+  const heldEv = (id: number, category_id: number, period_id = 1) => ({
+    id, operation_id: id, operation: 'update', request_key: null, transaction_id: id, period_id, allocation_id: 70 + id, category_id,
+    usage_before: 0, usage_after: 1, delta_usage: 1, status: 'held', hold_reason: 'no_link', message: '보류', balance_at_close: null,
+    carry_out_at_close: null, corrected_balance: null, corrected_carry_out: null, target_period_id: null, target_allocation_id: null,
+    applied_amount: 0, resolved_at: null, resolved_by_event_id: null, created_at: '',
+  });
+  function happy() {
+    m.getAccounts.mockResolvedValue([{ id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000 }]);
+    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true }]);
+    m.getAllTransactions.mockResolvedValue([]);
+    m.getCurrentBudgetPeriod.mockResolvedValue(PERIOD_J);
+    m.getPurposeFunds.mockResolvedValue([]);
+    m.getObligations.mockResolvedValue([]);
+    m.getCards.mockResolvedValue([]);
+    m.getCardStatements.mockResolvedValue([]);
+    m.getPaymentPlans.mockResolvedValue({ as_of: '2027-01-13', items: [] });
+  }
+  const load = async () => {
+    const { result } = renderHook(() => useFinancialData());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    return result.current.state;
+  };
+
+  it('서버의 유효 예산·정정·잔액·부족을 부호 그대로 화면 상태로 옮기고 보류 목록을 한 번 읽는다', async () => {
+    happy();
+    const s = await load();
+    expect(s.budgets[0]).toMatchObject({
+      targetAmount: 280_000, allocated: 300_000, carryIn: 0, correctionTotal: -20_000, balance: 180_000,
+      remaining: 180_000, overrun: 0, recognizedExpense: 100_000, heldCorrections: 0,
+    });
+    expect(m.getBudgetCorrections).toHaveBeenCalledTimes(1);
+    expect(m.getBudgetCorrections).toHaveBeenCalledWith({ status: 'held', limit: 1000 });
+  });
+
+  it('같은 분류의 미해결 보류만 센다(다른 분류 보류는 이 예산에 붙이지 않는다)', async () => {
+    happy();
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3), heldEv(2, 3), heldEv(3, 99)]);
+    path({ 1: null, 2: 1 }, 3, 2);
+    const s = await load();
+    expect(s.budgets[0].heldCorrections).toBe(2);
+  });
+
+  // ── D029: M5 보류는 이 예산으로 이어지는 확정 이월 경로의 같은 분류 보류만 센다 ──
+  // 가상 경로: 기간1(마감) → 기간2(마감) → 기간3(진행 중, 분류3). 기간90은 이어지지 않은 옛 마감 기간.
+  function path(sources: Record<number, number | null | undefined>, currentId: number, currentSource: number | null | undefined, extra: number[] = []) {
+    const closed = Object.entries(sources).map(([id, src]) => ({
+      ...PERIOD, id: Number(id), status: 'closed', rollover_source_id: src, allocations: [],
+    }));
+    const current = { ...PERIOD_J, id: currentId, rollover_source_id: currentSource };
+    const stray = extra.map(id => ({ ...PERIOD, id, status: 'closed', rollover_source_id: null, allocations: [] }));
+    m.getCurrentBudgetPeriod.mockResolvedValue(current);
+    m.getBudgetPeriodContext.mockResolvedValue({ period: current, periods: [...closed, ...stray, current] });
+  }
+
+  it('D029 이월 경로의 조상(앞 기간·그 앞 기간) 같은 분류 보류는 센다', async () => {
+    happy();
+    path({ 1: null, 2: 1 }, 3, 2);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 2), heldEv(2, 3, 1)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(2);
+  });
+
+  it('D029 같은 분류라도 이월 경로와 무관한 옛 기간의 보류는 세지 않는다(현재 예산을 막지 않음)', async () => {
+    happy();
+    path({ 1: null, 2: 1 }, 3, 2, [90]);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 90)]);
+    const s = await load();
+    expect(s.budgets[0].heldCorrections).toBe(0);
+  });
+
+  it('D029 관련 보류 1건과 무관 보류 1건이 섞이면 관련 1건만 센다', async () => {
+    happy();
+    path({ 1: null, 2: 1 }, 3, 2, [90]);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 1), heldEv(2, 3, 90)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(1);
+  });
+
+  it('D029 경로 위 기간이라도 다른 분류의 보류는 세지 않는다', async () => {
+    happy();
+    path({ 1: null, 2: 1 }, 3, 2);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 99, 2), heldEv(2, 99, 1)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(0);
+  });
+
+  it('D029 경로가 끊겨(앞 기간이 목록에 없음) 같은 분류 보류의 관련 여부를 모르면 0이 아니라 null과 사유', async () => {
+    happy();
+    path({ 1: null }, 3, 2, [90]);   // 기간2가 목록에 없다
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 90)]);
+    const b = (await load()).budgets[0];
+    expect(b.heldCorrections).toBeNull();
+    expect(b.heldCorrectionsReason).toBe('path_unknown');
+  });
+
+  it('D029 이월 경로가 순환이면 null과 사유', async () => {
+    happy();
+    path({ 1: 3, 2: 1 }, 3, 2, [90]);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 90)]);
+    const b = (await load()).budgets[0];
+    expect(b.heldCorrections).toBeNull();
+    expect(b.heldCorrectionsReason).toBe('path_unknown');
+  });
+
+  it('D029 현재 기간의 이월 연결 정보가 아예 없으면(옛 응답) 같은 분류 보류는 null, 같은 분류 보류가 없으면 0', async () => {
+    happy();
+    path({}, 3, undefined, [90]);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 90)]);
+    expect((await load()).budgets[0].heldCorrections).toBeNull();
+    cleanup();
+    m.getBudgetCorrections.mockResolvedValue([heldEv(2, 99, 90)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(0);
+  });
+
+  it('D029 이월 연결이 없는 현재 기간(null)은 조상이 없다: 같은 분류 옛 보류도 세지 않는다', async () => {
+    happy();
+    path({}, 3, null, [90]);
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 90)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(0);
+  });
+
+  it('D029 이미 경로 안에서 관련 보류가 확인되면 다른 기간 근거가 불명확해도 그 건수는 숨기지 않는다', async () => {
+    happy();
+    path({ 2: 1 }, 3, 2);   // 기간1이 목록에 없어 경로가 끊김
+    m.getBudgetCorrections.mockResolvedValue([heldEv(1, 3, 2), heldEv(2, 3, 90)]);
+    expect((await load()).budgets[0].heldCorrections).toBe(1);
+  });
+
+  it('D029 보류 조회 실패/한도 도달은 사유가 구분된다(read_failed / incomplete)', async () => {
+    happy();
+    m.getBudgetCorrections.mockRejectedValue(new Error('down'));
+    let b = (await load()).budgets[0];
+    expect(b.heldCorrections).toBeNull();
+    expect(b.heldCorrectionsReason).toBe('read_failed');
+    cleanup();
+    m.getBudgetCorrections.mockResolvedValue(Array.from({ length: 1000 }, (_, i) => heldEv(i + 1, 99)));
+    b = (await load()).budgets[0];
+    expect(b.heldCorrections).toBeNull();
+    expect(b.heldCorrectionsReason).toBe('incomplete');
+  });
+
+  it('보류 조회가 실패하거나 한도만큼 와서 전체인지 모르면 0이 아니라 null(미확인), 핵심 조회는 ok 유지', async () => {
+    happy();
+    m.getBudgetCorrections.mockRejectedValue(new Error('down'));
+    let s = await load();
+    expect(s.budgets[0].heldCorrections).toBeNull();
+    expect(s.coreLoad).toBe('ok');
+    cleanup();
+    m.getBudgetCorrections.mockResolvedValue(Array.from({ length: 1000 }, (_, i) => heldEv(i + 1, 99)));
+    s = await load();
+    expect(s.budgets[0].heldCorrections).toBeNull();
+  });
+
+  it('정정 필드가 없는 옛 응답은 정정 0원으로 꾸미지 않고 값 없음(undefined)으로 둔다', async () => {
+    happy();
+    m.getCurrentBudgetPeriod.mockResolvedValue({ ...PERIOD_J, allocations: [{ ...PERIOD_J.allocations[0], correction_total: undefined, balance: undefined, held_correction_count: undefined }] });
+    const s = await load();
+    expect(s.budgets[0].correctionTotal).toBeUndefined();
+    expect(s.budgets[0].balance).toBeUndefined();
   });
 });

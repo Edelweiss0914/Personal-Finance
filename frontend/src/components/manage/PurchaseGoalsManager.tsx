@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Radio, Select, Table, Tag } from 'antd';
 import { PlusCircle } from 'lucide-react';
-import { getPurchaseGoals, createPurchaseGoal, updatePurchaseGoal, getBudgetPeriods, getCategories, getAllTransactions } from '../../api';
+import { getPurchaseGoals, createPurchaseGoal, updatePurchaseGoal, getBudgetPeriods, getCategories, getAllTransactions, getBudgetCorrections } from '../../api';
 import type { ApiBudgetPeriod, ApiCategory, ApiPurchaseGoal, ApiTransaction } from '../../api/types';
-import { computePurchaseAllowance, computeCurrentBasis, type AllowanceResult, type BasisResult } from '../../logic/purchaseAllowance';
+import { computePurchaseAllowance, computeCurrentBasis, signedWon, type AllowanceResult, type BasisResult, type CorrectionEvidence } from '../../logic/purchaseAllowance';
 import { computePurchasePlan, type PlanGoal, type PlanResult, type TargetJudgment, type SeqItem } from '../../logic/purchasePlan';
 
 /** 입력칸 → 금액. 빈칸은 null(미입력), 숫자 아닌 값은 NaN(잘못된 입력), 0은 확인한 0원. */
@@ -33,7 +33,22 @@ function localToday(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-interface CompareData { periods: ApiBudgetPeriod[]; categories: ApiCategory[]; transactions: ApiTransaction[] }
+interface CompareData {
+  periods: ApiBudgetPeriod[]; categories: ApiCategory[]; transactions: ApiTransaction[];
+  /** 마감 뒤 정정 이력 근거. null = 읽지 못함(정정 반영액이 0이 아닐 때만 계산을 막는다). */
+  corrections: CorrectionEvidence | null;
+}
+
+const CORRECTION_LIMIT = 1000;
+/** 정정 이력: 한도에 닿으면 일부만 받은 것이므로 complete=false로 두어 합계 근거로 쓰지 않는다. */
+async function readCorrections(): Promise<CorrectionEvidence | null> {
+  try {
+    const events = await getBudgetCorrections({ limit: CORRECTION_LIMIT });
+    return Array.isArray(events) ? { events, complete: events.length < CORRECTION_LIMIT } : null;
+  } catch {
+    return null;
+  }
+}
 
 const STATUS_LABELS: Record<string, string> = {
   wishlist: '위시리스트',
@@ -116,9 +131,9 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
     const seq = ++cmpSeq.current;
     setCmpLoading(true); setCmpError(false); setCmpData(null); setCmpResult(null);
     try {
-      const [periods, categories, transactions] = await Promise.all([getBudgetPeriods(), getCategories(), getAllTransactions()]);
+      const [periods, categories, transactions, corrections] = await Promise.all([getBudgetPeriods(), getCategories(), getAllTransactions(), readCorrections()]);
       if (seq !== cmpSeq.current) return;
-      setCmpData({ periods, categories, transactions });
+      setCmpData({ periods, categories, transactions, corrections });
     } catch {
       if (seq !== cmpSeq.current) return;
       setCmpError(true);
@@ -149,9 +164,9 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
     const seq = ++multiSeq.current;
     setMultiLoading(true); setMultiError(false); setMultiData(null); setMultiBasis(null);
     try {
-      const [periods, categories, transactions] = await Promise.all([getBudgetPeriods(), getCategories(), getAllTransactions()]);
+      const [periods, categories, transactions, corrections] = await Promise.all([getBudgetPeriods(), getCategories(), getAllTransactions(), readCorrections()]);
       if (seq !== multiSeq.current) return;
-      setMultiData({ periods, categories, transactions });
+      setMultiData({ periods, categories, transactions, corrections });
     } catch {
       if (seq !== multiSeq.current) return;
       setMultiError(true);
@@ -474,6 +489,15 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
             )}
             {multiPlan?.status === 'ok' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {multiBasis?.status === 'ok' && (
+                  <div data-testid="plan-basis" style={{ color: '#555' }}>
+                    현재 재원 {fmt(multiBasis.basis)} — 새 배정 {fmt(multiBasis.allocated)} · 받은 이월 {fmt(multiBasis.carryIn)}
+                    {multiBasis.correctionTotal !== 0 && ` · 과거 정정 반영 ${signedWon(multiBasis.correctionTotal)} · 이월에서 남은 유효 재원 ${fmt(multiBasis.effectiveCarryIn)}`}
+                    {` · 이번 기간 순사용 ${fmt(multiBasis.netUsed)} · 유효 예산 잔여 ${fmt(multiBasis.budgetRemaining)}`}
+                    {multiBasis.overrun > 0 && ` · 부족 ${fmt(multiBasis.overrun)}`}
+                    {` · 확인한 실제 남은 용돈 ${fmt(multiBasis.actualRemaining)}`}
+                  </div>
+                )}
                 <div>
                   비교 범위: 활성 목표 {eligibleGoals.length}개 중 {multiGoals.length}개 선택
                   {multiGoals.length === eligibleGoals.length ? '(전체 비교)' : '(일부 비교)'}
@@ -601,10 +625,12 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
                   : <div style={{ fontWeight: 600 }}>구매 가정 후 {fmt(cmpResult.leftover)} 남음</div>}
                 <div>새 배정 {fmt(cmpResult.allocated)}</div>
                 <div>받은 이월 {fmt(cmpResult.carryIn)}</div>
+                {cmpResult.correctionTotal !== 0 && <div>과거 정정 반영 {signedWon(cmpResult.correctionTotal)}</div>}
+                {cmpResult.correctionTotal !== 0 && <div>이월에서 남은 유효 재원 {fmt(cmpResult.effectiveCarryIn)}</div>}
                 <div>이번 기간 순사용 {fmt(cmpResult.netUsed)}</div>
                 <div>예산 잔여 {fmt(cmpResult.budgetRemaining)}</div>
                 <div>확인한 실제 남은 용돈 {fmt(cmpResult.actualRemaining)}</div>
-                {cmpResult.overrun > 0 && <div style={{ color: '#d4380d' }}>예산을 {fmt(cmpResult.overrun)} 초과해 사용했습니다.</div>}
+                {cmpResult.overrun > 0 && <div style={{ color: '#d4380d' }}>예산을 {fmt(cmpResult.overrun)} 초과해 사용했습니다(부족 {fmt(cmpResult.overrun)}).</div>}
                 <div style={{ color: '#888' }}>예산 잔여와 확인한 금액 중 작은 값을 기준으로 한 비교이며 구매 결정이 아닙니다. 아무것도 저장·예약되지 않습니다.</div>
               </div>
             )}

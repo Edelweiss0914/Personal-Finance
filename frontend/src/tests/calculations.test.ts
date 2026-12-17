@@ -676,3 +676,81 @@ describe('M5 자유소비 가능액: 보류', () => {
     expect(r.basis).toMatchObject({ referenceDate: '2027-01-13', periodStart: '2027-01-10', periodEnd: '2027-02-09', accountIds: ['cash'], budgetIds: ['rent'] });
   });
 });
+
+// ── D028: 마감 뒤 정정 반영분(J)과 M5 (가상 합성 예시) ───────────────────────────────
+// 필수예산 '필수 생활비': 새 배정 300,000 + 정정 −20,000 = 유효 280,000, 사용 100,000 → 남은 180,000.
+describe('M5 D028 정정 반영 필수예산', () => {
+  const corrected = (over: Partial<Budget> = {}): Budget => ({
+    ...budgetOf('rent', 280_000, 100_000, ['tx-card']),
+    allocated: 300_000, carryIn: 0, correctionTotal: -20_000, balance: 180_000, overrun: 0, heldCorrections: 0, ...over,
+  });
+  const pendingWith = (r: ReturnType<typeof spendableAmount>, re: RegExp) => {
+    expect(r.status).toBe('pending');
+    expect(r.amount).toBeNull();
+    expect(r.reasons.join(' | ')).toMatch(re);
+  };
+
+  it('정정 −2만이 이미 필수예산 남은액에 들어 있다: 한 번만 반영, 현금·카드채무·보호자금은 그대로', () => {
+    const r = spendableAmount(base({ budgets: [corrected()] }), PERIOD, scope());
+    expect(r.status).toBe('ok');
+    expect(r.parts).toMatchObject({ cash: 1_000_000, protectedTotal: 200_000, cardDebt: 100_000, obligations: 0, plans: 0, budgetReserve: 180_000 });
+    expect(r.amount).toBe(1_000_000 - 200_000 - 100_000 - 180_000);
+    expect(r.notes.join(' ')).toMatch(/정정 반영 -20,000원.*이미 포함.*추가 공제 0원/);
+  });
+
+  it('정정이 +5천(양수)이면 부호를 지켜 남은액이 늘고 현금은 그대로', () => {
+    const r = spendableAmount(base({ budgets: [corrected({ targetAmount: 305_000, remaining: 205_000, balance: 205_000, correctionTotal: 5_000 })] }), PERIOD, scope());
+    expect(r.parts).toMatchObject({ cash: 1_000_000, budgetReserve: 205_000 });
+    expect(r.notes.join(' ')).toMatch(/정정 반영 \+5,000원/);
+  });
+
+  it('부족(초과) 예산은 남은액 0원, 부족액은 새 의무로 더하지 않고 알림만', () => {
+    const over = corrected({ targetAmount: 280_000, recognizedExpense: 290_000, remaining: 0, balance: -10_000, overrun: 10_000 });
+    const r = spendableAmount(base({ budgets: [over] }), PERIOD, scope());
+    expect(r.status).toBe('ok');
+    expect(r.parts).toMatchObject({ obligations: 0, budgetReserve: 0 });
+    expect(r.amount).toBe(1_000_000 - 200_000 - 100_000);
+    expect(r.notes.join(' ')).toMatch(/부족 10,000원.*더하지 않았습니다/);
+  });
+
+  it('같은 필수예산 안의 별도 공제분은 정정 반영 남은액에서 0원까지만 줄인다(이중 공제 없음)', () => {
+    const s = base({ budgets: [corrected()], obligations: [{ ...makeObligation('o1', 80_000), accountId: 'cash' }] });
+    const r = spendableAmount(s, PERIOD, scope({ itemBudgets: { 'obl:o1': 'rent' } }));
+    expect(r.parts).toMatchObject({ obligations: 80_000, budgetReserve: 100_000 });
+    expect(r.amount).toBe(1_000_000 - 200_000 - 100_000 - 80_000 - 100_000);
+  });
+
+  it('선택한 필수예산에 미반영 정정(보류)이 있으면 가용액을 보류한다', () => {
+    pendingWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: 2 })] }), PERIOD, scope()), /미반영 정정 2건.*rent.*보류/);
+  });
+
+  it('보류 여부를 읽지 못했으면(null) 0건으로 보지 않고 보류한다', () => {
+    pendingWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: null })] }), PERIOD, scope()), /정정.*확인하지 못/);
+  });
+
+  it('선택하지 않은 예산의 보류는 가용액을 막지 않는다(전역 차단 없음)', () => {
+    const other: Budget = { ...budgetOf('fun', 100_000, 0), heldCorrections: 3 };
+    const r = spendableAmount(base({ budgets: [corrected(), other] }), PERIOD, scope());
+    expect(r.status).toBe('ok');
+    expect(r.parts?.budgetReserve).toBe(180_000);
+  });
+
+  it('서버 잔액·예산·정정 값이 서로 맞지 않으면 보류', () => {
+    pendingWith(spendableAmount(base({ budgets: [corrected({ balance: 170_000 })] }), PERIOD, scope()), /맞지 않/);
+    pendingWith(spendableAmount(base({ budgets: [corrected({ remaining: 150_000 })] }), PERIOD, scope()), /맞지 않/);
+  });
+
+  it('정정 필드가 없는 예산(옛 응답·합성)은 기존 계산 그대로', () => {
+    const r = spendableAmount(base(), PERIOD, scope());
+    expect(r.status).toBe('ok');
+    expect(r.amount).toBe(500_000);
+  });
+
+  it('같은 입력으로 두 번 계산해도 같다(입력을 바꾸지 않음)', () => {
+    const s = base({ budgets: [corrected()] });
+    const a = spendableAmount(s, PERIOD, scope());
+    const b = spendableAmount(s, PERIOD, scope());
+    expect(b.amount).toBe(a.amount);
+    expect(s.budgets[0].remaining).toBe(180_000);
+  });
+});

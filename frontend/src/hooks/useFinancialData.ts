@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FinancialState, Account, PurposeFund, Transaction, Budget, Obligation, CardSummary, PaymentPlanItem } from '../types/finance';
 import {
   getAccounts, getCategories, getAllTransactions,
-  getCurrentBudgetPeriod, getPurposeFunds, getObligations,
-  getCards, getCardStatements, getPaymentPlans,
+  getBudgetPeriodContext, getPurposeFunds, getObligations,
+  getCards, getCardStatements, getPaymentPlans, getBudgetCorrections,
 } from '../api';
 import type {
   ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod, ApiPurposeFund, ApiObligation,
-  ApiCard, ApiCardStatement, ApiPaymentPlan,
+  ApiCard, ApiCardStatement, ApiPaymentPlan, ApiCorrectionEvent,
 } from '../api/types';
 
 function mapAccount(a: ApiAccount): Account {
@@ -65,15 +65,62 @@ function mapTransaction(t: ApiTransaction, categoryMap: Map<number, string>): Tr
   };
 }
 
-function mapBudget(alloc: ApiBudgetPeriod['allocations'][number], period: ApiBudgetPeriod, categoryMap: Map<number, string>): Budget {
+/** 미해결 보류 목록 조회 한도. 이 한도만큼 받으면 전체인지 알 수 없으므로 0건으로 보지 않는다. */
+export const HELD_CORRECTION_LIMIT = 1000;
+
+/** 미해결 보류 이력. unreadable이면 읽지 못했거나(read_failed) 일부만 받아(incomplete) 전체를 모른다. */
+export type HeldEvidence = { events: ApiCorrectionEvent[] } | { unreadable: 'read_failed' | 'incomplete' };
+
+/**
+ * 이 예산(현재 기간·분류)에 영향을 주는 미해결 보류 건수. 이 예산으로 이어지는 확정 이월 경로
+ * (rollover_source_id를 따라 올라간 조상 기간)에서 생긴 같은 분류의 보류만 센다.
+ * 다른 분류의 보류, 경로와 무관한 옛 기간의 보류는 막지 않는다.
+ * 같은 분류 보류가 있는데 경로가 끊김·순환·연결 정보 없음이면 0으로 추정하지 않고 null(path_unknown)로 둔다.
+ */
+export function countRelevantHeld(
+  categoryId: number, period: ApiBudgetPeriod, periods: ApiBudgetPeriod[], evidence: HeldEvidence,
+): { count: number | null; reason?: NonNullable<Budget['heldCorrectionsReason']> } {
+  if ('unreadable' in evidence) return { count: null, reason: evidence.unreadable };
+  const same = evidence.events.filter(e => e.category_id === categoryId);
+  if (same.length === 0) return { count: 0 };
+  const ancestors = new Set<number>();
+  const seen = new Set<number>([period.id]);
+  let cur: ApiBudgetPeriod = period;
+  let complete = false;
+  for (;;) {
+    const src = cur.rollover_source_id;
+    if (src === null) { complete = true; break; }          // 이월로 만들어지지 않은 기간: 조상 없음(확인된 끝)
+    if (src === undefined) break;                           // 연결 정보를 받지 못함
+    const next = periods.find(p => p.id === src);
+    if (!next || seen.has(src)) break;                      // 끊김 또는 순환
+    seen.add(src); ancestors.add(src); cur = next;
+  }
+  const relevant = same.filter(e => ancestors.has(e.period_id)).length;
+  if (complete || relevant > 0) return { count: relevant };
+  return { count: null, reason: 'path_unknown' };
+}
+
+function mapBudget(
+  alloc: ApiBudgetPeriod['allocations'][number], period: ApiBudgetPeriod, periods: ApiBudgetPeriod[],
+  categoryMap: Map<number, string>, held: HeldEvidence,
+): Budget {
+  const h = countRelevantHeld(alloc.category_id, period, periods, held);
   return {
     id: String(alloc.id),
     category: categoryMap.get(alloc.category_id) ?? `카테고리 #${alloc.category_id}`,
     periodStart: new Date(period.start_date),
     periodEnd: new Date(period.end_date),
+    // total_budget은 서버가 계산한 유효 예산(새 배정 + 원본 이월 + 반영된 정정). 여기서 정정을 다시 더하지 않는다.
     targetAmount: alloc.total_budget,
     recognizedExpense: alloc.recognized_expense,
     remaining: alloc.remaining,
+    allocated: alloc.allocated,
+    carryIn: alloc.carry_in,
+    correctionTotal: alloc.correction_total,
+    balance: alloc.balance,
+    overrun: alloc.overrun,
+    heldCorrections: h.count,
+    ...(h.reason ? { heldCorrectionsReason: h.reason } : {}),
     // 예산 사용에 반영된 거래 ID. 서버가 기록을 주지 않으면 빈 목록이 아니라 '근거 없음(undefined)'.
     usageTransactionIds: alloc.movements
       ? alloc.movements.filter(mv => mv.kind === 'usage' && mv.transaction_id !== null).map(mv => String(mv.transaction_id))
@@ -157,14 +204,15 @@ export function useFinancialData(): FinancialDataState {
     if (!initialDone.current) setLoading(true);
     setError(null);
     try {
-      const [accounts, categories, transactions, period, purposeFunds, obligations] = await Promise.all([
+      const [accounts, categories, transactions, periodContext, purposeFunds, obligations] = await Promise.all([
         getAccounts(),
         getCategories(),
         getAllTransactions(200),
-        getCurrentBudgetPeriod(),
+        getBudgetPeriodContext(),
         getPurposeFunds(),
         getObligations(false),
       ]);
+      const { period, periods } = periodContext;
 
       const categoryMap = new Map<number, string>(
         (categories as ApiCategory[]).map(c => [c.id, c.name])
@@ -185,6 +233,19 @@ export function useFinancialData(): FinancialDataState {
         paymentPlans = null;
       }
 
+      // 마감 뒤 정정 중 아직 반영되지 않은(보류) 건: 실패하거나 한도만큼 받아 전체를 알 수 없으면 null(미확인).
+      let held: HeldEvidence = { unreadable: 'read_failed' };
+      if (period) {
+        try {
+          const rows = await getBudgetCorrections({ status: 'held', limit: HELD_CORRECTION_LIMIT });
+          held = Array.isArray(rows)
+            ? (rows.length < HELD_CORRECTION_LIMIT ? { events: rows } : { unreadable: 'incomplete' })
+            : { unreadable: 'read_failed' };
+        } catch {
+          held = { unreadable: 'read_failed' };
+        }
+      }
+
       if (my !== seq.current) return;
       setCurrentPeriod(period);
       setState({
@@ -192,7 +253,7 @@ export function useFinancialData(): FinancialDataState {
         purposeFunds: (purposeFunds as ApiPurposeFund[]).map(mapPurposeFund),
         transactions: (transactions as ApiTransaction[]).map(t => mapTransaction(t, categoryMap)),
         budgets: period
-          ? (period as ApiBudgetPeriod).allocations.map(a => mapBudget(a, period, categoryMap))
+          ? (period as ApiBudgetPeriod).allocations.map(a => mapBudget(a, period, periods, categoryMap, held))
           : [],
         obligations: (obligations as ApiObligation[]).map(o => mapObligation(o, categoryMap)),
         referenceDate: new Date(),

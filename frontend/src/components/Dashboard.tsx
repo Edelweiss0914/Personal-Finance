@@ -81,6 +81,12 @@ function fmtSigned(n: number): string {
   return (n < 0 ? '-' : '') + Math.abs(n).toLocaleString('ko-KR') + '원';
 }
 
+/** 분류별 소비 표의 한 줄. 예산(targetAmount)은 유효 예산이며 정정을 다시 더하지 않는다. */
+interface BudgetRow {
+  key: string; category: string; targetAmount: number; recognizedExpense: number; remaining: number; overrun: number;
+  allocated?: number; carryIn?: number; correctionTotal?: number;
+}
+
 function fmtDate(d: Date): string {
   return d.toLocaleDateString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' });
 }
@@ -218,7 +224,19 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
   // ── Budget table ──────────────────────────────────────────────────
   const budgetColumns = [
     { title: '분류', dataIndex: 'category', key: 'category' },
-    { title: '예산', dataIndex: 'targetAmount', key: 'targetAmount', align: 'right' as const, render: (v: number) => <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span> },
+    {
+      title: '예산(유효)', dataIndex: 'targetAmount', key: 'targetAmount', align: 'right' as const,
+      render: (v: number, row: BudgetRow) => (
+        <span style={{ fontVariantNumeric: 'tabular-nums', display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+          <span>{fmt(v)}</span>
+          {row.correctionTotal !== undefined && row.correctionTotal !== 0 && row.allocated !== undefined && row.carryIn !== undefined && (
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {`원본 ${fmt(row.allocated + row.carryIn)} · 정정 ${row.correctionTotal > 0 ? '+' : ''}${fmtSigned(row.correctionTotal)}`}
+            </Text>
+          )}
+        </span>
+      ),
+    },
     { title: '소비', dataIndex: 'recognizedExpense', key: 'recognizedExpense', align: 'right' as const, render: (v: number) => <span style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</span> },
     {
       title: '남은 예산',
@@ -230,7 +248,7 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
       ),
     },
     {
-      title: '초과',
+      title: '부족(초과)',
       dataIndex: 'overrun',
       key: 'overrun',
       align: 'right' as const,
@@ -240,13 +258,17 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     },
   ];
 
-  const budgetData = state.budgets.map(b => ({
+  const budgetData: BudgetRow[] = state.budgets.map(b => ({
     key: b.id,
     category: b.category,
     targetAmount: b.targetAmount,
     recognizedExpense: b.recognizedExpense,
+    // 정정이 이미 targetAmount(유효 예산)에 들어 있으므로 여기서 다시 더하지 않는다. 남은 예산과 부족은 분리해 표시한다.
     remaining: Math.max(b.targetAmount - b.recognizedExpense, 0),
     overrun: budgetOverrun(b),
+    allocated: b.allocated,
+    carryIn: b.carryIn,
+    correctionTotal: b.correctionTotal,
   }));
 
   // ── 자유소비 가능액 상세: 같은 계산 결과(spend)로 요약과 상세를 그린다 ─────────────
@@ -320,6 +342,14 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
     const sum = unbudgetedRefunds.reduce((acc, t) => acc + -periodAmount(t), 0);
     checkItems.push({ key: 'refund-no-budget', icon: <Info size={14} strokeWidth={1.5} />, text: `예산에는 반영되지 않은 환불 ${unbudgetedRefunds.length}건 (${fmt(sum)}): 이 기간에 같은 분류의 예산 배정이 없어 원장·소비에는 반영됐지만 예산 사용액은 그대로입니다`, color: '#2563eb' });
   }
+  // 마감 뒤 거래 정정이 예산에 반영되지 않고 보류된 분류. 읽지 못한 경우는 0건으로 보지 않는다.
+  state.budgets.forEach(b => {
+    if (b.heldCorrections === null) {
+      checkItems.push({ key: `held-unk-${b.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `${b.category}: 미반영 정정 여부를 확인하지 못했습니다 (0건으로 보지 않음)`, color: '#d97706' });
+    } else if (typeof b.heldCorrections === 'number' && b.heldCorrections > 0) {
+      checkItems.push({ key: `held-${b.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `${b.category}: 마감 기간 거래 정정 ${b.heldCorrections}건이 아직 예산에 반영되지 않았습니다 (거래는 저장됨). 예산 관리에서 '미반영 차액 다시 확인'을 하세요`, color: '#d97706' });
+    }
+  });
   if (unconfirmedCount > 0) {
     checkItems.push({ key: 'unconfirmed-cancel', icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미연결 취소 내역 ${unconfirmedCount}건: 소비·수입 합계가 미확정입니다 (자동 정정하지 않음)`, color: '#d97706' });
   }

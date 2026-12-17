@@ -64,6 +64,27 @@ export interface Budget {
   remaining?: number;
   /** 이 예산 사용에 반영된 거래 ID. undefined = 근거를 받지 못함(없음과 구분). */
   usageTransactionIds?: string[];
+  // ── D028: 마감 뒤 정정. targetAmount는 이미 유효 예산(= 새 배정 + 받은 원본 이월 + 정정 반영)이다. ──
+  /** 새 배정(원본) */
+  allocated?: number;
+  /** 받은 확정 이월(원본, 정정으로 덮어쓰지 않음) */
+  carryIn?: number;
+  /** 실제 반영된 과거 정정의 부호 있는 합. undefined = 받지 못함(0이 아님). */
+  correctionTotal?: number;
+  /** 부호 있는 잔액(= targetAmount − recognizedExpense). 음수면 부족. */
+  balance?: number;
+  /** 부족액 = max(−balance, 0). 남은 예산(remaining)과 따로 둔다. */
+  overrun?: number;
+  /**
+   * 이 예산의 분류에서 아직 반영되지 않은(보류) 정정 건수.
+   * undefined = 확인하지 않음(합성·옛 자료), null = 읽지 못했거나 전체인지 알 수 없음(0건으로 보지 않는다).
+   */
+  heldCorrections?: number | null;
+  /**
+   * heldCorrections가 null인 이유. read_failed = 보류 목록 조회 실패, incomplete = 한도만큼 받아 전체를 모름,
+   * path_unknown = 같은 분류 보류가 있으나 이 예산으로 이어지는 이월 경로(끊김·순환·연결 정보 없음)를 확인할 수 없음.
+   */
+  heldCorrectionsReason?: 'read_failed' | 'incomplete' | 'path_unknown';
 }
 
 /** 화면용 납부 예정(M4). 표시·계산 전용이며 소비·채무·의무를 만들지 않는다. */

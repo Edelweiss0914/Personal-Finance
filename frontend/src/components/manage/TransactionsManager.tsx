@@ -1,14 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
-import { getAllTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories } from '../../api';
+import { getAllTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories, getBudgetCorrectionOperation } from '../../api';
 import { TodayInput } from '../TodayInput';
-import { ApiError } from '../../api/client';
-import type { ApiTransaction, ApiAccount, ApiCategory, TransactionCreate } from '../../api/types';
+import { ApiError, newRequestKey, apiErrorDetail } from '../../api/client';
+import type { ApiTransaction, ApiAccount, ApiCategory, ApiCorrectionOperation, TransactionCreate } from '../../api/types';
 
 const { Text } = Typography;
 
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
+function fmtSigned(n: number) { return n > 0 ? `+${fmt(n)}` : n < 0 ? `-${fmt(-n)}` : fmt(0); }
+
+/** 같은 내용인지 비교하는 지문: 값이 없는 칸(undefined·빈 문자열)은 보내지 않는 칸과 같다. */
+function fingerprint(obj: Record<string, unknown>): string {
+  return JSON.stringify(Object.entries(obj).filter(([, v]) => v !== undefined && v !== null && v !== '').sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** 거래 저장·수정·삭제 뒤 마감된 예산 기간에 생긴 일을 사용자에게 알리는 문구. 영향이 없으면 null. */
+interface CorrectionNotice { type: 'success' | 'info' | 'warning'; lines: string[] }
+
+const STALE_CATEGORY = '분류가 현재 저장된 분류와 달라';
 
 const KIND_LABELS: Record<string, { label: string; color: string }> = {
   income:            { label: '수입',    color: 'green'  },
@@ -72,6 +83,17 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [modalError, setModalError] = useState<string | null>(null);
   // 환불 저장 후 결과 안내: 예산 반영 여부를 숨기지 않는다.
   const [refundNotice, setRefundNotice] = useState<{ type: 'success' | 'warning'; text: string } | null>(null);
+  // 마감된 예산 기간에 미친 영향(반영·영향 없음·보류). 거래 저장 성공과 예산 반영 보류를 구분해 보여준다.
+  const [correctionNotice, setCorrectionNotice] = useState<CorrectionNotice | null>(null);
+  // 같은 쓰기의 재시도에는 같은 키·같은 내용, 다른 쓰기에는 새 키. 성공하면 비운다.
+  const pendingKeys = useRef(new Map<string, { fp: string; key: string }>());
+  function keyFor(scope: string, fp: string): string {
+    const cur = pendingKeys.current.get(scope);
+    if (cur && cur.fp === fp) return cur.key;
+    const key = newRequestKey();
+    pendingKeys.current.set(scope, { fp, key });
+    return key;
+  }
   // StrictMode runs effect cleanup and then the effect again; re-arm the flag on every run.
   useEffect(() => {
     mounted.current = true;
@@ -86,7 +108,12 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         const parsed = JSON.parse(e.message) as { detail?: unknown };
         if (typeof parsed.detail === 'string') reason = parsed.detail;
       } catch { /* not JSON: keep the raw text */ }
-      return `서버 응답 ${e.status}: ${reason.slice(0, 200)}`;
+      const base = `서버 응답 ${e.status}: ${reason.slice(0, 200)}`;
+      // 오래된 화면의 분류 변경: 아무것도 저장되지 않았으니 목록을 새로 확인하도록 안내한다.
+      if (e.status === 409 && reason.includes(STALE_CATEGORY)) {
+        return `${base} — 다른 화면에서 분류가 바뀌었습니다. 목록을 다시 읽었으니 창을 닫고 편집을 다시 열어 현재 분류를 확인한 뒤 저장하세요.`;
+      }
+      return base;
     }
     // Network-level failure: the server may or may not have processed the request.
     return '서버 처리 여부를 확인하지 못했습니다. 목록을 다시 조회해 확인한 뒤 필요할 때만 다시 시도하세요.';
@@ -148,13 +175,41 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     return true;
   }
 
+  /** 영수증(events)을 사용자 문구로. 마감 기간에 영향이 없으면 null. replayed면 새로 반영하지 않았음을 먼저 알린다. */
+  function describeCorrection(verb: '저장' | '삭제', op: ApiCorrectionOperation | null | undefined): CorrectionNotice | null {
+    if (!op || !Array.isArray(op.events) || op.events.length === 0) return null;
+    const lines: string[] = [];
+    let type: CorrectionNotice['type'] = 'info';
+    if (op.replayed) lines.push('이미 처리된 같은 요청이라 이전 결과를 보여줍니다. 다시 반영하지 않았습니다.');
+    for (const ev of op.events) {
+      const cat = categoryMap.get(ev.category_id) ?? `분류 #${ev.category_id}`;
+      const usage = `${cat}의 마감 기간 순사용이 ${fmt(ev.usage_before)} → ${fmt(ev.usage_after)}로 바뀌었습니다`;
+      if (ev.status === 'held') {
+        type = 'warning';
+        lines.push(`거래는 ${verb}되었습니다. 지난 마감 기간 ${usage}. 예산 반영은 보류되었습니다 — ${ev.message ?? '사유를 받지 못했습니다.'} 예산 관리 > 기간 상세의 '미반영 차액 다시 확인'으로 다시 확인할 수 있습니다.`);
+      } else if (ev.status === 'applied') {
+        if (type !== 'warning') type = 'success';
+        lines.push(`거래가 ${verb}되었습니다. 지난 마감 기간 ${usage}. 현재 기간 예산에 ${fmtSigned(ev.applied_amount)} 반영되었습니다 (원래 마감 기록은 그대로 보존됩니다).`);
+      } else {
+        lines.push(`거래가 ${verb}되었습니다. 지난 마감 기간 ${usage}. 이월액은 달라지지 않아 현재 기간 예산은 그대로입니다.`);
+      }
+    }
+    return { type, lines };
+  }
+
   async function handleCreate(values: TransactionCreate) {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     try {
-      const ok = await runWrite('거래 추가', () => createTransaction(values), true);
+      // 응답이 유실돼 같은 내용을 다시 보내면 같은 키라 서버가 첫 결과를 돌려준다. 내용이 다르면 새 키.
+      const body: TransactionCreate = { ...values, request_key: keyFor('create', fingerprint(values as unknown as Record<string, unknown>)) };
+      const saved: { row?: ApiTransaction } = {};
+      setCorrectionNotice(null);
+      const ok = await runWrite('거래 추가', async () => { saved.row = await createTransaction(body); }, true);
       if (ok && mounted.current) {
+        pendingKeys.current.delete('create');
+        setCorrectionNotice(describeCorrection('저장', saved.row?.budget_correction));
         setCreateOpen(false);
         createForm.resetFields();
       }
@@ -166,12 +221,28 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     submittingRef.current = true;
     setSubmitting(true);
     try {
-      const ok = await runWrite('거래 편집', () => updateTransaction(editTarget.id, {
+      const patch = {
         merchant: values.merchant || undefined,
         memo: values.memo || undefined,
         category_id: values.category_id || undefined,
-      }), true);
+        // 화면이 본 분류. 다른 곳에서 바뀌었으면 서버가 409로 막는다(분류가 없던 거래는 확인값이 없다).
+        expected_category_id: editTarget.category_id ?? undefined,
+      };
+      const scope = `edit:${editTarget.id}`;
+      const body = { ...patch, request_key: keyFor(scope, fingerprint(patch)) };
+      const saved: { row?: ApiTransaction } = {};
+      setCorrectionNotice(null);
+      const ok = await runWrite('거래 편집', async () => {
+        try {
+          saved.row = await updateTransaction(editTarget.id, body);
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409 && (apiErrorDetail(e) ?? '').includes(STALE_CATEGORY)) void load();
+          throw e;
+        }
+      }, true);
       if (ok && mounted.current) {
+        pendingKeys.current.delete(scope);
+        setCorrectionNotice(describeCorrection('저장', saved.row?.budget_correction));
         setEditTarget(null);
         editForm.resetFields();
       }
@@ -179,7 +250,19 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   }
 
   async function handleDelete(id: number) {
-    await runWrite('거래 삭제', () => deleteTransaction(id));
+    const scope = `delete:${id}`;
+    const key = keyFor(scope, '');
+    setCorrectionNotice(null);
+    const ok = await runWrite('거래 삭제', () => deleteTransaction(id, key));
+    if (!ok) return;
+    pendingKeys.current.delete(scope);
+    // 204에는 본문이 없다. 마감 기간에 미친 영향은 저장된 영수증에서 읽는다. 읽기 실패는 삭제 실패가 아니다.
+    try {
+      const op = await getBudgetCorrectionOperation(key);
+      if (mounted.current) setCorrectionNotice(describeCorrection('삭제', op));
+    } catch {
+      if (mounted.current) setCorrectionNotice({ type: 'warning', lines: ['삭제는 완료되었습니다. 마감 기간 정정 결과를 읽지 못했습니다. 삭제를 다시 보내지 않았으니 예산 관리의 정정 이력에서 확인하세요.'] });
+    }
   }
 
   /** 수입·이체·카드대금 납부: 부분환불 없이 전액 취소만. 확인한 남은 금액을 함께 보낸다. */
@@ -382,6 +465,13 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
       )}
       {refundNotice && (
         <Alert type={refundNotice.type} showIcon closable style={{ marginBottom: 12 }} message={refundNotice.text} onClose={() => setRefundNotice(null)} />
+      )}
+      {correctionNotice && (
+        <Alert
+          data-testid="correction-notice" type={correctionNotice.type} showIcon closable style={{ marginBottom: 12 }}
+          message={<div>{correctionNotice.lines.map(l => <div key={l}>{l}</div>)}</div>}
+          onClose={() => setCorrectionNotice(null)}
+        />
       )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>

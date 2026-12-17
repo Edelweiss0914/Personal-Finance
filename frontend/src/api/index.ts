@@ -9,6 +9,8 @@ import type {
   ApiCardStatement, ApiStatementCandidates, StatementCreate, StatementPaymentBody,
   RolloverBody, RolloverResult,
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
+  ApiCorrectionEvent, ApiCorrectionOperation, ApiRecheckResult, CorrectionQuery, UsageLinkParams, UsageLinkResult,
+  TransactionUpdateBody,
 } from './types';
 
 // Accounts
@@ -34,9 +36,11 @@ export const getTransactions = (params?: { limit?: number; offset?: number }) =>
 };
 export const createTransaction = (body: TransactionCreate) =>
   api.post<ApiTransaction>('/transactions', body);
-export const updateTransaction = (id: number, body: { merchant?: string; memo?: string; category_id?: number }) =>
+export const updateTransaction = (id: number, body: TransactionUpdateBody) =>
   api.patch<ApiTransaction>(`/transactions/${id}`, body);
-export const deleteTransaction = (id: number) => api.delete(`/transactions/${id}`);
+// DELETE는 204(본문 없음). 요청 키는 쿼리이며, 결과는 getBudgetCorrectionOperation(key)로 읽는다.
+export const deleteTransaction = (id: number, requestKey?: string) =>
+  api.delete(`/transactions/${id}${requestKey ? `?request_key=${encodeURIComponent(requestKey)}` : ''}`);
 // 환불/취소는 원거래 기준으로 서버가 종류·계좌를 정한다. amount 없음 = 남은 전액.
 export type ReverseBody = { occurred_on: string; memo?: string; amount?: number; expected_remaining?: number };
 export const reverseTransaction = (id: number, body: ReverseBody) =>
@@ -58,10 +62,15 @@ export const getAllTransactions = async (pageSize = 200, maxPages = 500): Promis
 export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-periods');
 // 진행 중인 기간이 정확히 하나일 때만 현재 예산으로 쓴다. 없거나 겹쳐 하나로 정할 수 없으면
 // 예정 기간 등 다른 예산을 대신 보여주지 않는다 (예정은 예산 관리 화면에서 확인).
-export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => {
-  const periods = await getBudgetPeriods();
+function pickCurrent(periods: ApiBudgetPeriod[]): ApiBudgetPeriod | null {
   const open = periods.filter(p => p.status === 'open');
   return open.length === 1 ? open[0] : null;
+}
+export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => pickCurrent(await getBudgetPeriods());
+// 현재 기간과 같은 한 번의 조회에서 받은 전체 기간 목록(이월 경로 확인용). 선택 규칙은 getCurrentBudgetPeriod와 같다.
+export const getBudgetPeriodContext = async (): Promise<{ period: ApiBudgetPeriod | null; periods: ApiBudgetPeriod[] }> => {
+  const periods = await getBudgetPeriods();
+  return { period: pickCurrent(periods), periods };
 };
 export const rolloverBudgetPeriod = (id: number, body: RolloverBody) =>
   api.post<RolloverResult>(`/budget-periods/${id}/rollover`, body);
@@ -72,6 +81,32 @@ export const createBudgetPeriod = (body: {
   end_date: string;
   allocations?: { category_id: number; allocated: number; protection_policy?: string }[];
 }) => api.post<ApiBudgetPeriod>('/budget-periods', body);
+
+// D027/D028 마감 뒤 정정 이력. 목록은 최신순이며 limit까지만 담긴다(전체라고 가정하지 않는다).
+export const getBudgetCorrections = (query?: CorrectionQuery) => {
+  const q = new URLSearchParams();
+  if (query?.request_key !== undefined) q.set('request_key', query.request_key);
+  if (query?.transaction_id !== undefined) q.set('transaction_id', String(query.transaction_id));
+  if (query?.period_id !== undefined) q.set('period_id', String(query.period_id));
+  if (query?.status !== undefined) q.set('status', query.status);
+  if (query?.limit !== undefined) q.set('limit', String(query.limit));
+  const qs = q.toString();
+  return api.get<ApiCorrectionEvent[]>(`/budget-periods/corrections${qs ? '?' + qs : ''}`);
+};
+// 저장된 작업 영수증(삭제 결과 포함). 없으면 404.
+export const getBudgetCorrectionOperation = (requestKey: string) =>
+  api.get<ApiCorrectionOperation>(`/budget-periods/corrections/operations/${encodeURIComponent(requestKey)}`);
+// '미반영 차액 다시 확인': null = 미해결 전체. 현재 기간에만 한 번 반영되며 반복해도 안전하다.
+export const recheckBudgetCorrections = (eventIds: number[] | null) =>
+  api.post<ApiRecheckResult>('/budget-periods/corrections/recheck', { event_ids: eventIds });
+// 뒤늦은 usage 연결. 값과 요청 키는 모두 쿼리, 본문은 비어 있다. (현재 화면 호출처 없음 — 계약만 연결)
+export const linkBudgetUsage = (periodId: number, p: UsageLinkParams) => {
+  const q = new URLSearchParams({
+    allocation_id: String(p.allocation_id), transaction_id: String(p.transaction_id), amount: String(p.amount),
+  });
+  if (p.request_key) q.set('request_key', p.request_key);
+  return api.post<UsageLinkResult>(`/budget-periods/${periodId}/usage?${q.toString()}`, {});
+};
 
 // Purpose funds
 export const getPurposeFunds = (account_id?: number) =>

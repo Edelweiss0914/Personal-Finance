@@ -1,8 +1,14 @@
-import type { ApiBudgetAllocation, ApiBudgetPeriod, ApiCategory, ApiTransaction } from '../api/types';
+import type { ApiBudgetAllocation, ApiBudgetPeriod, ApiCategory, ApiCorrectionEvent, ApiTransaction } from '../api/types';
 
 /** 용돈으로 구매목표 한 건 비교. 읽기 전용 계산이며 아무것도 저장하지 않는다. */
 
 export interface HoldReason { code: string; message: string }
+
+/**
+ * 정정 반영액(correction_total)을 설명하는 이력 근거. complete=false(일부만 받음)이면 전체 합으로 쓰지 않는다.
+ * 이력 목록은 표시용 조회의 한도까지만 담기므로, 한도에 닿지 않은 응답만 complete=true로 만든다.
+ */
+export interface CorrectionEvidence { events: ApiCorrectionEvent[]; complete: boolean }
 
 export interface AllowanceInput {
   /** 기준일 YYYY-MM-DD (화면에서는 오늘) */
@@ -17,6 +23,8 @@ export interface AllowanceInput {
   /** 사용자가 확인한 실제 남은 용돈. 미입력은 null, 확인한 0원은 0 */
   actualRemaining: number | null;
   price: number;
+  /** 마감 뒤 정정 이력 근거. 정정 반영액이 0이면 쓰지 않는다. null/미지정 = 읽지 못함(0건이 아님). */
+  corrections?: CorrectionEvidence | null;
 }
 
 /** 가격과 무관한 현재 재원 검증 입력(단일·복수 비교가 공유) */
@@ -29,9 +37,18 @@ export type BasisResult =
       periodStart: string;
       periodEnd: string;
       allocated: number;
+      /** 받은 확정 이월(원본) */
       carryIn: number;
+      /** 이 배정에 실제 반영된 과거 정정의 부호 있는 합 */
+      correctionTotal: number;
+      /** 이월에서 남은 유효 재원 = 원본 이월 + 정정 */
+      effectiveCarryIn: number;
+      /** 유효 예산 = 새 배정 + 원본 이월 + 정정 */
+      effectiveBudget: number;
       netUsed: number;
+      /** 유효 예산 잔여 = max(유효 예산 − 순사용, 0) */
       budgetRemaining: number;
+      /** 부족액 = max(순사용 − 유효 예산, 0) */
       overrun: number;
       actualRemaining: number;
       /** 예산 잔여와 실제 남은 용돈 중 작은 값 */
@@ -46,6 +63,9 @@ export type AllowanceResult =
       periodEnd: string;
       allocated: number;
       carryIn: number;
+      correctionTotal: number;
+      effectiveCarryIn: number;
+      effectiveBudget: number;
       netUsed: number;
       budgetRemaining: number;
       overrun: number;
@@ -67,6 +87,8 @@ export function isMoney(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n);
 }
 const won = (n: number) => `${n.toLocaleString('ko-KR')}원`;
+/** 부호를 지킨 금액: -20,000원 / +5,000원 / 0원 */
+export const signedWon = (n: number) => (n < 0 ? `-${won(-n)}` : n > 0 ? `+${won(n)}` : won(0));
 
 function hold(code: string, message: string): { status: 'hold'; reasons: HoldReason[] } {
   return { status: 'hold', reasons: [{ code, message }] };
@@ -83,7 +105,7 @@ export function computePurchaseAllowance(input: AllowanceInput): AllowanceResult
 
 /** 현재 재원(M6 기준액) 검증. 가격은 보지 않는다. 읽기 전용이며 아무것도 저장하지 않는다. */
 export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
-  const { today, periods, categories, transactions, categoryId, usageOnlyConfirmed, actualRemaining } = input;
+  const { today, periods, categories, transactions, categoryId, usageOnlyConfirmed, actualRemaining, corrections } = input;
 
   if (!validDate(today)) return hold('today_invalid', '기준일을 알 수 없어 계산할 수 없습니다.');
 
@@ -129,6 +151,58 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     add('amount_invalid', '예산 배정 금액이 올바르지 않습니다.');
   } else if (alloc.carry_in > 0 && !carryVerified(period, alloc, periods)) {
     add('carry_unverified', `받은 이월 ${won(alloc.carry_in)}의 확정 근거(이전 기간 연결·이월 기록)를 확인할 수 없습니다.`);
+  }
+
+  // 3b. D028 마감 뒤 정정: 유효 예산 = 새 배정 + 원본 이월 + 반영된 정정(부호 유지). 원본 이월 검증은 위에서 그대로 한다.
+  //     정정 반영액은 이력으로 설명될 때만 쓰고, 이월 경로에 미반영(보류) 정정이 있으면 재원으로 확정하지 않는다.
+  let correction = 0;
+  const J = alloc.correction_total;
+  if (J === undefined) {
+    add('correction_unavailable', '마감 뒤 정정 반영액을 받지 못해 0원으로 보지 않고 계산을 보류합니다.');
+  } else if (!isMoney(J)) {
+    add('correction_invalid', '마감 뒤 정정 반영액이 올바르지 않습니다.');
+  } else {
+    correction = J;
+    if (isMoney(alloc.allocated) && isMoney(alloc.carry_in)) {
+      const effective = alloc.allocated + alloc.carry_in + J;
+      if (alloc.total_budget !== effective
+          || (alloc.effective_carry_in !== undefined && alloc.effective_carry_in !== alloc.carry_in + J)
+          || (alloc.balance !== undefined && isMoney(alloc.recognized_expense) && alloc.balance !== effective - alloc.recognized_expense)) {
+        add('effective_mismatch', '유효 예산·유효 이월·잔액이 새 배정 + 원본 이월 + 정정 반영액과 맞지 않아 계산할 수 없습니다.');
+      }
+    }
+    if (J !== 0) {
+      if (!corrections || !corrections.complete) {
+        add('correction_unverified', `정정 반영액 ${signedWon(J)}을 설명하는 정정 이력을 전부 확인하지 못했습니다(조회 실패 또는 일부만 받음).`);
+      } else {
+        const explained = corrections.events
+          .filter(e => e.status === 'applied' && e.target_allocation_id === alloc.id)
+          .reduce((s, e) => s + e.applied_amount, 0);
+        if (explained !== J) {
+          add('correction_unexplained', `정정 반영액 ${signedWon(J)}이 정정 이력의 반영 합계 ${signedWon(explained)}와 달라 설명할 수 없습니다.`);
+        }
+      }
+    }
+  }
+  // 이 배정으로 이어지는 확정 이월 경로(같은 분류)의 마감 배정에 미해결 보류 정정이 있으면 재원 확정 불가.
+  // 다른 분류·이어지지 않은 옛 기간의 보류는 보지 않는다(전역 차단 아님).
+  {
+    const seenP = new Set<number>([period.id]);
+    let cur: ApiBudgetPeriod = period;
+    let held = 0; let heldUnknown = false;
+    while (cur.rollover_source_id !== null && cur.rollover_source_id !== undefined) {
+      const src = periods.find(p => p.id === cur.rollover_source_id);
+      if (!src || seenP.has(src.id)) break;
+      seenP.add(src.id);
+      const sa = src.allocations.filter(a => a.category_id === alloc.category_id);
+      if (sa.length === 1) {
+        const h = sa[0].held_correction_count;
+        if (h === undefined || !isMoney(h) || h < 0) heldUnknown = true; else held += h;
+      }
+      cur = src;
+    }
+    if (held > 0) add('correction_held', `이월 경로의 마감 기간 거래 정정 ${held}건이 아직 예산에 반영되지 않아(보류) 현재 재원을 확정할 수 없습니다. 예산 관리에서 '미반영 차액 다시 확인'을 하세요.`);
+    if (heldUnknown) add('correction_held_unknown', '이월 경로의 마감 배정에서 미반영 정정 건수를 받지 못해 현재 재원을 확정할 수 없습니다.');
   }
 
   // 4. 사용 근거: 사용 기록의 거래 연결·중복·금액 일치
@@ -183,7 +257,7 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
 
   // 6. 계산: 예산 잔여와 실제 확인액 중 작은 값. 더하지 않고 이미 반영된 소비를 다시 빼지 않는다.
   const netUsed = usageSum;
-  const total = alloc.allocated + alloc.carry_in;
+  const total = alloc.allocated + alloc.carry_in + correction;
   const budgetRemaining = Math.max(total - netUsed, 0);
   const overrun = Math.max(netUsed - total, 0);
   const actual = actualRemaining as number;
@@ -194,6 +268,9 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     periodEnd: period.end_date,
     allocated: alloc.allocated,
     carryIn: alloc.carry_in,
+    correctionTotal: correction,
+    effectiveCarryIn: alloc.carry_in + correction,
+    effectiveBudget: total,
     netUsed,
     budgetRemaining,
     overrun,
