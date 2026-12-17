@@ -26,6 +26,7 @@ async def export_all(db: AsyncSession) -> dict:
             "opening_balance": acc.opening_balance,
             "opening_date": str(acc.opening_date),
             "active": acc.active, "balance": bal,
+            "include_in_spendable": acc.include_in_spendable,
         })
 
     # Transactions

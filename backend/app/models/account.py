@@ -21,5 +21,6 @@ class Account(Base):
     opening_balance: Mapped[int] = mapped_column(BigInteger, default=0)  # KRW integer
     opening_date: Mapped[date] = mapped_column(Date)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    include_in_spendable: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

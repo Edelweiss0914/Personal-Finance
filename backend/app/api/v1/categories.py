@@ -34,7 +34,7 @@ async def reorder_categories(items: list[ReorderItem], db: AsyncSession = Depend
 
 @router.post("", response_model=CategoryRead, status_code=201)
 async def create_category(body: CategoryCreate, db: AsyncSession = Depends(get_db)):
-    cat = Category(name=body.name, kind=body.kind)
+    cat = Category(name=body.name, kind=body.kind, is_essential=body.is_essential)
     db.add(cat)
     await db.commit()
     await db.refresh(cat)
