@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 
-const HELP = '계좌를 먼저 등록해야 거래를 입력할 수 있습니다.\n• 개설일: 실제 개설일 or 잔액 추적 시작일\n• 초기 잔액: 추적 시작 시점의 잔액\n• 카드 계좌: 신용카드 (카드결제 거래에 사용)\n• 비활성화: 삭제 대신 숨김 처리';
+const HELP = '계좌를 먼저 등록해야 거래를 입력할 수 있습니다.\n• 개설일: 실제 개설일 or 잔액 추적 시작일\n• 초기 잔액: 추적 시작 시점의 잔액\n• 카드 계좌: 신용카드 (카드결제 거래에 사용)\n• 자유 사용 가능액에 포함: 급여계좌·용돈계좌처럼 쓸 수 있는 돈이 있는 계좌에 체크 (카드 계좌는 불가)\n• 비활성화: 삭제 대신 숨김 처리';
 import { getAccounts, createAccount, updateAccount } from '../../api';
+import { ApiError } from '../../api/client';
 import type { ApiAccount, AccountCreate } from '../../api/types';
 
 const { Text } = Typography;
@@ -17,6 +18,25 @@ const KIND_LABELS: Record<string, string> = {
   other: '기타',
 };
 
+const CARD_REASON = '카드 계좌는 자유 사용 가능액에 포함할 수 없습니다 (카드 채무는 자유 사용 가능액에서 따로 공제됩니다).';
+const INCLUDE_HINT = '급여계좌·용돈계좌처럼 바로 쓸 수 있는 돈이 있는 계좌에 체크합니다. 저장하면 대시보드 계산에 바로 쓰입니다.';
+
+/** 저장 실패 안내. 서버가 준 이유(detail 문자열 또는 검증 메시지)가 있으면 그대로, 없으면 일반 안내. */
+function saveErrorMessage(e: unknown): string {
+  if (e instanceof ApiError) {
+    try {
+      const d = (JSON.parse(e.message) as { detail?: unknown }).detail;
+      if (typeof d === 'string' && d) return d;
+      if (Array.isArray(d)) {
+        const msgs = d.map(x => (x && typeof (x as { msg?: unknown }).msg === 'string' ? ((x as { msg: string }).msg).replace(/^Value error, /, '') : '')).filter(Boolean);
+        if (msgs.length > 0) return msgs.join(' / ');
+      }
+    } catch { /* 본문이 JSON이 아니면 아래 일반 안내 */ }
+    if (e.status === 422) return '서버가 입력값을 받아들이지 않았습니다. 입력과 포함 설정을 확인하세요. (입력은 그대로 두었습니다)';
+  }
+  return '저장하지 못했습니다. 입력은 그대로 두었으니 잠시 후 다시 시도하세요.';
+}
+
 export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
   const [accounts, setAccounts] = useState<ApiAccount[]>([]);
   const [loading, setLoading] = useState(true);
@@ -24,6 +44,10 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
   const [editTarget, setEditTarget] = useState<ApiAccount | null>(null);
   const [form] = Form.useForm<AccountCreate & { name: string }>();
   const [submitting, setSubmitting] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const watchedKind = Form.useWatch('kind', form);
+  // 카드 계좌는 포함할 수 없다: 편집은 저장된 종류, 추가는 지금 고른 종류로 판단한다.
+  const isCard = editTarget ? editTarget.kind === 'card' : watchedKind === 'card';
 
   async function load() {
     setLoading(true);
@@ -32,25 +56,37 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
 
   useEffect(() => { load(); }, []);
 
-  function openCreate() { setEditTarget(null); form.resetFields(); setModalOpen(true); }
+  function openCreate() { setEditTarget(null); setSaveError(null); form.resetFields(); setModalOpen(true); }
   function openEdit(a: ApiAccount) {
     setEditTarget(a);
-    form.setFieldsValue({ name: a.name, kind: a.kind, opening_date: a.opening_date, opening_balance: a.opening_balance, note: a.note ?? '' });
+    setSaveError(null);
+    form.setFieldsValue({
+      name: a.name, kind: a.kind, opening_date: a.opening_date, opening_balance: a.opening_balance, note: a.note ?? '',
+      include_in_spendable: a.include_in_spendable === true,
+    });
     setModalOpen(true);
   }
 
   async function handleSubmit(values: AccountCreate) {
     setSubmitting(true);
+    setSaveError(null);
     try {
       if (editTarget) {
-        await updateAccount(editTarget.id, { name: values.name, note: values.note, opening_balance: values.opening_balance });
+        // 보내지 않은 필드는 서버가 유지한다. 카드 계좌는 포함 여부를 보내지 않는다.
+        await updateAccount(editTarget.id, {
+          name: values.name, note: values.note, opening_balance: values.opening_balance,
+          ...(editTarget.kind === 'card' ? {} : { include_in_spendable: values.include_in_spendable === true }),
+        });
       } else {
-        await createAccount(values);
+        await createAccount({ ...values, include_in_spendable: values.kind === 'card' ? false : values.include_in_spendable === true });
       }
       setModalOpen(false);
       form.resetFields();
       await load();
       onChanged?.();
+    } catch (e) {
+      // 창과 입력값을 그대로 두고 이유만 알린다.
+      setSaveError(saveErrorMessage(e));
     } finally {
       setSubmitting(false);
     }
@@ -67,6 +103,10 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
     { title: '종류', dataIndex: 'kind', key: 'kind', render: (v: string) => <Tag>{KIND_LABELS[v] ?? v}</Tag> },
     { title: '잔액', dataIndex: 'balance', key: 'balance', align: 'right' as const, render: (v: number) => fmt(v) },
     { title: '개설일', dataIndex: 'opening_date', key: 'opening_date' },
+    {
+      title: '자유 사용 가능액', dataIndex: 'include_in_spendable', key: 'include_in_spendable',
+      render: (v: boolean | undefined) => v ? <Tag color="blue">포함</Tag> : <Text type="secondary">-</Text>,
+    },
     {
       title: '', key: 'actions',
       render: (_: unknown, record: ApiAccount) => (
@@ -99,7 +139,16 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
         cancelText="취소"
         confirmLoading={submitting}
       >
-        <Form form={form} layout="vertical" onFinish={handleSubmit}>
+        <Form
+          form={form}
+          layout="vertical"
+          onFinish={handleSubmit}
+          onValuesChange={changed => {
+            // 카드로 바꾸면 이미 체크한 포함 설정을 해제한다(카드는 포함할 수 없다).
+            if (changed.kind === 'card') form.setFieldValue('include_in_spendable', false);
+          }}
+        >
+          {saveError && <Alert type="error" showIcon message={saveError} style={{ marginBottom: 12 }} />}
           <Form.Item name="name" label="계좌명" rules={[{ required: true }]}>
             <Input placeholder="국민은행 입출금" />
           </Form.Item>
@@ -120,6 +169,14 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void }) {
           )}
           <Form.Item name="opening_balance" label="초기 잔액 (원)" initialValue={0}>
             <InputNumber style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item
+            name="include_in_spendable"
+            valuePropName="checked"
+            initialValue={false}
+            extra={isCard ? CARD_REASON : INCLUDE_HINT}
+          >
+            <Checkbox disabled={isCard}>자유 사용 가능액에 포함</Checkbox>
           </Form.Item>
           <Form.Item name="note" label="메모">
             <Input />

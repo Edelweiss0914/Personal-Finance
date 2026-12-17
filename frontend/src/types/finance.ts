@@ -7,6 +7,8 @@ export interface Account {
   balance: number | null; // null = unknown
   balanceAt: Date;
   status: DataStatus;
+  /** D031: 계좌 설정에 저장된 '자유 사용 가능액에 포함'. undefined = 설정을 받지 못함(포함 아님으로 취급). */
+  includeInSpendable?: boolean;
 }
 
 export interface PurposeFund {
@@ -60,6 +62,10 @@ export interface Budget {
   periodEnd: Date;
   targetAmount: number;
   recognizedExpense: number;
+  /** D031: 이 예산 배정의 카테고리 */
+  categoryId?: number;
+  /** D031: 카테고리 설정에 저장된 '필수예산'. 예산 배정은 카테고리의 값으로 판단한다. undefined = 설정을 받지 못함(필수 아님으로 취급). */
+  isEssential?: boolean;
   /** 서버가 계산한 남은 예산(양수 부분). 없으면 목표-사용으로 계산한다. */
   remaining?: number;
   /** 이 예산 사용에 반영된 거래 ID. undefined = 근거를 받지 못함(없음과 구분). */

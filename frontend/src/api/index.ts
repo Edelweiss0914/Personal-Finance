@@ -10,19 +10,20 @@ import type {
   RolloverBody, RolloverResult,
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
   ApiCorrectionEvent, ApiCorrectionOperation, ApiRecheckResult, CorrectionQuery, UsageLinkParams, UsageLinkResult,
-  TransactionUpdateBody,
+  TransactionUpdateBody, AccountUpdate, CategoryUpdate,
 } from './types';
 
 // Accounts
 export const getAccounts = () => api.get<ApiAccount[]>('/accounts');
 export const createAccount = (body: AccountCreate) => api.post<ApiAccount>('/accounts', body);
-export const updateAccount = (id: number, body: Partial<{ name: string; active: boolean; note: string; opening_balance: number }>) =>
+export const updateAccount = (id: number, body: AccountUpdate) =>
   api.patch<ApiAccount>(`/accounts/${id}`, body);
 
 // Categories
 export const getCategories = (kind?: string) =>
   api.get<ApiCategory[]>(kind ? `/categories?kind=${kind}` : '/categories');
 export const createCategory = (body: CategoryCreate) => api.post<ApiCategory>('/categories', body);
+export const updateCategory = (id: number, body: CategoryUpdate) => api.patch<ApiCategory>(`/categories/${id}`, body);
 export const reorderCategories = (items: { id: number; sort_order: number }[]) =>
   api.post<void>('/categories/reorder', items);
 

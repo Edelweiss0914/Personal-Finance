@@ -18,6 +18,8 @@ function mapAccount(a: ApiAccount): Account {
     balance: a.balance,
     balanceAt: new Date(),
     status: 'known',
+    // D031: 서버에 저장된 설정. 값이 true일 때만 포함한다(없거나 false면 포함 아님).
+    includeInSpendable: a.include_in_spendable === true,
   };
 }
 
@@ -102,12 +104,15 @@ export function countRelevantHeld(
 
 function mapBudget(
   alloc: ApiBudgetPeriod['allocations'][number], period: ApiBudgetPeriod, periods: ApiBudgetPeriod[],
-  categoryMap: Map<number, string>, held: HeldEvidence,
+  categoryMap: Map<number, string>, held: HeldEvidence, essentialIds: Set<number>,
 ): Budget {
   const h = countRelevantHeld(alloc.category_id, period, periods, held);
   return {
     id: String(alloc.id),
     category: categoryMap.get(alloc.category_id) ?? `카테고리 #${alloc.category_id}`,
+    categoryId: alloc.category_id,
+    // D031: 예산 배정의 필수 여부는 그 카테고리에 저장된 '필수예산' 설정으로 판단한다.
+    isEssential: essentialIds.has(alloc.category_id),
     periodStart: new Date(period.start_date),
     periodEnd: new Date(period.end_date),
     // total_budget은 서버가 계산한 유효 예산(새 배정 + 원본 이월 + 반영된 정정). 여기서 정정을 다시 더하지 않는다.
@@ -217,6 +222,9 @@ export function useFinancialData(): FinancialDataState {
       const categoryMap = new Map<number, string>(
         (categories as ApiCategory[]).map(c => [c.id, c.name])
       );
+      const essentialIds = new Set<number>(
+        (categories as ApiCategory[]).filter(c => c.is_essential === true).map(c => c.id)
+      );
 
       // 카드·납부 예정 자료는 따로 읽는다: 실패해도 다른 화면은 그대로, 0원이 아니라 '읽지 못함'으로 표시한다.
       let cardSummaries: CardSummary[] | null = null;
@@ -253,7 +261,7 @@ export function useFinancialData(): FinancialDataState {
         purposeFunds: (purposeFunds as ApiPurposeFund[]).map(mapPurposeFund),
         transactions: (transactions as ApiTransaction[]).map(t => mapTransaction(t, categoryMap)),
         budgets: period
-          ? (period as ApiBudgetPeriod).allocations.map(a => mapBudget(a, period, periods, categoryMap, held))
+          ? (period as ApiBudgetPeriod).allocations.map(a => mapBudget(a, period, periods, categoryMap, held, essentialIds))
           : [],
         obligations: (obligations as ApiObligation[]).map(o => mapObligation(o, categoryMap)),
         referenceDate: new Date(),

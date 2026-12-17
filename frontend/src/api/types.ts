@@ -10,6 +10,8 @@ export interface ApiAccount {
   note: string | null;
   created_at: string;
   balance: number;
+  /** D031: 자유 사용 가능액에 포함할 계좌. 서버 기본 false, 카드 계좌는 true로 저장할 수 없다(422). */
+  include_in_spendable?: boolean;
 }
 
 export interface ApiCategory {
@@ -17,6 +19,8 @@ export interface ApiCategory {
   name: string;
   kind: string;
   active: boolean;
+  /** D031: 필수예산(기타 확보 예산에 포함). 서버 기본 false. */
+  is_essential?: boolean;
 }
 
 export interface ApiLedgerEntry {
@@ -262,6 +266,16 @@ export interface AccountCreate {
   opening_balance?: number;
   opening_date: string;
   note?: string;
+  include_in_spendable?: boolean;
+}
+
+/** 계좌 수정 본문. 보내지 않은 필드는 서버가 유지한다. */
+export interface AccountUpdate {
+  name?: string;
+  active?: boolean;
+  note?: string;
+  opening_balance?: number;
+  include_in_spendable?: boolean;
 }
 
 export interface TransactionCreate {
@@ -298,6 +312,15 @@ export interface ObligationCreate {
 export interface CategoryCreate {
   name: string;
   kind: string;
+  is_essential?: boolean;
+}
+
+/** 카테고리 수정 본문. 보내지 않은 필드는 서버가 유지한다. */
+export interface CategoryUpdate {
+  name?: string;
+  kind?: string;
+  active?: boolean;
+  is_essential?: boolean;
 }
 
 export interface ApiCard {

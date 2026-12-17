@@ -17,6 +17,7 @@ import {
   spendingBreakdown,
   monthlySpendingBreakdown,
   spendableAmount,
+  spendableScopeFromFlags,
 } from '../logic/calculations';
 import type { SpendableScope } from '../logic/calculations';
 import type { Account, PurposeFund, Budget, Obligation, FinancialState, Transaction, CardSummary, PaymentPlanItem } from '../types/finance';
@@ -566,31 +567,51 @@ describe('M5 자유소비 가능액: 범위·보호자금·카드', () => {
     expect(spendableAmount(before, PERIOD, sc).amount).toBe(spendableAmount(after, PERIOD, sc).amount);
   });
 
-  it('카드 계좌를 현금으로 고르면 보류(현금에 더하지 않음), 양수 카드 잔액은 상계하지 않는다', () => {
+  it('카드 계좌를 현금으로 고르면 잠정(현금에 더하지 않음), 양수 카드 잔액은 상계하지 않는다', () => {
+    // D031: 다른 포함 계좌의 잔액이 있으므로 기반은 있다 → 숫자는 내되 잠정. 카드 잔액은 합계에 들어가지 않는다.
     const r = spendableAmount(base(), PERIOD, scope({ cashAccountIds: ['cash', 'cardacc'] }));
-    expect(r.status).toBe('pending');
+    expect(r.status).toBe('provisional');
+    expect(r.parts?.cash).toBe(1_000_000);
+    expect(r.amount).toBe(500_000);
+    expect(r.reasons.join(' | ')).toMatch(/카드 계좌.*포함할 수 없/);
     const pos = base({ accounts: [acct('cash', 1_000_000), acct('cardacc', 30_000, 'card')] });
     const r2 = spendableAmount(pos, PERIOD, scope());
     expect(r2.parts?.cardDebt).toBe(0);
     expect(r2.amount).toBe(1_000_000 - 200_000 - 200_000);
   });
 
-  it('보호자금 없음은 사용자가 확인해야 하고 미입력 금액은 0이 아니라 보류', () => {
+  it('보호자금 없음은 사용자가 확인해야 하고, 확인 전에는 0원 확정이 아니라 잠정, 미입력 금액은 미확인 목록', () => {
     const none = base({ purposeFunds: [] });
-    expect(spendableAmount(none, PERIOD, scope()).status).toBe('pending');
+    const prov = spendableAmount(none, PERIOD, scope());
+    expect(prov.status).toBe('provisional');
+    expect(prov.amount).toBe(1_000_000 - 100_000 - 200_000);   // 보호자금을 모르는 채로 낸 값이라 잠정
+    expect(prov.reasons.join(' | ')).toMatch(/보호자금 미등록/);
     const ok = spendableAmount(none, PERIOD, scope({ confirmNoProtected: true }));
     expect(ok.status).toBe('ok');
     expect(ok.parts?.protectedTotal).toBe(0);
     const unk = base({ purposeFunds: [makeProtectedFund('pf', 'cash', null)] });
-    expect(spendableAmount(unk, PERIOD, scope()).amount).toBeNull();
+    const u = spendableAmount(unk, PERIOD, scope());
+    expect(u.status).toBe('provisional');
+    expect(u.amount).toBe(1_000_000 - 100_000 - 200_000);
+    expect(u.reasons.join(' | ')).toMatch(/보호 자금 미확인: pf/);
   });
 
-  it('카드 연결 누락·중복·채무계좌 확인 불가·카드 자료 읽기 실패는 보류', () => {
-    expect(spendableAmount(base({ cards: [] }), PERIOD, scope()).status).toBe('pending');
-    expect(spendableAmount(base({ cards: [card('a', 'cardacc'), card('b', 'cardacc')] }), PERIOD, scope()).status).toBe('pending');
-    expect(spendableAmount(base({ cards: [card('a', 'cardacc'), card('x', 'ghost')] }), PERIOD, scope()).status).toBe('pending');
-    expect(spendableAmount(base({ cards: null }), PERIOD, scope()).status).toBe('pending');
-    expect(spendableAmount(base({ cards: undefined }), PERIOD, scope()).status).toBe('pending');
+  it('카드 연결 누락·중복·채무계좌 확인 불가·카드 자료 읽기 실패는 잠정(카드 채무는 계좌 잔액 기준으로 계속 공제)', () => {
+    for (const cards of [[], [card('a', 'cardacc'), card('b', 'cardacc')], [card('a', 'cardacc'), card('x', 'ghost')], null, undefined] as (CardSummary[] | null | undefined)[]) {
+      const r = spendableAmount(base({ cards }), PERIOD, scope());
+      expect(r.status).toBe('provisional');
+      expect(r.parts?.cardDebt).toBe(100_000);
+      expect(r.amount).toBe(500_000);
+    }
+    expect(spendableAmount(base({ cards: [] }), PERIOD, scope()).reasons.join(' ')).toMatch(/카드 연결 누락/);
+    expect(spendableAmount(base({ cards: null }), PERIOD, scope()).reasons.join(' ')).toMatch(/카드 자료를 읽지 못/);
+  });
+
+  it('카드 채무 계좌 잔액을 모르면 0원으로 확정하지 않고 잠정 + 미확인 사유', () => {
+    const s = base({ accounts: [acct('cash', 1_000_000), acct('cardacc', null, 'card')] });
+    const r = spendableAmount(s, PERIOD, scope());
+    expect(r.status).toBe('provisional');
+    expect(r.reasons.join(' ')).toMatch(/카드 채무 잔액 미확인: cardacc/);
   });
 
   it('미대조·환불 재대조 카드는 확인 항목으로 알리되 채무 공제액은 그대로', () => {
@@ -602,73 +623,114 @@ describe('M5 자유소비 가능액: 범위·보호자금·카드', () => {
   });
 });
 
-describe('M5 자유소비 가능액: 보류', () => {
-  const pendingWith = (r: ReturnType<typeof spendableAmount>, re: RegExp) => {
-    expect(r.status).toBe('pending');
+
+describe('M5 자유소비 가능액: 기반 부재(blocked)와 잠정(provisional)', () => {
+  // 기반 부재: 숫자를 내지 않는다. 이유와 해야 할 일을 blockers에 담는다.
+  const blockedWith = (r: ReturnType<typeof spendableAmount>, re: RegExp) => {
+    expect(r.status).toBe('blocked');
     expect(r.amount).toBeNull();
     expect(r.shortfall).toBeNull();
+    expect(r.parts).toBeNull();
+    expect(r.blockers.join(' | ')).toMatch(re);
+  };
+  // 잠정: 가능한 값으로 계산한 숫자 + 미확인 사유. 사유 없이 확정(ok)처럼 나오지 않는다.
+  const provisionalWith = (r: ReturnType<typeof spendableAmount>, re: RegExp, amount?: number) => {
+    expect(r.status).toBe('provisional');
+    expect(typeof r.amount).toBe('number');
+    expect(r.blockers).toEqual([]);
+    expect(r.provisional.join(' | ')).toMatch(re);
     expect(r.reasons.join(' | ')).toMatch(re);
+    if (amount !== undefined) expect(r.amount).toBe(amount);
   };
 
-  it('조회 실패·상태 미확인(이전 자료)은 보류', () => {
-    pendingWith(spendableAmount(base({ coreLoad: 'failed' }), PERIOD, scope()), /조회/);
-    pendingWith(spendableAmount(base({ coreLoad: undefined }), PERIOD, scope()), /조회/);
+  it('기반 부재: 조회 실패·상태 미확인(이전 자료)은 숫자 없이 이유', () => {
+    blockedWith(spendableAmount(base({ coreLoad: 'failed' }), PERIOD, scope()), /조회 실패/);
+    blockedWith(spendableAmount(base({ coreLoad: undefined }), PERIOD, scope()), /조회 상태 미확인/);
   });
 
-  it('급여 기간 없음·겹침(null)·계좌 미선택·계좌 잔액 미확인은 보류', () => {
-    pendingWith(spendableAmount(base(), null, scope()), /기간/);
-    pendingWith(spendableAmount(base(), PERIOD, scope({ cashAccountIds: [] })), /계좌/);
-    pendingWith(spendableAmount(base({ accounts: [acct('cash', null), acct('cardacc', -1, 'card')] }), PERIOD, scope()), /잔액/);
+  it('기반 부재: 급여 기간 없음·겹침(null)·포함 계좌 없음·포함 계좌 잔액 미확인은 숫자 없이 이유와 할 일', () => {
+    blockedWith(spendableAmount(base(), null, scope()), /급여 예산 기간/);
+    blockedWith(spendableAmount(base(), PERIOD, scope({ cashAccountIds: [] })), /포함.*계좌.*(체크|설정)/);
+    blockedWith(spendableAmount(base({ accounts: [acct('cash', null), acct('cardacc', -1, 'card')] }), PERIOD, scope()), /계좌 잔액 미확인: cash/);
   });
 
-  it('필수예산을 고르지 않았거나 없는 예산을 가리키면 보류, 없음 확인 후에는 0', () => {
-    pendingWith(spendableAmount(base(), PERIOD, scope({ essentialBudgetIds: [] })), /필수 예산/);
-    pendingWith(spendableAmount(base(), PERIOD, scope({ essentialBudgetIds: ['ghost'] })), /필수 예산/);
+  it('기반 부재: 포함 계좌가 카드뿐이면 현금 기반이 없다', () => {
+    blockedWith(spendableAmount(base(), PERIOD, scope({ cashAccountIds: ['cardacc'] })), /현금으로 합산할 계좌가 없/);
+  });
+
+  it('기반 부재가 있으면 다른 잠정 사유가 있어도 숫자를 내지 않는다(사유는 함께 남김)', () => {
+    const r = spendableAmount(base({ purposeFunds: [] }), null, scope());
+    expect(r.status).toBe('blocked');
+    expect(r.amount).toBeNull();
+    expect(r.reasons.join(' | ')).toMatch(/급여 예산 기간/);
+  });
+
+  it('잠정: 필수예산 미지정이거나 없는 예산을 가리키면 숫자는 내되 사유, 없음 확인 후에는 확정 0', () => {
+    provisionalWith(spendableAmount(base(), PERIOD, scope({ essentialBudgetIds: [] })), /필수예산 미지정/, 1_000_000 - 200_000 - 100_000);
+    provisionalWith(spendableAmount(base(), PERIOD, scope({ essentialBudgetIds: ['ghost'] })), /필수예산을 찾을 수 없/);
     const ok = spendableAmount(base(), PERIOD, scope({ essentialBudgetIds: [], confirmNoEssential: true }));
     expect(ok.status).toBe('ok');
     expect(ok.parts?.budgetReserve).toBe(0);
   });
 
-  it('M4: 조회 실패·날짜 미정(선택 전)·미연결 확인 전·금액 누락·환불 확인은 보류', () => {
-    pendingWith(spendableAmount(base({ paymentPlans: null }), PERIOD, scope()), /납부 예정/);
-    pendingWith(spendableAmount(base({ paymentPlans: undefined }), PERIOD, scope()), /납부 예정/);
-    pendingWith(spendableAmount(base({ paymentPlans: [plan('u', 10_000, null)] }), PERIOD, scope()), /날짜 미정/);
-    pendingWith(spendableAmount(base({ paymentPlans: [plan('d', 10_000, '2027-01-20')] }), PERIOD, scope()), /확인/);
-    pendingWith(spendableAmount(base({ paymentPlans: [plan('m', 0, '2027-01-20')] }), PERIOD, scope({ planDecisions: { m: 'include' } })), /금액/);
-    pendingWith(
+  it('잠정 M4: 조회 실패·날짜 미정(선택 전)·미연결 확인 전·금액 누락·환불 확인', () => {
+    provisionalWith(spendableAmount(base({ paymentPlans: null }), PERIOD, scope()), /납부 예정을 읽지 못/, 500_000);
+    provisionalWith(spendableAmount(base({ paymentPlans: undefined }), PERIOD, scope()), /납부 예정 조회 상태 미확인/, 500_000);
+    // 금액이 확인된 미결정 예정은 안전 쪽(공제)으로 잠정 계산한다: 500,000 − 10,000
+    provisionalWith(spendableAmount(base({ paymentPlans: [plan('u', 10_000, null)] }), PERIOD, scope()), /날짜 미정: u/, 490_000);
+    provisionalWith(spendableAmount(base({ paymentPlans: [plan('d', 10_000, '2027-01-20')] }), PERIOD, scope()), /확인 필요: d/, 490_000);
+    provisionalWith(spendableAmount(base({ paymentPlans: [plan('m', 0, '2027-01-20')] }), PERIOD, scope({ planDecisions: { m: 'include' } })), /예정 금액 누락: m/, 500_000);
+    provisionalWith(
       spendableAmount(base({ paymentPlans: [plan('r', 10_000, '2027-01-20', { state: 'refund_check', transactionId: 'tx9', refundCheckNeeded: true })] }), PERIOD, scope()),
-      /환불/,
+      /환불 확인 필요: r/, 500_000,
     );
   });
 
-  it('날짜 미정 M4는 이번에 확보를 고르면 공제, 범위 밖을 고르면 사유와 함께 제외', () => {
+  it('날짜 미정 M4는 이번에 확보를 고르면 공제(확정), 범위 밖을 고르면 사유와 함께 제외(확정)', () => {
     const s = base({ paymentPlans: [plan('u', 10_000, null)] });
-    expect(spendableAmount(s, PERIOD, scope({ planDecisions: { u: 'include' } })).parts?.plans).toBe(10_000);
+    const inc = spendableAmount(s, PERIOD, scope({ planDecisions: { u: 'include' } }));
+    expect(inc.status).toBe('ok');
+    expect(inc.parts?.plans).toBe(10_000);
     const out = spendableAmount(s, PERIOD, scope({ planDecisions: { u: 'out' } }));
     expect(out.status).toBe('ok');
     expect(out.parts?.plans).toBe(0);
   });
 
-  it('카드채무 계좌에 걸린 수동 의무·예산 사용 거래와 같은 의무는 중복 확인 전 보류, 확인 후 한 번만', () => {
+  it('잠정: 카드채무 계좌에 걸린 수동 의무·예산 사용 거래와 같은 의무는 중복 확인 전 안전 쪽 공제, 확인 후 한 번만', () => {
     const o = { ...makeObligation('card-bill', 90_000), accountId: 'cardacc', sourceTransactionId: 'tx-card' };
     const s = base({ obligations: [o] });
-    pendingWith(spendableAmount(s, PERIOD, scope()), /중복/);
+    provisionalWith(spendableAmount(s, PERIOD, scope()), /중복 확인 필요: card-bill/, 500_000 - 90_000);
     const dup = spendableAmount(s, PERIOD, scope({ obligationDecisions: { 'card-bill': 'duplicate' } }));
     expect(dup.status).toBe('ok');
     expect(dup.parts?.obligations).toBe(0);
     expect(dup.amount).toBe(500_000);
     const sep = spendableAmount(s, PERIOD, scope({ obligationDecisions: { 'card-bill': 'separate' } }));
+    expect(sep.status).toBe('ok');
     expect(sep.parts?.obligations).toBe(90_000);
   });
 
-  it('M4가 가리키는 수동 의무가 없거나 제외됐으면 보류', () => {
+  it('잠정: M4가 가리키는 수동 의무가 없거나 제외됐으면 사유(그 예정은 안전하게 공제하고 잠정)', () => {
     const s = base({ paymentPlans: [plan('p', 10_000, '2027-01-20')] });
-    pendingWith(spendableAmount(s, PERIOD, scope({ planDecisions: { p: 'include' }, planSameAs: { p: 'nope' } })), /의무/);
+    provisionalWith(spendableAmount(s, PERIOD, scope({ planDecisions: { p: 'include' }, planSameAs: { p: 'nope' } })), /같은 수동 의무를 찾을 수 없/);
   });
 
-  it('의무 금액 누락(NaN)은 0원이 아니라 보류', () => {
+  it('잠정: 의무 금액 누락(NaN)은 0원으로 확정하지 않고 미확인 사유', () => {
     const s = base({ obligations: [{ ...makeObligation('bad', Number.NaN), accountId: 'cash' }] });
-    pendingWith(spendableAmount(s, PERIOD, scope()), /금액/);
+    provisionalWith(spendableAmount(s, PERIOD, scope()), /의무 금액 미확인: bad/, 500_000);
+  });
+
+  it('잠정: 의무의 원천 거래가 있는데 예산 사용 근거를 받지 못했으면 근거 불명 사유', () => {
+    const noUsage: Budget = { ...budgetOf('rent', 300_000, 100_000), usageTransactionIds: undefined };
+    const o = { ...makeObligation('o9', 10_000), accountId: 'cash', sourceTransactionId: 'tx-x' };
+    provisionalWith(spendableAmount(base({ budgets: [noUsage], obligations: [o] }), PERIOD, scope()), /예산 사용 근거 미확인: o9/);
+  });
+
+  it('모든 사유가 해소되면 잠정 표시 없이 ok (사유 0건)', () => {
+    const r = spendableAmount(base(), PERIOD, scope());
+    expect(r.status).toBe('ok');
+    expect(r.reasons).toEqual([]);
+    expect(r.blockers).toEqual([]);
+    expect(r.provisional).toEqual([]);
   });
 
   it('M6/M7 재사용용 출처: 기준일·기간·계좌·예산 ID가 결과에 담긴다', () => {
@@ -684,10 +746,11 @@ describe('M5 D028 정정 반영 필수예산', () => {
     ...budgetOf('rent', 280_000, 100_000, ['tx-card']),
     allocated: 300_000, carryIn: 0, correctionTotal: -20_000, balance: 180_000, overrun: 0, heldCorrections: 0, ...over,
   });
-  const pendingWith = (r: ReturnType<typeof spendableAmount>, re: RegExp) => {
-    expect(r.status).toBe('pending');
-    expect(r.amount).toBeNull();
-    expect(r.reasons.join(' | ')).toMatch(re);
+  // D031: 미반영 정정·근거 불명은 기반 부재가 아니라 잠정 사유다. 서버가 준 남은 예산으로 숫자는 내고 사유를 함께 둔다.
+  const provisionalWith = (r: ReturnType<typeof spendableAmount>, re: RegExp, amount: number) => {
+    expect(r.status).toBe('provisional');
+    expect(r.amount).toBe(amount);
+    expect(r.provisional.join(' | ')).toMatch(re);
   };
 
   it('정정 −2만이 이미 필수예산 남은액에 들어 있다: 한 번만 반영, 현금·카드채무·보호자금은 그대로', () => {
@@ -720,12 +783,12 @@ describe('M5 D028 정정 반영 필수예산', () => {
     expect(r.amount).toBe(1_000_000 - 200_000 - 100_000 - 80_000 - 100_000);
   });
 
-  it('선택한 필수예산에 미반영 정정(보류)이 있으면 가용액을 보류한다', () => {
-    pendingWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: 2 })] }), PERIOD, scope()), /미반영 정정 2건.*rent.*보류/);
+  it('필수예산에 미반영 정정(보류)이 있으면 잠정: 반영된 남은액 18만으로 숫자는 내고 사유를 둔다', () => {
+    provisionalWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: 2 })] }), PERIOD, scope()), /미반영 정정 2건.*rent/, 520_000);
   });
 
-  it('보류 여부를 읽지 못했으면(null) 0건으로 보지 않고 보류한다', () => {
-    pendingWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: null })] }), PERIOD, scope()), /정정.*확인하지 못/);
+  it('보류 여부를 읽지 못했으면(null) 0건으로 보지 않고 잠정 사유로 남긴다', () => {
+    provisionalWith(spendableAmount(base({ budgets: [corrected({ heldCorrections: null })] }), PERIOD, scope()), /정정.*확인하지 못/, 520_000);
   });
 
   it('선택하지 않은 예산의 보류는 가용액을 막지 않는다(전역 차단 없음)', () => {
@@ -735,9 +798,9 @@ describe('M5 D028 정정 반영 필수예산', () => {
     expect(r.parts?.budgetReserve).toBe(180_000);
   });
 
-  it('서버 잔액·예산·정정 값이 서로 맞지 않으면 보류', () => {
-    pendingWith(spendableAmount(base({ budgets: [corrected({ balance: 170_000 })] }), PERIOD, scope()), /맞지 않/);
-    pendingWith(spendableAmount(base({ budgets: [corrected({ remaining: 150_000 })] }), PERIOD, scope()), /맞지 않/);
+  it('서버 잔액·예산·정정 값이 서로 맞지 않으면 근거 불명 잠정(더 큰 남은액으로 안전하게 계산)', () => {
+    provisionalWith(spendableAmount(base({ budgets: [corrected({ balance: 170_000 })] }), PERIOD, scope()), /맞지 않/, 520_000);
+    provisionalWith(spendableAmount(base({ budgets: [corrected({ remaining: 150_000 })] }), PERIOD, scope()), /맞지 않/, 520_000);
   });
 
   it('정정 필드가 없는 예산(옛 응답·합성)은 기존 계산 그대로', () => {
@@ -752,5 +815,84 @@ describe('M5 D028 정정 반영 필수예산', () => {
     const b = spendableAmount(s, PERIOD, scope());
     expect(b.amount).toBe(a.amount);
     expect(s.budgets[0].remaining).toBe(180_000);
+  });
+});
+
+// ── D031: 계좌·카테고리에 저장한 설정에서 범위를 만든다 (가상 합성 예시) ─────────────────
+// 급여계좌 800,000 + 용돈계좌 150,000 = 포함 계좌 합계 950,000. 용돈계좌 잔액은 따로 빼지 않는다.
+describe('D031 저장된 포함 계좌·필수예산 설정으로 계산', () => {
+  const flagged = (id: string, balance: number | null, include: boolean, kind: Account['kind'] = 'checking'): Account =>
+    ({ ...acct(id, balance, kind), includeInSpendable: include });
+  const essential = (id: string, target: number, recognized: number, isEssential: boolean): Budget =>
+    ({ ...budgetOf(id, target, recognized, ['tx-card']), isEssential });
+  const d031 = (over: Partial<FinancialState> = {}): FinancialState => base({
+    accounts: [flagged('pay', 800_000, true), flagged('allowance', 150_000, true), flagged('saving', 5_000_000, false, 'savings'), flagged('cardacc', -100_000, false, 'card')],
+    purposeFunds: [makeProtectedFund('pf', 'pay', 200_000), makeProtectedFund('pf-saving', 'saving', 3_000_000)],
+    budgets: [essential('rent', 300_000, 100_000, true), essential('fun', 100_000, 0, false)],
+    cards: [card('c1', 'cardacc', { outstanding: 40_000 })],
+    ...over,
+  });
+  const run = (s: FinancialState, over: Partial<SpendableScope> = {}) => spendableAmount(s, PERIOD, { ...spendableScopeFromFlags(s), ...over });
+
+  it('체크한 계좌·필수예산만 범위가 된다 (체크 안 한 저축계좌와 그 보호자금, 필수 아닌 예산은 제외)', () => {
+    const sc = spendableScopeFromFlags(d031());
+    expect(sc.cashAccountIds).toEqual(['pay', 'allowance']);
+    expect(sc.essentialBudgetIds).toEqual(['rent']);
+    expect(sc.planDecisions).toEqual({});
+    expect(sc.confirmNoProtected).toBe(false);
+  });
+
+  it('포함 계좌 합산 950,000 − 보호 200,000 − 카드 100,000 − 필수예산 남은 200,000 = 450,000, 용돈계좌는 따로 공제하지 않는다', () => {
+    const r = run(d031());
+    expect(r.status).toBe('ok');
+    expect(r.parts).toMatchObject({ cash: 950_000, protectedTotal: 200_000, cardDebt: 100_000, obligations: 0, plans: 0, budgetReserve: 200_000 });
+    expect(r.amount).toBe(450_000);
+    // 용돈계좌 잔액이 늘면 그만큼만 늘어난다(별도 공제 없음)
+    const more = run(d031({ accounts: [flagged('pay', 800_000, true), flagged('allowance', 250_000, true), flagged('saving', 5_000_000, false, 'savings'), flagged('cardacc', -100_000, false, 'card')] }));
+    expect(more.amount).toBe(550_000);
+    expect(r.basis.accountIds).toEqual(['pay', 'allowance']);
+  });
+
+  it('설정을 바꾸면 같은 데이터에서도 결과가 다시 계산된다 (용돈계좌 해제, 필수예산 추가)', () => {
+    const off = d031({ accounts: [flagged('pay', 800_000, true), flagged('allowance', 150_000, false), flagged('saving', 5_000_000, false, 'savings'), flagged('cardacc', -100_000, false, 'card')] });
+    expect(run(off).amount).toBe(800_000 - 200_000 - 100_000 - 200_000);
+    const both = d031({ budgets: [essential('rent', 300_000, 100_000, true), essential('fun', 100_000, 0, true)] });
+    expect(run(both).parts?.budgetReserve).toBe(300_000);
+    expect(run(both).amount).toBe(950_000 - 200_000 - 100_000 - 300_000);
+  });
+
+  it('포함 계좌가 하나도 없으면 숫자 없이 계좌 설정으로 안내한다(기반 부재)', () => {
+    const none = d031({ accounts: [flagged('pay', 800_000, false), flagged('cardacc', -100_000, false, 'card')] });
+    const r = run(none);
+    expect(r.status).toBe('blocked');
+    expect(r.amount).toBeNull();
+    expect(r.blockers.join(' ')).toMatch(/자유 사용 가능액에 포함/);
+  });
+
+  it('필수예산으로 지정된 카테고리가 없으면 잠정 사유 "필수예산 미지정", 숫자는 예산 확보 0으로 가정하지 않고 표시만 잠정', () => {
+    const r = run(d031({ budgets: [essential('rent', 300_000, 100_000, false)] }));
+    expect(r.status).toBe('provisional');
+    expect(r.provisional.join(' ')).toMatch(/필수예산 미지정.*카테고리/);
+    expect(r.amount).toBe(950_000 - 200_000 - 100_000);
+  });
+
+  it('마감 뒤 정정(−2만)은 필수예산 남은액에 이미 한 번 들어 있다: 설정 기반 계산에서도 다시 빼지 않는다', () => {
+    const corrected: Budget = { ...essential('rent', 280_000, 100_000, true), allocated: 300_000, carryIn: 0, correctionTotal: -20_000, balance: 180_000, overrun: 0, heldCorrections: 0 };
+    const r = run(d031({ budgets: [corrected] }));
+    expect(r.status).toBe('ok');
+    expect(r.parts?.budgetReserve).toBe(180_000);
+    expect(r.amount).toBe(950_000 - 200_000 - 100_000 - 180_000);
+    expect(r.notes.join(' ')).toMatch(/정정 반영 -20,000원.*추가 공제 0원/);
+  });
+
+  it('납부 예정·의무 중복 방지는 설정 기반에서도 한 번만: 같은 월세 8만이 의무·예정에 둘 다 있어도 8만만 공제', () => {
+    const s = d031({
+      obligations: [{ ...makeObligation('o1', 80_000), accountId: 'pay' }],
+      paymentPlans: [plan('p1', 80_000, '2027-01-25')],
+    });
+    const r = run(s, { planDecisions: { p1: 'include' }, planSameAs: { p1: 'o1' }, itemBudgets: { 'obl:o1': 'rent' } });
+    expect(r.status).toBe('ok');
+    expect(r.parts).toMatchObject({ obligations: 80_000, plans: 0, budgetReserve: 120_000 });
+    expect(r.amount).toBe(950_000 - 200_000 - 100_000 - 80_000 - 120_000);
   });
 });

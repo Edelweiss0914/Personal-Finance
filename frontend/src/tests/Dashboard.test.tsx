@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, within, renderHook, act } from '@testing-library/react';
 
@@ -36,12 +37,14 @@ const PERIOD = {
   id: 1, start_date: '2027-01-10', end_date: '2027-02-09', status: 'open', created_at: '', allocations: [],
 };
 
-function acct(id: string, name: string, balance: number | null, kind: Account['kind'] = 'checking'): Account {
-  return { id, name, kind, balance, balanceAt: new Date('2027-01-13'), status: 'known' };
+// D031: 포함 여부는 계좌 설정(include_in_spendable)에 저장된 값이다. 카드 계좌는 기본 제외.
+function acct(id: string, name: string, balance: number | null, kind: Account['kind'] = 'checking', include: boolean = kind !== 'card'): Account {
+  return { id, name, kind, balance, balanceAt: new Date('2027-01-13'), status: 'known', includeInSpendable: include };
 }
+// 필수 여부는 카테고리 설정(is_essential)에서 온 값이다.
 const RENT_BUDGET: Budget = {
   id: 'b1', category: '필수 생활비', periodStart: new Date('2027-01-10'), periodEnd: new Date('2027-02-09'),
-  targetAmount: 300_000, recognizedExpense: 100_000, remaining: 200_000, usageTransactionIds: ['t-card'],
+  targetAmount: 300_000, recognizedExpense: 100_000, remaining: 200_000, usageTransactionIds: ['t-card'], isEssential: true,
 };
 const CARD: CardSummary = {
   cardId: 'c1', name: '가상카드', settlementAccountId: 'a1', liabilityAccountId: 'a2', outstanding: 40_000,
@@ -98,92 +101,149 @@ function check(label: string) { fireEvent.click(screen.getByLabelText(label)); }
 function pick(label: string, value: string) { fireEvent.change(screen.getByLabelText(label), { target: { value } }); }
 const headline = () => screen.getByTestId('spendable-headline');
 
-describe('대시보드 자유소비 가능액', () => {
-  it('범위를 고르기 전에는 0원이 아니라 계산 보류와 이유를 보여준다', () => {
-    renderDash(stateOf());
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
-    expect(within(headline()).getByText(/현금 계좌/)).toBeTruthy();
-    expect(within(headline()).queryByText(/0원/)).toBeNull();
+describe('대시보드 자유 사용 가능액 (저장된 계좌·카테고리 설정 기준)', () => {
+  it('포함 계좌 설정이 하나도 없으면 0원이 아니라 숫자 없이 이유와 할 일을 보여준다', () => {
+    renderDash(stateOf({ accounts: [acct('a1', '급여계좌', 1_000_000, 'checking', false), acct('a2', '가상카드채무', -100_000, 'card')] }));
+    expect(within(headline()).getByText('계산할 수 없음')).toBeTruthy();
+    expect(within(headline()).getByText(/자유 사용 가능액에 포함/)).toBeTruthy();
+    expect(within(headline()).queryByText(/\d원/)).toBeNull();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
   });
 
-  it('포함 계좌와 필수예산을 고르면 50만 원, 청구 미납은 추가 공제 0으로 표시', () => {
+  it('매번 고르던 확인 범위 카드와 계좌·예산 선택 체크박스가 없다 (설정에서 저장한 값만 사용)', () => {
     renderDash(stateOf());
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
+    expect(screen.queryByText('자유소비 가능액 확인 범위')).toBeNull();
+    expect(screen.queryByLabelText('포함 계좌 급여계좌')).toBeNull();
+    expect(screen.queryByLabelText('필수 예산 필수 생활비')).toBeNull();
+  });
+
+  it('저장된 설정만으로 50만 원 확정(잠정 표시 없음), 청구 미납은 추가 공제 0으로 표시', () => {
+    renderDash(stateOf());
+    // 보호자금(비상금 20만)이 등록돼 있고 필수예산도 지정돼 있으며 카드 연결도 맞으므로 모든 사유가 해소 → 확정
     expect(within(headline()).getByText('500,000원')).toBeTruthy();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
     const detail = screen.getByTestId('spendable-detail');
     expect(within(detail).getByText('카드 채무').closest('tr')?.textContent).toContain('100,000원');
     expect(within(detail).getByText(/남은 필수예산/).closest('tr')?.textContent).toContain('200,000원');
     expect(screen.getByText(/추가 공제 0원/)).toBeTruthy();
   });
 
+  it('급여계좌(100만)+용돈계좌(15만)를 계좌명별 잔액과 합계로 보여주고 용돈계좌는 따로 공제하지 않는다', () => {
+    renderDash(stateOf({ accounts: [acct('a1', '급여계좌', 1_000_000), acct('a3', '용돈계좌', 150_000, 'checking', true), acct('a2', '가상카드채무', -100_000, 'card')] }));
+    const detail = screen.getByTestId('spendable-detail');
+    expect(within(detail).getByText('포함 계좌 · 급여계좌').closest('tr')?.textContent).toContain('1,000,000원');
+    expect(within(detail).getByText('포함 계좌 · 용돈계좌').closest('tr')?.textContent).toContain('150,000원');
+    expect(within(detail).getByText('포함 계좌 잔액 합계').closest('tr')?.textContent).toContain('1,150,000원');
+    expect(within(headline()).getByText('650,000원')).toBeTruthy();       // 115 − 20(보호) − 10(카드) − 20(필수예산 남은 몫)
+    expect(within(detail).queryByText(/용돈.*공제/)).toBeNull();
+  });
+
   it('카드 4만 원 납부 후(현금96·채무6)에도 50만 원이 그대로다', () => {
     const v = renderDash(stateOf());
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
     v.rerenderWith(stateOf({ accounts: [acct('a1', '급여계좌', 960_000), acct('a2', '가상카드채무', -60_000, 'card')] }));
     expect(within(headline()).getByText('500,000원')).toBeTruthy();
   });
 
-  it('월세 8만 = 수동 의무 = 납부 예정: 공제 8만 + 추가 예산 12만만 보여준다', () => {
+  it('월세 8만 = 수동 의무 = 납부 예정: 확인 전에는 잠정(안전 쪽 공제), 같은 건으로 확인하면 공제 8만 + 추가 예산 12만만', () => {
     renderDash(stateOf({
       obligations: [{ id: 'o1', description: '월세 의무', remainingAmount: 80_000, dueDate: null, accountId: 'a1', status: 'known' }],
       paymentPlans: [plan('p1', '월세 예정', 80_000, '2027-01-25')],
     }));
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();       // 예정 확인 전
+    expect(within(headline()).getByText('잠정')).toBeTruthy();             // 예정 확인 전
+    expect(within(headline()).getByText('340,000원')).toBeTruthy();        // 의무 8만·예정 8만을 둘 다 임시 공제한 값
     pick('예정 확인 월세 예정', 'include');
     pick('같은 수동 의무 월세 예정', 'o1');
     pick('필수예산 안 월세 의무', 'b1');
-    expect(within(headline()).getByText('500,000원')).toBeTruthy();       // 100 - 20 - 10 - 8(의무) - 12(예산 추가분)
+    expect(within(headline()).getByText('500,000원')).toBeTruthy();        // 100 - 20 - 10 - 8(의무) - 12(예산 추가분)
+    expect(within(headline()).queryByText('잠정')).toBeNull();
     const detail = screen.getByTestId('spendable-detail');
     expect(within(detail).getByText('수동 의무').closest('tr')?.textContent).toContain('80,000원');
     expect(within(detail).getByText(/남은 필수예산/).closest('tr')?.textContent).toContain('120,000원');
     expect(within(detail).getByText('납부 예정(M4)').closest('tr')?.textContent).toContain('0원');
   });
 
-  it('조회 실패 뒤 이전 자료는 확정값처럼 보이지 않고 계산 보류', () => {
+  it('조회 실패 뒤 이전 자료는 확정값처럼 보이지 않고 숫자 없이 이유', () => {
     const v = renderDash(stateOf());
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
+    expect(within(headline()).getByText('500,000원')).toBeTruthy();
     v.rerenderWith(stateOf({ coreLoad: 'failed' }));
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
+    expect(within(headline()).getByText('계산할 수 없음')).toBeTruthy();
     expect(within(headline()).getByText(/조회/)).toBeTruthy();
     expect(within(headline()).queryByText('500,000원')).toBeNull();
   });
 
   it('결과가 음수면 부족액으로 표시한다', () => {
     renderDash(stateOf({ accounts: [acct('a1', '급여계좌', 300_000), acct('a2', '가상카드채무', -100_000, 'card')] }));
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
     expect(within(headline()).getByText('부족액')).toBeTruthy();
     expect(within(headline()).getByText('200,000원')).toBeTruthy();
   });
 
-  it('급여 기간이 없으면(없음·겹침) 보류한다', () => {
+  it('급여 기간이 없으면(없음·겹침) 숫자 없이 이유', () => {
     renderDash(stateOf(), null);
-    check('포함 계좌 급여계좌');
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
+    expect(within(headline()).getByText('계산할 수 없음')).toBeTruthy();
     expect(within(headline()).getByText(/기간/)).toBeTruthy();
   });
 
   it('납부 예정이 새로 거래에 연결되면(M4 변경 후 갱신) 이중 공제 없이 결과가 바뀐다', () => {
     const before = stateOf({ paymentPlans: [plan('p1', '보험료 예정', 80_000, '2027-01-25')] });
     const v = renderDash(before);
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
     pick('예정 확인 보험료 예정', 'include');
     expect(within(headline()).getByText('420,000원')).toBeTruthy();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
     v.rerenderWith(stateOf({ paymentPlans: [plan('p1', '보험료 예정', 80_000, '2027-01-25', { state: 'linked', transactionId: 't-new' })] }));
     expect(within(headline()).getByText('500,000원')).toBeTruthy();
     expect(screen.queryByLabelText('예정 확인 보험료 예정')).toBeNull();
+  });
+
+  it('보호자금이 없으면 잠정 700,000원 + 미확인 1건과 사유, "없음 확인" 뒤에는 잠정 표시가 사라진다', () => {
+    renderDash(stateOf({ purposeFunds: [] }));
+    expect(within(headline()).getByText('잠정')).toBeTruthy();
+    expect(within(headline()).getByText('700,000원')).toBeTruthy();
+    expect(within(headline()).getByText(/미확인 항목 1건/)).toBeTruthy();
+    expect(within(headline()).getByText(/보호자금 미등록/)).toBeTruthy();
+    check('보호자금 없음 확인');
+    expect(within(headline()).getByText('700,000원')).toBeTruthy();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
+  });
+
+  it('필수예산으로 지정한 카테고리가 없으면 잠정(필수예산 미지정), 카테고리 설정을 바꾸면 다시 계산되어 확정', () => {
+    const v = renderDash(stateOf({ budgets: [{ ...RENT_BUDGET, isEssential: false }] }));
+    expect(within(headline()).getByText('잠정')).toBeTruthy();
+    expect(within(headline()).getByText('700,000원')).toBeTruthy();
+    expect(within(headline()).getByText(/필수예산 미지정/)).toBeTruthy();
+    v.rerenderWith(stateOf());   // 카테고리 설정에서 '필수예산'을 체크한 뒤 다시 불러온 상태
+    expect(within(headline()).getByText('500,000원')).toBeTruthy();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
+  });
+
+  it('계좌 설정을 바꾸면(용돈계좌 포함 해제) 같은 화면의 결과가 다시 계산된다', () => {
+    const both = [acct('a1', '급여계좌', 1_000_000), acct('a3', '용돈계좌', 150_000, 'checking', true), acct('a2', '가상카드채무', -100_000, 'card')];
+    const v = renderDash(stateOf({ accounts: both }));
+    expect(within(headline()).getByText('650,000원')).toBeTruthy();
+    v.rerenderWith(stateOf({ accounts: [both[0], acct('a3', '용돈계좌', 150_000, 'checking', false), both[2]] }));
+    expect(within(headline()).getByText('500,000원')).toBeTruthy();
+    expect(screen.queryByText('포함 계좌 · 용돈계좌')).toBeNull();
+  });
+
+  it('StrictMode(고정 기준일)에서도 같은 결과와 항목 결정 동작', () => {
+    const s = stateOf({ paymentPlans: [plan('p1', '보험료 예정', 80_000, '2027-01-25')] });
+    render(<StrictMode><Dashboard state={s} currentPeriod={PERIOD as never} onReload={vi.fn()} /></StrictMode>);
+    expect(within(headline()).getByText('잠정')).toBeTruthy();
+    pick('예정 확인 보험료 예정', 'include');
+    expect(within(headline()).getByText('420,000원')).toBeTruthy();
+    expect(within(headline()).queryByText('잠정')).toBeNull();
+  });
+
+  it('카드 자료를 읽지 못하면 잠정(카드 채무는 계좌 잔액으로 계속 공제, 0원 확정 아님)', () => {
+    renderDash(stateOf({ cards: null }));
+    expect(within(headline()).getByText('잠정')).toBeTruthy();
+    expect(within(headline()).getByText('500,000원')).toBeTruthy();
+    expect(within(headline()).getByText(/카드 자료를 읽지 못/)).toBeTruthy();
   });
 });
 
 describe('조회 상태(useFinancialData)', () => {
   const ACC = [
-    { id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000 },
+    { id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000, include_in_spendable: true },
   ];
   const PERIOD_API = {
     ...PERIOD,
@@ -204,7 +264,7 @@ describe('조회 상태(useFinancialData)', () => {
 
   function happy() {
     m.getAccounts.mockResolvedValue(ACC);
-    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true }]);
+    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true, is_essential: true }]);
     m.getAllTransactions.mockResolvedValue([]);
     m.getCurrentBudgetPeriod.mockResolvedValue(PERIOD_API);
     m.getPurposeFunds.mockResolvedValue([]);
@@ -223,6 +283,29 @@ describe('조회 상태(useFinancialData)', () => {
     expect(s.budgets[0]).toMatchObject({ remaining: 200_000, usageTransactionIds: ['55'] });
     expect(s.cards?.[0].liabilityAccountId).toBe('5');
     expect(s.paymentPlans).toEqual([expect.objectContaining({ id: '9', expectedAmount: 80_000, dueDate: '2027-01-25', transactionId: null, state: 'upcoming' })]);
+  });
+
+  it('D031: 계좌의 include_in_spendable과 카테고리의 is_essential(예산 배정은 카테고리 기준)을 화면 상태로 옮긴다', async () => {
+    happy();
+    const { result } = renderHook(() => useFinancialData());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.state.accounts[0].includeInSpendable).toBe(true);
+    expect(result.current.state.budgets[0]).toMatchObject({ categoryId: 3, isEssential: true });
+  });
+
+  it('D031: 설정 값이 false이거나(체크 안 함) 카테고리가 없으면 포함·필수로 보지 않는다', async () => {
+    happy();
+    m.getAccounts.mockResolvedValue([{ ...ACC[0], include_in_spendable: false }]);
+    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true, is_essential: false }]);
+    const { result } = renderHook(() => useFinancialData());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.state.accounts[0].includeInSpendable).toBe(false);
+    expect(result.current.state.budgets[0].isEssential).toBe(false);
+    cleanup();
+    m.getCategories.mockResolvedValue([]);
+    const again = renderHook(() => useFinancialData());
+    await waitFor(() => expect(again.result.current.loading).toBe(false));
+    expect(again.result.current.state.budgets[0].isEssential).toBe(false);
   });
 
   it('납부 예정 조회만 실패하면 빈 목록이 아니라 null(읽지 못함)', async () => {
@@ -267,10 +350,10 @@ describe('M4 변경 후 대시보드 갱신(합성 통합)', () => {
   it('납부 예정을 거래에 연결하면 같은 화면의 자유소비 가능액이 다시 계산된다', async () => {
     let linked = false;
     m.getAccounts.mockResolvedValue([
-      { id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000 },
-      { id: 2, name: '카드채무', kind: 'card', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: -100_000 },
+      { id: 1, name: '급여계좌', kind: 'checking', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: 1_000_000, include_in_spendable: true },
+      { id: 2, name: '카드채무', kind: 'card', opening_balance: 0, opening_date: '', active: true, note: null, created_at: '', balance: -100_000, include_in_spendable: false },
     ]);
-    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true }]);
+    m.getCategories.mockResolvedValue([{ id: 3, name: '필수 생활비', kind: 'expense', active: true, is_essential: true }]);
     m.getAllTransactions.mockResolvedValue([{
       id: 70, kind: 'expense', amount: 80_000, occurred_on: '2027-01-20', category_id: null, merchant: '보험사', memo: null,
       status: 'normal', original_id: null, created_at: '', ledger_entries: [{ account_id: 1, signed_amount: -80_000 }],
@@ -303,9 +386,8 @@ describe('M4 변경 후 대시보드 갱신(합성 통합)', () => {
       );
     }
     render(<Harness />);
-    await screen.findByLabelText('포함 계좌 급여계좌');
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
+    // D031: 포함 계좌·필수예산은 서버에 저장된 설정(include_in_spendable / is_essential)에서 온다 — 화면에서 고르지 않는다.
+    await screen.findByLabelText('예정 확인 보험료 예정');
     pick('예정 확인 보험료 예정', 'include');
     expect(within(headline()).getByText('420,000원')).toBeTruthy();
 
@@ -449,28 +531,29 @@ describe('D028 대시보드: 정정 반영 예산 표시와 M5', () => {
 
   it('M5: 정정이 반영된 필수예산 남은액 18만을 한 번만 확보하고 현금·카드채무·보호자금은 그대로', () => {
     renderDash(stateOf({ budgets: [CORR] }));
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
     expect(within(headline()).getByText('520,000원')).toBeTruthy();       // 100 − 20 − 10 − 18(남은 필수예산)
+    expect(within(headline()).queryByText('잠정')).toBeNull();
     const detail = screen.getByTestId('spendable-detail');
-    expect(within(detail).getByText('포함 현금 잔액').closest('tr')?.textContent).toContain('1,000,000원');
+    // D031: 합계 줄 이름이 '포함 현금 잔액' → '포함 계좌 잔액 합계'로 바뀌었다(계좌별 잔액 줄 + 합계).
+    expect(within(detail).getByText('포함 계좌 잔액 합계').closest('tr')?.textContent).toContain('1,000,000원');
     expect(within(detail).getByText('카드 채무').closest('tr')?.textContent).toContain('100,000원');
     expect(within(detail).getByText('보호 자금').closest('tr')?.textContent).toContain('200,000원');
     expect(within(detail).getByText(/남은 필수예산/).closest('tr')?.textContent).toContain('180,000원');
     expect(within(detail).getByText(/정정 반영 -20,000원.*이미 포함/)).toBeTruthy();
   });
 
-  it('M5: 선택한 필수예산에 미반영 정정이 있으면 계산 보류와 이유, 선택하지 않은 예산의 보류는 영향 없음', () => {
-    const other: Budget = { ...RENT_BUDGET, id: 'b9', category: '취미', heldCorrections: 4 };
-    renderDash(stateOf({ budgets: [{ ...CORR, heldCorrections: 1 }, other] }));
-    check('포함 계좌 급여계좌');
-    check('필수 예산 필수 생활비');
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
-    expect(within(screen.getByTestId('spendable-detail')).getByText(/필수 생활비.*미반영 정정 1건|미반영 정정 1건.*필수 생활비/)).toBeTruthy();
-    // 같은 화면에서 문제 예산을 빼고 정상 예산만 고르면 계산한다(전역 차단 아님)
-    check('필수 예산 필수 생활비');
-    check('필수 예산 필수 생활비');
-    expect(within(headline()).getByText('계산 보류')).toBeTruthy();
+  it('M5: 필수예산에 미반영 정정이 있으면 잠정 표시·건수·이유와 함께 반영된 남은액으로 계산, 필수가 아닌 예산의 보류는 영향 없음', () => {
+    const other: Budget = { ...RENT_BUDGET, id: 'b9', category: '취미', heldCorrections: 4, isEssential: false };
+    const v = renderDash(stateOf({ budgets: [{ ...CORR, heldCorrections: 1 }, other] }));
+    expect(within(headline()).getByText('잠정')).toBeTruthy();
+    expect(within(headline()).getByText('520,000원')).toBeTruthy();
+    expect(within(headline()).getByText(/미확인 항목 1건/)).toBeTruthy();
+    expect(within(screen.getByTestId('spendable-detail')).getAllByText(/필수 생활비.*미반영 정정 1건|미반영 정정 1건.*필수 생활비/).length).toBeGreaterThan(0);
+    expect(within(screen.getByTestId('spendable-detail')).queryByText(/취미.*미반영 정정/)).toBeNull();
+    // 다시 확인해 정정이 반영되면(보류 0건) 잠정 표시가 없어지고 같은 숫자가 확정으로 남는다
+    v.rerenderWith(stateOf({ budgets: [{ ...CORR, heldCorrections: 0 }, other] }));
+    expect(within(headline()).queryByText('잠정')).toBeNull();
+    expect(within(headline()).getByText('520,000원')).toBeTruthy();
   });
 
   it('확인할 정보: 미반영 정정(건수)과 보류 여부를 읽지 못한 예산을 따로 알린다', () => {
