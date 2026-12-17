@@ -19,6 +19,25 @@ export interface AllowanceInput {
   price: number;
 }
 
+/** 가격과 무관한 현재 재원 검증 입력(단일·복수 비교가 공유) */
+export type CurrentBasisInput = Omit<AllowanceInput, 'price'>;
+
+export type BasisResult =
+  | { status: 'hold'; reasons: HoldReason[] }
+  | {
+      status: 'ok';
+      periodStart: string;
+      periodEnd: string;
+      allocated: number;
+      carryIn: number;
+      netUsed: number;
+      budgetRemaining: number;
+      overrun: number;
+      actualRemaining: number;
+      /** 예산 잔여와 실제 남은 용돈 중 작은 값 */
+      basis: number;
+    };
+
 export type AllowanceResult =
   | { status: 'hold'; reasons: HoldReason[] }
   | {
@@ -39,24 +58,33 @@ export type AllowanceResult =
     };
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-function validDate(s: string | null | undefined): s is string {
+export function validDate(s: string | null | undefined): s is string {
   if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
-function isMoney(n: unknown): n is number {
+export function isMoney(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n);
 }
 const won = (n: number) => `${n.toLocaleString('ko-KR')}원`;
 
-function hold(code: string, message: string): AllowanceResult {
+function hold(code: string, message: string): { status: 'hold'; reasons: HoldReason[] } {
   return { status: 'hold', reasons: [{ code, message }] };
 }
 
+/** 단일 목표 비교: 가격을 먼저 확인한 뒤 공유 현재 재원 검증에 맡기고 가격 비교만 덧붙인다. */
 export function computePurchaseAllowance(input: AllowanceInput): AllowanceResult {
-  const { today, periods, categories, transactions, categoryId, usageOnlyConfirmed, actualRemaining, price } = input;
-
+  const { price, ...rest } = input;
   if (!isMoney(price) || price <= 0) return hold('price_invalid', '목표 가격이 올바르지 않아 계산할 수 없습니다.');
+  const b = computeCurrentBasis(rest);
+  if (b.status === 'hold') return b;
+  return { ...b, price, shortfall: Math.max(price - b.basis, 0), leftover: Math.max(b.basis - price, 0) };
+}
+
+/** 현재 재원(M6 기준액) 검증. 가격은 보지 않는다. 읽기 전용이며 아무것도 저장하지 않는다. */
+export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
+  const { today, periods, categories, transactions, categoryId, usageOnlyConfirmed, actualRemaining } = input;
+
   if (!validDate(today)) return hold('today_invalid', '기준일을 알 수 없어 계산할 수 없습니다.');
 
   // 1. 기준일이 속한 급여기간: 정확히 하나, 진행 중
@@ -171,9 +199,6 @@ export function computePurchaseAllowance(input: AllowanceInput): AllowanceResult
     overrun,
     actualRemaining: actual,
     basis,
-    price,
-    shortfall: Math.max(price - basis, 0),
-    leftover: Math.max(basis - price, 0),
   };
 }
 

@@ -14,7 +14,8 @@ vi.mock('../api', () => ({
 import * as api from '../api';
 import type { ApiTransaction } from '../api/types';
 import { PurchaseGoalsManager } from '../components/manage/PurchaseGoalsManager';
-import { computePurchaseAllowance, type AllowanceInput } from '../logic/purchaseAllowance';
+import { computePurchaseAllowance, computeCurrentBasis, type AllowanceInput } from '../logic/purchaseAllowance';
+import { computePurchasePlan, type PlanInput, type PlanGoal } from '../logic/purchasePlan';
 
 const m = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
 
@@ -528,5 +529,514 @@ describe('PurchaseGoalsManager 조회·저장 실패 안내', () => {
     release({ ...GOALS[0], id: 9 });
     await waitFor(modalClosed);
     expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ───────── M7 복수 목표 순차 배분 (모두 가상 값) ─────────
+// 현재 구매 몫 = 기준액 10만 − 추가 일상 유보 2만... 실제 남은 용돈 9만 → 기준액 9만 − 유보 2만 = 7만.
+const GA: PlanGoal = { id: 1, name: '가상 키보드', price: 80_000, targetDate: '2027-02-09' };
+const GB: PlanGoal = { id: 2, name: '가상 게임', price: 60_000, targetDate: '2027-03-10' };
+function planInput(over: Partial<PlanInput> = {}, fut: Partial<PlanInput['future']> = {}): PlanInput {
+  return deepFreeze({
+    goals: [GA, GB], basis: 90_000, periodStart: '2027-01-10', periodEnd: '2027-02-09', currentReserve: 20_000,
+    ...over,
+    future: { assumptionConfirmed: true, income: 100_000, reserve: 60_000, contribution: 40_000, lastPayday: '2027-03-10', ...fut },
+  } as PlanInput);
+}
+function okPlan(i: PlanInput) {
+  const r = computePurchasePlan(i);
+  if (r.status !== 'ok') throw new Error(`hold: ${JSON.stringify(r)}`);
+  return r;
+}
+function okFuture(i: PlanInput) {
+  const f = okPlan(i).future;
+  if (f.status !== 'ok') throw new Error(`future ${f.status}: ${JSON.stringify(f)}`);
+  return f;
+}
+function futureCodes(i: PlanInput) {
+  const f = okPlan(i).future;
+  return f.status === 'hold' ? f.reasons.map(x => x.code) : [`status:${f.status}`];
+}
+
+describe('computePurchasePlan (고정 날짜 합성 인수)', () => {
+  it('지금: 구매 몫 7만, A 8만은 1만 부족, B는 순서 대기, 잔액 7만 그대로', () => {
+    const { current } = okPlan(planInput());
+    expect(current).toMatchObject({ basis: 90_000, reserve: 20_000, share: 70_000, reserveShortfall: 0, leftover: 70_000 });
+    expect(current.items.map(i => [i.goal.id, i.status, i.shortfall])).toEqual([[1, 'short', 10_000], [2, 'waiting', 0]]);
+  });
+
+  it('다음 급여 이후 02-10: 11만 중 A만 충당하고 3만 남으며 B는 3만 부족', () => {
+    const { next } = okFuture(planInput());
+    expect(next).toMatchObject({ date: '2027-02-10', startBalance: 70_000, contribution: 40_000, available: 110_000, leftover: 30_000 });
+    expect(next.items.map(i => [i.goal.id, i.status, i.shortfall])).toEqual([[1, 'funded', 0], [2, 'short', 30_000]]);
+    expect(next.judgments).toEqual({ 1: 'after_target', 2: 'by_target' });
+  });
+
+  it('모아서 구매: A 02-10(희망일 이후), B 03-10(희망일 당일), 전부 충당 후 1만, 기간별 잔액 보존', () => {
+    const { collect } = okFuture(planInput());
+    expect(collect.items.map(i => [i.goal.id, i.fundedOn, i.judgment])).toEqual([
+      [1, '2027-02-10', 'after_target'], [2, '2027-03-10', 'by_target'],
+    ]);
+    expect(collect).toMatchObject({ allFundedOn: '2027-03-10', finalBalance: 10_000 });
+    expect(collect.rows.map(r => [r.date, r.startBalance, r.contribution, r.funded.reduce((s, f) => s + f.price, 0), r.endBalance]))
+      .toEqual([['2027-02-10', 70_000, 40_000, 80_000, 30_000], ['2027-03-10', 30_000, 40_000, 60_000, 10_000]]);
+    for (const r of collect.rows) {
+      expect(r.endBalance).toBe(r.startBalance + r.contribution - r.funded.reduce((s, f) => s + f.price, 0));
+    }
+    expect(collect.rows[0].waitingFor).toMatchObject({ goal: GB, shortfall: 30_000 });
+    expect(collect.rows[1].waitingFor).toBeNull();
+  });
+
+  it('순서를 B→A로 바꾸면 지금은 B만 충당하고 1만 남고, 모으기는 B 02-10 / A 03-10', () => {
+    const i = planInput({ goals: [GB, GA] });
+    const { current } = okPlan(i);
+    expect(current.items.map(x => [x.goal.id, x.status])).toEqual([[2, 'funded'], [1, 'short']]);
+    expect(current.items[1].shortfall).toBe(70_000);
+    expect(current.leftover).toBe(10_000);
+    const { collect } = okFuture(i);
+    expect(collect.items.map(x => [x.goal.id, x.fundedOn])).toEqual([[2, '2027-02-10'], [1, '2027-03-10']]);
+  });
+
+  it('앞 목표가 부족하면 더 싼 뒤 목표도 건너뛰지 않고 기다린다', () => {
+    const cheap: PlanGoal = { id: 3, name: '가상 케이블', price: 5_000, targetDate: null };
+    const { current } = okPlan(planInput({ goals: [GA, cheap] }));
+    expect(current.items.map(x => x.status)).toEqual(['short', 'waiting']);
+    expect(current.leftover).toBe(70_000);
+  });
+
+  it('마지막 급여를 02-10으로 줄이면 B는 기간 내 미충당이고 날짜를 만들지 않는다', () => {
+    const { collect } = okFuture(planInput({}, { lastPayday: '2027-02-10' }));
+    expect(collect.items.map(x => [x.goal.id, x.fundedOn])).toEqual([[1, '2027-02-10'], [2, null]]);
+    expect(collect.allFundedOn).toBeNull();
+    expect(collect.finalBalance).toBe(30_000);
+  });
+
+  it('희망일: 02-09 당일 경계는 희망일까지, 하루 늦으면 이후, 미입력은 없음, 잘못된 날짜는 판정 보류(순서·돈은 그대로)', () => {
+    const j = (target: string | null) => okFuture(planInput({ goals: [{ ...GA, targetDate: target }, GB] })).next.judgments[1];
+    expect(j('2027-02-10')).toBe('by_target');
+    expect(j('2027-02-09')).toBe('after_target');
+    expect(j(null)).toBe('none');
+    expect(j('2027-13-40')).toBe('unknown');
+    const f = okFuture(planInput({ goals: [{ ...GA, targetDate: '2027-13-40' }, GB] }));
+    expect(f.next.items[0].status).toBe('funded');
+  });
+
+  it('희망일이 이르다고 순서를 바꾸거나 돈을 앞당기지 않는다', () => {
+    const early = { ...GB, targetDate: '2027-01-20' };
+    const { current } = okPlan(planInput({ goals: [GA, early] }));
+    expect(current.items.map(x => x.status)).toEqual(['short', 'waiting']);
+  });
+
+  it('유보 0원은 명시 입력이고 미입력(null)은 보류한다', () => {
+    const r0 = okPlan(planInput({ currentReserve: 0 }));
+    expect(r0.current.share).toBe(90_000);
+    const miss = computePurchasePlan(planInput({ currentReserve: null }));
+    expect(miss.status).toBe('hold');
+    if (miss.status === 'hold') expect(miss.reasons.map(x => x.code)).toContain('reserve_missing');
+    const bad = computePurchasePlan(planInput({ currentReserve: Number.NaN }));
+    expect(bad.status).toBe('hold');
+    const neg = computePurchasePlan(planInput({ currentReserve: -1 }));
+    expect(neg.status).toBe('hold');
+  });
+
+  it('유보가 기준액보다 크면 구매 몫 0원·유보 부족을 알리고 미래 돈으로 메우지 않아 전망을 보류한다', () => {
+    const r = okPlan(planInput({ currentReserve: 100_000 }));
+    expect(r.current).toMatchObject({ share: 0, reserveShortfall: 10_000 });
+    expect(r.current.items.map(x => x.status)).toEqual(['short', 'waiting']);
+    expect(r.future).toMatchObject({ status: 'hold' });
+    expect(futureCodes(planInput({ currentReserve: 100_000 }))).toEqual(['reserve_shortfall']);
+  });
+
+  it('미래 입력 미입력은 각각 보류, 명시한 기여 0원은 허용(빈칸을 0원·전액으로 보지 않음)', () => {
+    expect(futureCodes(planInput({}, { income: null }))).toContain('income_missing');
+    expect(futureCodes(planInput({}, { reserve: null }))).toContain('future_reserve_missing');
+    expect(futureCodes(planInput({}, { contribution: null }))).toContain('contribution_missing');
+    expect(futureCodes(planInput({}, { lastPayday: null }))).toContain('last_payday_missing');
+    const f = okFuture(planInput({}, { contribution: 0 }));
+    expect(f.next).toMatchObject({ contribution: 0, available: 70_000 });
+    expect(f.next.items[0].status).toBe('short');
+    expect(f.collect.items.map(x => x.fundedOn)).toEqual([null, null]);
+  });
+
+  it('기여 상한 초과·유보가 용돈보다 큼·음수·소수는 이유와 함께 전망 보류, 현재 결과는 유지', () => {
+    expect(futureCodes(planInput({}, { contribution: 40_001 }))).toContain('contribution_over');
+    expect(futureCodes(planInput({}, { reserve: 100_001 }))).toContain('reserve_over_income');
+    expect(futureCodes(planInput({}, { income: -1 }))).toContain('income_invalid');
+    expect(futureCodes(planInput({}, { contribution: 1.5 }))).toContain('contribution_invalid');
+    expect(okFuture(planInput({}, { contribution: 40_000 })).next.available).toBe(110_000);
+    expect(okPlan(planInput({}, { contribution: 40_001 })).current.share).toBe(70_000);
+  });
+
+  it('입금 가정을 확인하지 않았거나 급여기간이 10일~9일이 아니면 미래만 보류', () => {
+    expect(futureCodes(planInput({}, { assumptionConfirmed: false }))).toContain('assumption_unconfirmed');
+    expect(futureCodes(planInput({ periodStart: '2027-01-11', periodEnd: '2027-02-10' }))).toContain('period_pattern');
+    expect(futureCodes(planInput({ periodEnd: '2027-02-08' }))).toContain('period_pattern');
+    expect(okPlan(planInput({ periodStart: '2027-01-11', periodEnd: '2027-02-10' })).current.share).toBe(70_000);
+  });
+
+  it('마지막 급여일: 형식·10일 아님·다음 급여 이전은 보류, 연말 경계 계산', () => {
+    expect(futureCodes(planInput({}, { lastPayday: '2027-02-30' }))).toContain('last_payday_invalid');
+    expect(futureCodes(planInput({}, { lastPayday: '2027-03-11' }))).toContain('last_payday_not_10');
+    expect(futureCodes(planInput({}, { lastPayday: '2027-01-10' }))).toContain('last_payday_early');
+    const dec = okFuture(planInput({ periodStart: '2026-12-10', periodEnd: '2027-01-09' }, { lastPayday: '2027-02-10' })).collect;
+    expect(dec.rows.map(r => r.date)).toEqual(['2027-01-10', '2027-02-10']);
+  });
+
+  it('D025: 사용자가 정한 마지막 급여일이 24회를 넘어도 임의 상한 없이 그 날짜까지 계산한다(가상 값)', () => {
+    // 시작 70,000 + 매 급여 40,000. 가상 큰 목표 150만원은 36회째(2030-01-10)에 충당, 뒤 목표 6만원은 38회째.
+    const big: PlanGoal = { id: 1, name: '가상 노트북', price: 1_500_000, targetDate: null };
+    const small: PlanGoal = { id: 2, name: '가상 게임', price: 60_000, targetDate: null };
+    const early = okFuture(planInput({ goals: [big, small] }, { lastPayday: '2032-01-10' })).collect; // 60회째 종료일
+    expect(early.lastPayday).toBe('2032-01-10');
+    expect(early.rows).toHaveLength(38); // 전부 충당되면 이전처럼 조기 종료
+    expect(early.rows[23].date).toBe('2029-01-10');
+    expect(early.rows[23].funded).toHaveLength(0);
+    expect(early.rows[35]).toMatchObject({ date: '2030-01-10', startBalance: 1_470_000, endBalance: 10_000 });
+    expect(early.rows[35].funded.map(f => f.goal.id)).toEqual([1]);
+    expect(early.rows[37]).toMatchObject({ date: '2030-03-10', endBalance: 30_000 });
+    expect(early.items.map(i => i.fundedOn)).toEqual(['2030-01-10', '2030-03-10']);
+    expect(early).toMatchObject({ allFundedOn: '2030-03-10', finalBalance: 30_000 });
+    for (const r of early.rows) {
+      expect(r.endBalance).toBe(r.startBalance + r.contribution - r.funded.reduce((s, f) => s + f.price, 0));
+    }
+    early.rows.slice(1).forEach((r, i) => expect(r.startBalance).toBe(early.rows[i].endBalance));
+    // 충당되지 않는 경우: 사용자가 고른 종료일(30회째)까지 모든 행을 만들고 날짜를 만들어내지 않는다.
+    const none = okFuture(planInput({ goals: [big, small] }, { lastPayday: '2029-07-10' })).collect;
+    expect(none.rows).toHaveLength(30);
+    expect(none.rows[29].date).toBe('2029-07-10');
+    expect(none.rows[29].endBalance).toBe(70_000 + 30 * 40_000);
+    expect(none.items.map(i => i.fundedOn)).toEqual([null, null]);
+    expect(none.allFundedOn).toBeNull();
+  });
+
+  it('선택 2개 미만·중복 목표·잘못된 가격은 결과 없이 보류', () => {
+    const codes = (i: PlanInput) => { const r = computePurchasePlan(i); return r.status === 'hold' ? r.reasons.map(x => x.code) : ['ok']; };
+    expect(codes(planInput({ goals: [GA] }))).toContain('selection_small');
+    expect(codes(planInput({ goals: [GA, GA] }))).toContain('goal_duplicate');
+    expect(codes(planInput({ goals: [GA, { ...GB, price: 0 }] }))).toContain('price_invalid');
+    expect(codes(planInput({ goals: [GA, { ...GB, price: Number.NaN }] }))).toContain('price_invalid');
+    expect(codes(planInput({ basis: -1 }))).toContain('basis_invalid');
+  });
+
+  it('현재 구매 몫과 미래 기여가 모두 0원이면 계획에 쓸 재원 0원이고 날짜를 만들지 않는다', () => {
+    const i = planInput({ currentReserve: 90_000 }, { contribution: 0 });
+    const r = okPlan(i);
+    expect(r.current.share).toBe(0);
+    expect(r.future).toEqual({ status: 'zero' });
+  });
+
+  it('구매 몫이 0이어도 미래 기여가 있으면 미래 날짜를 계산한다', () => {
+    const f = okFuture(planInput({ currentReserve: 90_000 }, { contribution: 90_000, income: 100_000, reserve: 10_000 }));
+    expect(f.next).toMatchObject({ startBalance: 0, available: 90_000 });
+    expect(f.collect.items.map(x => x.fundedOn)).toEqual(['2027-02-10', '2027-03-10']);
+  });
+
+  it('대안끼리 잔액을 섞지 않는다: 지금 결과는 미래 입력이 바뀌어도 같고, 다음 급여는 지금 구매를 가정하지 않는다', () => {
+    const a = okPlan(planInput({}, { contribution: 0 })).current;
+    const b = okPlan(planInput({}, { contribution: 40_000 })).current;
+    expect(a).toEqual(b);
+    const { next } = okFuture(planInput());
+    expect(next.startBalance).toBe(70_000); // 지금 사지 않은 미사용 구매 몫 전체
+  });
+
+  it('입력을 변경하지 않는다(deepFreeze 입력)', () => {
+    expect(() => computePurchasePlan(planInput())).not.toThrow();
+  });
+});
+
+describe('computeCurrentBasis (현재 재원 검증 분리)', () => {
+  const base = { today: TODAY, periods: [SOURCE, period()], categories: CATS, transactions: BASE_TXS, categoryId: 1, usageOnlyConfirmed: true, actualRemaining: 90_000 };
+  it('가격 없이 M6와 같은 기준액을 내고 단일 비교 함수와 값이 일치한다', () => {
+    const b = computeCurrentBasis(deepFreeze({ ...base }));
+    expect(b).toMatchObject({ status: 'ok', basis: 90_000, budgetRemaining: 100_000, carryIn: 30_000, netUsed: 50_000 });
+    const s = computePurchaseAllowance(input());
+    expect(s).toMatchObject({ status: 'ok', basis: 90_000, budgetRemaining: 100_000 });
+  });
+  it('M6와 같은 보류 사유(이월 근거 없음, 누락 지출, 미입력)를 낸다', () => {
+    const codes = (o: object) => { const r = computeCurrentBasis(deepFreeze({ ...base, ...o })); return r.status === 'hold' ? r.reasons.map(x => x.code) : ['ok']; };
+    expect(codes({ periods: [SOURCE, period({ rollover_source_id: null })] })).toContain('carry_unverified');
+    expect(codes({ transactions: [...BASE_TXS, tx(105, 7_000)] })).toContain('unlinked_expense');
+    expect(codes({ actualRemaining: null })).toContain('actual_missing');
+    expect(codes({ actualRemaining: 0 })).toEqual(['ok']);
+  });
+  it('보호 배정이나 다른 분류(M5·보호자금) 금액을 늘려도 기준액은 변하지 않는다', () => {
+    const other = alloc({ id: 99, category_id: 2, allocated: 5_000_000, carry_in: 0, protection_policy: 'protected', total_budget: 5_000_000 }, []);
+    const p = period({ allocations: [alloc(), other] });
+    const r = computeCurrentBasis(deepFreeze({ ...base, periods: [SOURCE, p] }));
+    expect(r).toMatchObject({ status: 'ok', basis: 90_000 });
+  });
+  it('가격이 잘못된 경우의 단일 비교 보류 동작은 유지된다', () => {
+    expect(holdCodes(input({ price: 0 }))).toContain('price_invalid');
+    expect(holdCodes(input({ price: 0, today: 'x' }))).toEqual(['price_invalid']);
+  });
+});
+
+// ───────── 여러 목표 비교 화면 ─────────
+const MGOALS = [
+  { id: 1, name: '가상 키보드', price: 80_000, priority: 0, target_date: '2027-02-09', note: null, status: 'planned', purchased_transaction_id: null, created_at: '' },
+  { id: 2, name: '가상 게임', price: 60_000, priority: 1, target_date: '2027-03-10', note: null, status: 'wishlist', purchased_transaction_id: null, created_at: '' },
+  { id: 3, name: '가상 모니터', price: 300_000, priority: 2, target_date: null, note: null, status: 'purchased', purchased_transaction_id: null, created_at: '' },
+  { id: 4, name: '가상 의자', price: 50_000, priority: 3, target_date: null, note: null, status: 'cancelled', purchased_transaction_id: null, created_at: '' },
+];
+
+describe('PurchaseGoalsManager 여러 목표 비교 화면', () => {
+  beforeEach(() => { m.getPurchaseGoals.mockResolvedValue(MGOALS); });
+
+  async function openMulti() {
+    render(<PurchaseGoalsManager />);
+    await screen.findByText('가상 키보드');
+    fireEvent.click(screen.getByRole('button', { name: '여러 목표 비교' }));
+    const dlg = await screen.findByRole('dialog', { name: /여러 목표 비교/ });
+    await waitFor(() => expect((within(dlg).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    return dlg;
+  }
+  const setTxt = (dlg: HTMLElement, label: RegExp, value: string) =>
+    fireEvent.change(within(dlg).getByLabelText(label), { target: { value } });
+  function fillAll(dlg: HTMLElement, o: { selectBoth?: boolean; reserve?: string; income?: string; fres?: string; contrib?: string; last?: string; confirm?: boolean } = {}) {
+    if (o.selectBoth !== false) {
+      fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 키보드' }));
+      fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 게임' }));
+    }
+    fireEvent.click(within(dlg).getByRole('radio', { name: '용돈' }));
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: /용돈 전용/ }));
+    setTxt(dlg, /실제 남은 용돈/, '90000');
+    setTxt(dlg, /이번 기간 앞으로 일상 소비로 남길/, o.reserve ?? '20000');
+    if (o.confirm !== false) fireEvent.click(within(dlg).getByRole('checkbox', { name: /다음 10일 입금 가정/ }));
+    setTxt(dlg, /예상 새 용돈/, o.income ?? '100000');
+    setTxt(dlg, /그 기간 일상 소비 유보/, o.fres ?? '60000');
+    setTxt(dlg, /구매에 보탤 금액/, o.contrib ?? '40000');
+    setTxt(dlg, /마지막 가상 급여일/, o.last ?? '2027-03-10');
+  }
+  const run = (dlg: HTMLElement) => fireEvent.click(within(dlg).getByRole('button', { name: '비교하기' }));
+  const sec = (dlg: HTMLElement, id: string) => within(dlg).getByTestId(id).textContent ?? '';
+  const orderText = (dlg: HTMLElement) => within(dlg).getByTestId('plan-order').textContent ?? '';
+
+  it('버튼으로 열면 위시리스트·계획중만 고를 수 있고 구매완료·취소는 없으며 조회만 한다', async () => {
+    const dlg = await openMulti();
+    expect(within(dlg).getByRole('checkbox', { name: '가상 키보드' })).toBeTruthy();
+    expect(within(dlg).getByRole('checkbox', { name: '가상 게임' })).toBeTruthy();
+    expect(within(dlg).queryByRole('checkbox', { name: '가상 모니터' })).toBeNull();
+    expect(within(dlg).queryByRole('checkbox', { name: '가상 의자' })).toBeNull();
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('고정 합성 인수: 지금·다음 급여 이후·모아서 구매 세 결과가 계획서 값과 같다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 70,000원/);
+    expect(sec(dlg, 'plan-now')).toMatch(/가상 키보드.*10,000원 부족/);
+    expect(sec(dlg, 'plan-now')).toMatch(/가상 게임.*순서 대기/);
+    expect(sec(dlg, 'plan-now')).toMatch(/남는 구매 몫 70,000원/);
+    expect(sec(dlg, 'plan-next')).toMatch(/2027-02-10/);
+    expect(sec(dlg, 'plan-next')).toMatch(/가상 키보드.*충당/);
+    expect(sec(dlg, 'plan-next')).toMatch(/가상 게임.*30,000원 부족/);
+    expect(sec(dlg, 'plan-next')).toMatch(/남는 금액 30,000원/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/가상 키보드.*2027-02-10.*희망일 이후/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/가상 게임.*2027-03-10.*가정상 희망일까지/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/전부 충당 2027-03-10.*남는 금액 10,000원/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/2027-02-10.*70,000원.*40,000원.*80,000원.*30,000원/);
+    expect(within(dlg).getByText(/현재 확인 기준/)).toBeTruthy();
+    expect(within(dlg).getAllByText(/계획 조건부|가상 전망/).length).toBeGreaterThan(0);
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('선택 범위를 결과에 표시한다(전체 2개 중 2개)', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(within(dlg).getByText(/비교 범위.*2개/)).toBeTruthy();
+  });
+
+  it('위·아래 버튼으로 순서를 바꾸면 같은 확인 자료로 세 대안이 다시 계산되고 저장 우선순위는 바뀌지 않는다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(orderText(dlg)).toMatch(/가상 키보드.*가상 게임/);
+    const callsBefore = m.getAllTransactions.mock.calls.length;
+    fireEvent.click(within(dlg).getByRole('button', { name: '가상 게임 위로' }));
+    expect(orderText(dlg)).toMatch(/가상 게임.*가상 키보드/);
+    expect(sec(dlg, 'plan-now')).toMatch(/가상 게임.*충당/);
+    expect(sec(dlg, 'plan-now')).toMatch(/남는 구매 몫 10,000원/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/가상 게임.*2027-02-10/);
+    expect(sec(dlg, 'plan-collect')).toMatch(/가상 키보드.*2027-03-10/);
+    expect(m.getAllTransactions.mock.calls.length).toBe(callsBefore);
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('미래 기여 0원은 계산하고 빈칸은 보류한다(결과를 만들지 않음)', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { contrib: '0' });
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-collect')).toMatch(/기간 내 미충당/);
+    setTxt(dlg, /구매에 보탤 금액/, '');
+    expect(within(dlg).getByText(/구매에 보탤 금액을\(를\) 입력/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-collect')).toBeNull();
+    expect(within(dlg).queryByTestId('plan-next')).toBeNull();
+    expect(within(dlg).getByTestId('plan-now')).toBeTruthy(); // 현재 결과는 유지
+  });
+
+  it('현재 추가 유보를 비우면 모든 결과를 보류하고, 0을 넣으면 계산한다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { reserve: '' });
+    run(dlg);
+    expect(await within(dlg).findByText(/일상 소비로 남길 금액을 입력/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+    setTxt(dlg, /이번 기간 앞으로 일상 소비로 남길/, '0');
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 90,000원/);
+  });
+
+  it('유보가 기준액보다 크면 유보 부족을 알리고 전망은 보류한다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { reserve: '100000' });
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 0원/);
+    expect(within(dlg).getByText(/유보 부족 10,000원/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-next')).toBeNull();
+    expect(within(dlg).queryByTestId('plan-collect')).toBeNull();
+  });
+
+  it('기여 상한 초과와 입금 가정 미확인은 이유를 보여 주고 전망만 보류한다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { contrib: '40001' });
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(within(dlg).getByText(/보탤 금액은 예상 새 용돈 − 일상 유보/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-collect')).toBeNull();
+    setTxt(dlg, /구매에 보탤 금액/, '40000');
+    expect(within(dlg).queryByText(/보탤 금액은 예상 새 용돈 − 일상 유보/)).toBeNull();
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: /다음 10일 입금 가정/ }));
+    expect(within(dlg).getByText(/입금 가정.*확인해 주세요/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-collect')).toBeNull();
+  });
+
+  it('마지막 급여일을 02-10으로 바꾸면 B는 기간 내 미충당이며 날짜가 없다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { last: '2027-02-10' });
+    run(dlg);
+    await within(dlg).findByTestId('plan-collect');
+    expect(sec(dlg, 'plan-collect')).toMatch(/가상 게임.*기간 내 미충당/);
+    expect(sec(dlg, 'plan-collect')).not.toMatch(/전부 충당/);
+  });
+
+  it('선택이 2개 미만이면 결과 없이 안내한다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg, { selectBoth: false });
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 키보드' }));
+    run(dlg);
+    expect(await within(dlg).findByText(/2개 이상/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+  });
+
+  it('현재 확인 누락(분류·확인·실제 남은 용돈)은 이유를 보여 주고 결과를 내지 않는다', async () => {
+    const dlg = await openMulti();
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 키보드' }));
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: '가상 게임' }));
+    setTxt(dlg, /이번 기간 앞으로 일상 소비로 남길/, '20000');
+    run(dlg);
+    expect(await within(dlg).findByText(/계산 보류/)).toBeTruthy();
+    expect(within(dlg).getByText(/활성 지출 분류를 직접 골라야/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+  });
+
+  it('M6 현재 재원 검증이 보류(누락 지출)면 이유와 함께 결과가 없다', async () => {
+    m.getAllTransactions.mockResolvedValue([...BASE_TXS, tx(105, 7_000)]);
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    expect(await within(dlg).findByText(/예산 사용에 연결되지 않은 지출/)).toBeTruthy();
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+  });
+
+  it('보호자금·다른 분류 금액을 늘려도 용돈 계산 결과는 같다', async () => {
+    const other = alloc({ id: 99, category_id: 2, allocated: 5_000_000, carry_in: 0, protection_policy: 'protected', total_budget: 5_000_000 }, []);
+    m.getBudgetPeriods.mockResolvedValue([SOURCE, period({ allocations: [alloc(), other] })]);
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 70,000원/);
+  });
+
+  it('카드 납부·연결 환불로 이월이 이중 반영되지 않는다(환불 1만 → 기준 11만 → 구매 몫 9만)', async () => {
+    m.getBudgetPeriods.mockResolvedValue([SOURCE, period({}, REFUND_ALLOC)]);
+    m.getAllTransactions.mockResolvedValue([...BASE_TXS, REFUND]);
+    const dlg = await openMulti();
+    fillAll(dlg);
+    setTxt(dlg, /실제 남은 용돈/, '110000');
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 90,000원/);
+    expect(sec(dlg, 'plan-now')).toMatch(/가상 키보드.*충당/);
+    expect(sec(dlg, 'plan-now')).toMatch(/남는 구매 몫 10,000원/);
+  });
+
+  it('분류·확인·실제 남은 용돈을 바꾸면 이전 결과가 지워지고, 다시 확인하면 자료를 다시 읽는다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    setTxt(dlg, /실제 남은 용돈/, '95000');
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(sec(dlg, 'plan-now')).toMatch(/구매 몫 75,000원/);
+    fireEvent.click(within(dlg).getByRole('button', { name: '다시 확인' }));
+    await waitFor(() => expect(m.getAllTransactions).toHaveBeenCalledTimes(2));
+    expect(within(dlg).queryByTestId('plan-now')).toBeNull();
+  });
+
+  it('조회 실패 시 결과 없이 안내하고 다시 확인하면 새 자료로 계산한다. 쓰기 요청 없음', async () => {
+    m.getAllTransactions.mockRejectedValueOnce(new Error('SECRET-x'));
+    render(<PurchaseGoalsManager />);
+    await screen.findByText('가상 키보드');
+    fireEvent.click(screen.getByRole('button', { name: '여러 목표 비교' }));
+    const dlg = await screen.findByRole('dialog', { name: /여러 목표 비교/ });
+    expect(await within(dlg).findByText(/조회하지 못해/)).toBeTruthy();
+    expect(document.body.textContent).not.toContain('SECRET-x');
+    expect(within(dlg).queryByRole('button', { name: '비교하기' })).toBeNull();
+    fireEvent.click(within(dlg).getByRole('button', { name: '다시 확인' }));
+    await waitFor(() => expect((within(dlg).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('닫았다 다시 열면 이전 선택·결과가 남지 않는다', async () => {
+    const dlg = await openMulti();
+    fillAll(dlg);
+    run(dlg);
+    await within(dlg).findByTestId('plan-now');
+    fireEvent.click(within(dlg).getByRole('button', { name: /닫기|Close/i }));
+    await waitFor(() => expect(m.getAllTransactions).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '여러 목표 비교' }));
+    await waitFor(() => expect(m.getAllTransactions).toHaveBeenCalledTimes(2));
+    const dlg2 = (await screen.findAllByRole('dialog', { name: /여러 목표 비교/ })).pop() as HTMLElement;
+    await waitFor(() => expect((within(dlg2).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    expect(within(dlg2).queryByTestId('plan-now')).toBeNull();
+    expect((within(dlg2).getByRole('checkbox', { name: '가상 키보드' }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('기존 단일 비교와 StrictMode 조회는 그대로 동작한다', async () => {
+    render(<StrictMode><PurchaseGoalsManager /></StrictMode>);
+    const row = (await screen.findByText('가상 키보드')).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: '용돈으로 비교' }));
+    const dlg = await screen.findByRole('dialog', { name: /용돈으로 비교/ });
+    await waitFor(() => expect((within(dlg).getByRole('radio', { name: '용돈' }) as HTMLInputElement).disabled).toBe(false));
+    choose(dlg, { actual: '90000' });
+    fireEvent.click(compareBtn(dlg));
+    expect(await within(dlg).findByText(/비교 기준 90,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/희망일\(참고만\)/)).toBeTruthy();
   });
 });
