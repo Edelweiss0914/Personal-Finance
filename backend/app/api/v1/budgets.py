@@ -1,12 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from pydantic import BaseModel
 from app.schemas.budget import (
     BudgetPeriodCreate, BudgetPeriodRead, AllocationUpdate, BudgetAllocationRead,
-    RolloverRequest, RolloverResult,
+    RolloverRequest, RolloverResult, BudgetCorrectionEventRead, BudgetCorrectionOperationRead,
+    RecheckRequest, RecheckResult,
 )
 from app.services import budget_service
+from app.services import budget_correction_service
 
 router = APIRouter(prefix="/budget-periods", tags=["budgets"])
 
@@ -24,6 +27,41 @@ async def _guard(coro):
 @router.get("", response_model=list[BudgetPeriodRead])
 async def list_periods(db: AsyncSession = Depends(get_db)):
     return await budget_service.list_periods(db)
+
+
+# D027 correction history. Declared before "/{period_id}" so the fixed path wins.
+
+@router.get("/corrections", response_model=list[BudgetCorrectionEventRead])
+async def list_corrections(
+    request_key: str | None = None, transaction_id: int | None = None, period_id: int | None = None,
+    status: str | None = None, limit: int = 200, db: AsyncSession = Depends(get_db),
+):
+    """Newest first. status=held lists the unresolved '미반영 차액' (transaction saved, budget effect held)."""
+    if status not in (None, "held", "applied", "no_carry_effect"):
+        raise HTTPException(status_code=422, detail="status는 held, applied, no_carry_effect 중 하나여야 합니다.")
+    return await budget_correction_service.list_events(db, request_key, transaction_id, period_id, status, limit)
+
+
+@router.get("/corrections/operations/{request_key}", response_model=BudgetCorrectionOperationRead)
+async def get_correction_operation(request_key: str, db: AsyncSession = Depends(get_db)):
+    """The saved receipt for a request key (also for a delete, whose HTTP response has no body)."""
+    op = await budget_correction_service.get_operation(db, request_key)
+    if op is None:
+        raise HTTPException(status_code=404, detail="이 요청 키로 저장된 작업이 없습니다.")
+    return op
+
+
+@router.post("/corrections/recheck", response_model=RecheckResult)
+async def recheck_corrections(data: RecheckRequest, db: AsyncSession = Depends(get_db)):
+    """'미반영 차액 다시 확인': re-evaluate held corrections now and reflect once in the current period
+    when possible. Never creates periods/allocations, never reaches into past periods. Repeating is safe."""
+    try:
+        result = await budget_correction_service.recheck(db, data.event_ids)
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+    return result
 
 
 @router.post("", response_model=BudgetPeriodRead, status_code=201)
@@ -101,11 +139,20 @@ async def record_usage(
     allocation_id: int,
     transaction_id: int,
     amount: int,
+    request_key: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await budget_service.record_usage(db, allocation_id, transaction_id, amount, period_id=period_id)
+        mv = await budget_service.record_usage(
+            db, allocation_id, transaction_id, amount, period_id=period_id, request_key=request_key or None)
     except budget_service.UsageNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
     except budget_service.UsageConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except budget_service.BudgetConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {
+        "id": mv.id, "allocation_id": mv.allocation_id, "transaction_id": mv.transaction_id,
+        "kind": mv.kind.value, "amount": mv.amount, "note": mv.note,
+        "budget_correction": jsonable_encoder(getattr(mv, "budget_correction", None)),
+    }

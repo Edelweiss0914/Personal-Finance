@@ -25,18 +25,88 @@ class BudgetMovementRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class BudgetCloseSnapshotRead(BaseModel):
+    """Facts fixed when the allocation's period was closed (source='close'), or the verified state
+    recorded just before the first correction of an older closed period (source='baseline')."""
+    source: str
+    allocated: int
+    carry_in: int
+    correction_total: int
+    usage: int
+    balance: int
+    protection_policy: str
+    carry_out: int
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+
 class BudgetAllocationRead(BaseModel):
     id: int
     category_id: int
     allocated: int
-    carry_in: int
+    carry_in: int                       # original received carry-over (never rewritten)
     protection_policy: ProtectionPolicy
+    # total_budget = allocated + carry_in + correction_total (effective budget); with no corrections it
+    # equals the old allocated + carry_in. remaining = max(balance, 0); overrun = max(-balance, 0).
     total_budget: int
     recognized_expense: int
     remaining: int
     overrun: int
     movements: list[BudgetMovementRead]
+    correction_total: int = 0           # reflected D027 corrections (signed)
+    effective_carry_in: int = 0         # carry_in + correction_total
+    balance: int = 0                    # signed A + C + J - U
+    close_snapshot: BudgetCloseSnapshotRead | None = None   # only for a closed period's allocation
+    held_correction_count: int = 0      # unresolved corrections originating from this allocation
     model_config = {"from_attributes": True}
+
+
+class BudgetCorrectionEventRead(BaseModel):
+    id: int
+    operation_id: int
+    operation: str                      # create | update | delete | usage
+    request_key: str | None = None
+    transaction_id: int | None = None
+    period_id: int                      # closed period whose usage changed
+    allocation_id: int
+    category_id: int
+    usage_before: int
+    usage_after: int
+    delta_usage: int                    # usage_after - usage_before
+    status: str                         # applied | no_carry_effect | held
+    hold_reason: str | None = None      # machine code when held
+    message: str | None = None          # user-facing reason (held) or summary
+    balance_at_close: int | None = None
+    carry_out_at_close: int | None = None
+    corrected_balance: int | None = None
+    corrected_carry_out: int | None = None
+    target_period_id: int | None = None
+    target_allocation_id: int | None = None
+    applied_amount: int = 0             # signed amount added to the open period by this event
+    resolved_at: datetime | None = None
+    resolved_by_event_id: int | None = None
+    created_at: datetime
+
+
+class BudgetCorrectionOperationRead(BaseModel):
+    operation_id: int
+    operation: str
+    request_key: str | None = None
+    transaction_id: int | None = None
+    replayed: bool = False
+    created_at: datetime
+    events: list[BudgetCorrectionEventRead] = []
+
+
+class RecheckRequest(BaseModel):
+    event_ids: list[int] | None = None  # None = every unresolved held event
+
+
+class RecheckResult(BaseModel):
+    checked: int
+    applied: int
+    still_held: int
+    events: list[BudgetCorrectionEventRead] = []
 
 
 class BudgetPeriodRead(BaseModel):

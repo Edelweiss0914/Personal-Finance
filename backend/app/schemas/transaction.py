@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from pydantic import BaseModel, Field, StrictInt, model_validator
 from app.models.transaction import TransactionKind, TransactionStatus
+from app.schemas.budget import BudgetCorrectionOperationRead
 
 
 class LedgerEntryRead(BaseModel):
@@ -24,6 +25,10 @@ class TransactionCreate(BaseModel):
     from_account_id: int | None = None     # internal_transfer / card_payment (cash side)
     to_account_id: int | None = None       # internal_transfer
     card_account_id: int | None = None     # card_payment (liability side)
+    # Optional idempotency key: resend the SAME key and body after a lost response to get the original
+    # result (HTTP 200, replayed=true). The same key with a different body is rejected (409). Without
+    # a key two identical requests are two separate transactions.
+    request_key: str | None = Field(default=None, min_length=1, max_length=100)
 
     @model_validator(mode="after")
     def check_accounts(self):
@@ -41,6 +46,10 @@ class TransactionUpdate(BaseModel):
     merchant: str | None = None
     memo: str | None = None
     category_id: int | None = None
+    request_key: str | None = Field(default=None, min_length=1, max_length=100)
+    # The category the screen last showed; when sent and different from the stored one the edit is
+    # rejected (409) so an out-of-date screen cannot silently move the transaction again.
+    expected_category_id: int | None = None
 
 
 class TransactionRead(BaseModel):
@@ -67,6 +76,9 @@ class TransactionRead(BaseModel):
     # 환불 저장 응답에서만 채워진다: True = 환불일 기간의 예산에 음수 사용으로 반영, False = 예산에는 미반영(사유는 budget_note)
     budget_applied: bool | None = None
     budget_note: str | None = None
+    # POST/PATCH responses only: what a change to a closed budget period did (applied / no carry effect /
+    # held) and the request-key receipt. null when nothing closed was affected and no key was sent.
+    budget_correction: BudgetCorrectionOperationRead | None = None
 
     model_config = {"from_attributes": True}
 

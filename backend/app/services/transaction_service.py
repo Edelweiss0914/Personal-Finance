@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from app.models.transaction import Transaction, LedgerEntry, TransactionKind, TransactionStatus
 from app.models.ingestion import IngestionEvent
@@ -9,6 +10,16 @@ from app.models.card import CardStatement, CardStatementItem, StatementStatus
 from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, BudgetMovementKind, BudgetPeriodStatus
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
 from app.services.budget_service import BudgetConflict, _compute_status
+from app.services import budget_correction_service as corr
+
+
+async def _replayed_tx(db: AsyncSession, op) -> Transaction:
+    """The original result of an already processed request key (nothing is applied again)."""
+    tx = await _load_tx(db, op.transaction_id) if op.transaction_id is not None else None
+    if tx is None:
+        raise BudgetConflict("이 요청 키로 저장한 거래가 이미 삭제되었거나 없어 같은 결과를 돌려줄 수 없습니다. 목록을 새로 확인하세요.")
+    tx.budget_correction = await corr.op_dict(db, op, replayed=True)
+    return tx
 
 
 async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
@@ -249,7 +260,40 @@ def _now() -> datetime:
 
 async def create_transaction(db: AsyncSession, data: TransactionCreate, commit: bool = True) -> Transaction:
     """commit=False: flush only, so the caller can save other rows (e.g. an ingestion
-    event link) in the same unit and commit/rollback once."""
+    event link) in the same unit and commit/rollback once.
+
+    D027: a new expense dated inside an already closed budget period is a correction of that
+    closed period (original close untouched; effect reflected once in the current period or
+    explicitly held). It is recorded in the same unit as the transaction and ledger rows."""
+    key = data.request_key
+    fp = corr.fingerprint(op="create", **data.model_dump(mode="json", exclude={"request_key"})) if key else ""
+    replay = await corr.find_replay(db, key, "create", fp)
+    if replay is not None:
+        return await _replayed_tx(db, replay)
+    try:
+        tx, result = await _create_transaction_rows(db, data, key, fp)
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+    except IntegrityError:
+        if not commit:
+            raise
+        await db.rollback()
+        replay = await corr.find_replay(db, key, "create", fp) if key else None
+        if replay is None:
+            raise
+        return await _replayed_tx(db, replay)       # a concurrent twin with the same key won
+    except BaseException:
+        if commit:
+            await db.rollback()
+        raise
+    tx = await _load_tx(db, tx.id)
+    tx.budget_correction = result
+    return tx
+
+
+async def _create_transaction_rows(db: AsyncSession, data: TransactionCreate, key: str | None, fp: str):
     tx = Transaction(
         kind=data.kind,
         amount=data.amount,
@@ -287,11 +331,8 @@ async def create_transaction(db: AsyncSession, data: TransactionCreate, commit: 
         db.add(e)
 
     await _link_budget_movement(db, tx)
-    if commit:
-        await db.commit()
-    else:
-        await db.flush()
-    return await _load_tx(db, tx.id)
+    result = await corr.finish(db, {}, "create", tx.id, key, fp)
+    return tx, result
 
 
 async def find_matching_transfers(
@@ -366,13 +407,44 @@ async def _assert_not_refund_linked(db: AsyncSession, tx: Transaction) -> None:
 
 
 async def update_transaction(db: AsyncSession, tx: Transaction, data: TransactionUpdate) -> Transaction:
+    """Edit merchant/memo/category. D027: when the usage of a closed budget period changes, the
+    closed original stays untouched and the effect is reflected once or explicitly held, in the
+    same commit. A resent request key returns the first result without applying anything again."""
+    key = data.request_key
+    fields = data.model_dump(exclude_none=True, exclude={"request_key", "expected_category_id"})
+    expected_given = "expected_category_id" in data.model_fields_set
+    fp = corr.fingerprint(
+        op="update", tx=tx.id, fields=fields, expected=data.expected_category_id if expected_given else "-"
+    ) if key else ""
+    replay = await corr.find_replay(db, key, "update", fp)
+    if replay is not None:
+        return await _replayed_tx(db, replay)
     await _assert_not_refund_linked(db, tx)
-    for field, value in data.model_dump(exclude_none=True).items():
-        setattr(tx, field, value)
-    await _unlink_budget_movement(db, tx.id)
-    await _link_budget_movement(db, tx)
-    await db.commit()
-    return await _load_tx(db, tx.id)
+    if expected_given and data.expected_category_id != tx.category_id:
+        raise BudgetConflict(
+            "화면에서 확인한 분류가 현재 저장된 분류와 달라 변경하지 않았습니다. 목록을 새로 확인한 뒤 다시 시도하세요."
+        )
+    tx_id = tx.id
+    try:
+        before = await corr.capture(db, tx_id)
+        for field, value in fields.items():
+            setattr(tx, field, value)
+        await _unlink_budget_movement(db, tx_id)
+        await _link_budget_movement(db, tx)
+        result = await corr.finish(db, before, "update", tx_id, key, fp)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        replay = await corr.find_replay(db, key, "update", fp) if key else None
+        if replay is None:
+            raise
+        return await _replayed_tx(db, replay)
+    except BaseException:
+        await db.rollback()
+        raise
+    tx = await _load_tx(db, tx_id)
+    tx.budget_correction = result
+    return tx
 
 
 def _sign(n: int) -> int:
@@ -597,7 +669,13 @@ async def _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining) -> 
     return row
 
 
-async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
+async def delete_transaction(db: AsyncSession, tx_id: int, request_key: str | None = None) -> None:
+    """Delete a transaction and its budget usage. D027: when that usage belonged to a closed budget
+    period, the effect is reflected once or explicitly held in the same commit; the result of a
+    delete is read from the correction history (GET /budget-periods/corrections)."""
+    fp = corr.fingerprint(op="delete", tx=tx_id) if request_key else ""
+    if await corr.find_replay(db, request_key, "delete", fp) is not None:
+        return                                  # already processed: nothing is applied again
     tx = await _load_tx(db, tx_id)
     if not tx:
         return
@@ -614,14 +692,20 @@ async def delete_transaction(db: AsyncSession, tx_id: int) -> None:
     )).first()
     if plan_linked is not None:
         raise RefundError(409, "납부 예정에 연결된 거래는 삭제할 수 없습니다. 구독 탭의 납부 예정에서 연결을 먼저 해제하세요.")
-    await _unlink_budget_movement(db, tx_id)
-    # Clear FK reference in ingestion_events before deleting
-    await db.execute(
-        update(IngestionEvent)
-        .where(IngestionEvent.created_transaction_id == tx_id)
-        .values(created_transaction_id=None)
-    )
-    for entry in tx.ledger_entries:
-        await db.delete(entry)
-    await db.delete(tx)
-    await db.commit()
+    try:
+        before = await corr.capture(db, tx_id)
+        await _unlink_budget_movement(db, tx_id)
+        await corr.finish(db, before, "delete", tx_id, request_key, fp)
+        # Clear FK reference in ingestion_events before deleting
+        await db.execute(
+            update(IngestionEvent)
+            .where(IngestionEvent.created_transaction_id == tx_id)
+            .values(created_transaction_id=None)
+        )
+        for entry in tx.ledger_entries:
+            await db.delete(entry)
+        await db.delete(tx)
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise

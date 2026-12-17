@@ -8,6 +8,7 @@ from app.models.budget import (
     BudgetPeriodStatus, BudgetMovementKind, ProtectionPolicy,
 )
 from app.schemas.budget import BudgetPeriodCreate, AllocationUpdate, RolloverRequest
+from app.services import budget_correction_service as corr
 
 
 def _now() -> datetime:
@@ -139,6 +140,7 @@ async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
         # Already closed — idempotent, return as-is
         return period
 
+    carried: dict[int, int] = {}
     for alloc in period.allocations:
         if alloc.protection_policy == ProtectionPolicy.carryover:
             remaining = alloc.remaining
@@ -151,6 +153,7 @@ async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
                 await db.delete(m)
 
             if remaining > 0:
+                carried[alloc.id] = remaining
                 db.add(BudgetMovement(
                     allocation_id=alloc.id,
                     kind=BudgetMovementKind.carry_out,
@@ -158,6 +161,8 @@ async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
                     note="carried to next period",
                 ))
 
+    # D027: fix A/C/J/U/S/policy/carry-out of every allocation as the close-time snapshot
+    await corr.record_close_snapshots(db, list(period.allocations), carried)
     period.status = BudgetPeriodStatus.closed
     await db.commit()
     return await _load_period(db, period_id)
@@ -177,14 +182,34 @@ async def record_usage(
     transaction_id: int,
     amount: int,
     period_id: int | None = None,
+    request_key: str | None = None,
 ) -> BudgetMovement:
     """Link a normal expense to a budget allocation as usage.
 
     Validates period, allocation, category, source transaction and amount.
     Re-sending an identical request returns the existing movement; any other
-    existing usage for the same transaction is a conflict.
+    existing usage for the same transaction is a conflict. When the allocation's
+    period is already closed the change is handled as a D027 correction (the
+    closed original stays untouched; the effect is reflected once or explicitly
+    held) in the same commit, and the result is attached as `budget_correction`.
+    The ledger is never written.
     """
     from app.models.transaction import Transaction, TransactionKind, TransactionStatus
+
+    fp = corr.fingerprint(op="usage", allocation=allocation_id, tx=transaction_id, amount=amount, period=period_id)
+    replay = await corr.find_replay(db, request_key, "usage", fp)
+    if replay is not None:
+        mv = (await db.execute(
+            select(BudgetMovement).where(
+                BudgetMovement.transaction_id == transaction_id,
+                BudgetMovement.allocation_id == allocation_id,
+                BudgetMovement.kind == BudgetMovementKind.usage,
+            )
+        )).scalars().first()
+        if mv is None:
+            raise UsageConflict("이 요청 키로 저장한 사용 연결이 이후 바뀌어 같은 결과를 돌려줄 수 없습니다. 목록을 새로 확인하세요.")
+        mv.budget_correction = await corr.op_dict(db, replay, replayed=True)
+        return mv
 
     alloc = (await db.execute(
         select(BudgetAllocation).where(BudgetAllocation.id == allocation_id)
@@ -217,20 +242,31 @@ async def record_usage(
             BudgetMovement.kind == BudgetMovementKind.usage,
         )
     )).scalars().all()
-    if existing:
-        if len(existing) == 1 and existing[0].allocation_id == allocation_id and existing[0].amount == amount:
-            return existing[0]
-        raise UsageConflict("Transaction is already linked to a budget usage")
+    try:
+        if existing:
+            if len(existing) == 1 and existing[0].allocation_id == allocation_id and existing[0].amount == amount:
+                if request_key:       # remember the key so a later resend gets the same answer
+                    existing[0].budget_correction = await corr.finish(db, {}, "usage", transaction_id, request_key, fp)
+                    await db.commit()
+                return existing[0]
+            raise UsageConflict("Transaction is already linked to a budget usage")
 
-    movement = BudgetMovement(
-        allocation_id=allocation_id,
-        transaction_id=transaction_id,
-        kind=BudgetMovementKind.usage,
-        amount=amount,
-    )
-    db.add(movement)
-    await db.commit()
+        before = await corr.capture(db, transaction_id)
+        movement = BudgetMovement(
+            allocation_id=allocation_id,
+            transaction_id=transaction_id,
+            kind=BudgetMovementKind.usage,
+            amount=amount,
+        )
+        db.add(movement)
+        await db.flush()
+        result = await corr.finish(db, before, "usage", transaction_id, request_key, fp)
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
     await db.refresh(movement)
+    movement.budget_correction = result
     return movement
 
 
@@ -281,6 +317,9 @@ async def delete_period(db: AsyncSession, period_id: int) -> None:
     )
     period = result.scalar_one_or_none()
     if period:
+        alloc_ids = [a.id for a in period.allocations]
+        await corr.forbid_if_history(db, alloc_ids, "삭제")
+        await corr.delete_snapshots(db, alloc_ids)
         for alloc in period.allocations:
             for m in alloc.movements:
                 await db.delete(m)
@@ -299,6 +338,8 @@ async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
     if alloc is None:
         raise BudgetNotFound("예산 배정을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.")
     await _forbid_if_linked(db, alloc.period_id, "배정 삭제")
+    await corr.forbid_if_history(db, [alloc.id], "배정 삭제")
+    await corr.delete_snapshots(db, [alloc.id])
     for m in alloc.movements:
         await db.delete(m)
     await db.delete(alloc)
@@ -398,6 +439,7 @@ async def _annotate(db: AsyncSession, periods: list[BudgetPeriod]) -> None:
     """Attach read-only link/eligibility info (transient attributes, never persisted)."""
     if not periods:
         return
+    await corr.annotate_allocations(db, periods)
     others = list((await db.execute(select(BudgetPeriod))).scalars().all())
     next_by_source = {o.rollover_source_id: o.id for o in others if o.rollover_source_id is not None}
     today = date.today()
@@ -497,6 +539,8 @@ async def rollover_period(
                     allocation_id=alloc.id, kind=BudgetMovementKind.carry_out,
                     amount=carry[alloc.category_id], note="carried to next period",
                 ))
+        await corr.record_close_snapshots(
+            db, list(source.allocations), {a.id: carry.get(a.category_id, 0) for a in source.allocations})
         source.status = BudgetPeriodStatus.closed
         await db.commit()
         next_id = nxt.id
