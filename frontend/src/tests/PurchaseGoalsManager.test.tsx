@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { StrictMode } from 'react';
 import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-library/react';
 
 vi.mock('../api', () => ({
@@ -371,6 +372,14 @@ describe('PurchaseGoalsManager 용돈 비교 화면', () => {
     expect(m.getBudgetPeriods).not.toHaveBeenCalled();
   });
 
+  it('StrictMode에서도 목표를 한 번 정상 조회해 보여 주고 오류 안내는 없다', async () => {
+    render(<StrictMode><PurchaseGoalsManager /></StrictMode>);
+    expect(await screen.findByText('가상 키보드')).toBeTruthy();
+    expect(screen.queryByText(/불러오지 못/)).toBeNull();
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+  });
+
   it('기존 목표 편집(상태 변경)은 목표 수정 요청만 보낸다', async () => {
     m.updatePurchaseGoal.mockResolvedValue({ ...GOALS[1], status: 'planned' });
     render(<PurchaseGoalsManager />);
@@ -383,5 +392,141 @@ describe('PurchaseGoalsManager 용돈 비교 화면', () => {
     expect(m.updatePurchaseGoal.mock.calls[0][1]).toMatchObject({ name: '가상 마우스', price: 100_000, status: 'wishlist' });
     expect(m.createPurchaseGoal).not.toHaveBeenCalled();
     expect(m.getAllTransactions).not.toHaveBeenCalled();
+  });
+});
+
+// 목표 조회·저장 실패 안내. 오류 문구에는 서버 원문(SECRET)이 보이면 안 된다.
+describe('PurchaseGoalsManager 조회·저장 실패 안내', () => {
+  const SECRET = 'SECRET-raw-server-error-detail';
+  const NO_RAW = () => expect(document.body.textContent).not.toContain(SECRET);
+  // jsdom에서는 antd 닫힘 애니메이션이 끝나지 않아 DOM에 남으므로 '닫히는 중' 클래스로 닫힘을 판단한다.
+  const modalClosed = () => {
+    const d = screen.queryByRole('dialog');
+    expect(d === null || d.className.includes('ant-zoom-leave')).toBe(true);
+  };
+
+  async function fillCreate(name = '가상 의자', price = '55000') {
+    fireEvent.click(await screen.findByRole('button', { name: /목표 추가/ }));
+    const dlg = await screen.findByRole('dialog');
+    fireEvent.change(within(dlg).getByLabelText('항목명'), { target: { value: name } });
+    fireEvent.change(within(dlg).getByLabelText(/예상 가격/), { target: { value: price } });
+    return dlg;
+  }
+
+  it('처음 조회가 실패하면 빈 목록처럼 보이지 않고, 다시 불러오기는 조회만 다시 한다', async () => {
+    m.getPurchaseGoals.mockRejectedValueOnce(new Error(SECRET));
+    render(<PurchaseGoalsManager />);
+    expect(await screen.findByText(/구매 목표를 불러오지 못했습니다/)).toBeTruthy();
+    expect(screen.queryByText(/No data|데이터 없음|등록된 목표가 없/)).toBeNull();
+    NO_RAW();
+    fireEvent.click(screen.getByRole('button', { name: '다시 불러오기' }));
+    expect(await screen.findByText('가상 키보드')).toBeTruthy();
+    expect(screen.queryByText(/불러오지 못/)).toBeNull();
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(2);
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('정상적으로 조회된 빈 목록은 실패가 아니라 빈 목록으로 보인다', async () => {
+    m.getPurchaseGoals.mockResolvedValue([]);
+    render(<PurchaseGoalsManager />);
+    await waitFor(() => expect(m.getPurchaseGoals).toHaveBeenCalledTimes(1));
+    await screen.findByRole('button', { name: /목표 추가/ });
+    expect((await screen.findAllByText(/No data|데이터 없음/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/불러오지 못/)).toBeNull();
+  });
+
+  it('등록 저장이 실패하면 입력을 유지하고 안전한 안내만 보이며 목록·부모 알림은 건드리지 않는다', async () => {
+    m.createPurchaseGoal.mockRejectedValueOnce(new Error(SECRET));
+    const onChanged = vi.fn();
+    render(<PurchaseGoalsManager onChanged={onChanged} />);
+    const dlg = await fillCreate();
+    fireEvent.click(within(dlg).getByRole('button', { name: '추가' }));
+    expect(await within(dlg).findByText(/저장하지 못했습니다/)).toBeTruthy();
+    NO_RAW();
+    expect((within(dlg).getByLabelText('항목명') as HTMLInputElement).value).toBe('가상 의자');
+    expect((within(dlg).getByLabelText(/예상 가격/) as HTMLInputElement).value).toBe('55000');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(1);
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
+    // 사용자가 직접 다시 누르면 같은 입력으로 다시 저장을 시도한다.
+    m.createPurchaseGoal.mockResolvedValueOnce({ ...GOALS[0], id: 9 });
+    fireEvent.click(within(dlg).getByRole('button', { name: '추가' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(2);
+  });
+
+  it('편집 저장이 실패하면 입력을 유지하고 안내하며 원문은 숨긴다', async () => {
+    m.updatePurchaseGoal.mockRejectedValueOnce(new Error(SECRET));
+    const onChanged = vi.fn();
+    render(<PurchaseGoalsManager onChanged={onChanged} />);
+    const row = (await screen.findByText('가상 마우스')).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: '편집' }));
+    const dlg = await screen.findByRole('dialog');
+    fireEvent.change(within(dlg).getByLabelText('항목명'), { target: { value: '수정한 이름' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    expect(await within(dlg).findByText(/저장하지 못했습니다/)).toBeTruthy();
+    NO_RAW();
+    expect((within(dlg).getByLabelText('항목명') as HTMLInputElement).value).toBe('수정한 이름');
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(m.updatePurchaseGoal).toHaveBeenCalledTimes(1);
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(1);
+  });
+
+  it('저장은 성공했는데 목록 갱신이 실패하면 저장 완료를 알리고, 다시 불러오기는 조회만 한다', async () => {
+    m.createPurchaseGoal.mockResolvedValue({ ...GOALS[0], id: 9 });
+    const onChanged = vi.fn();
+    render(<PurchaseGoalsManager onChanged={onChanged} />);
+    const dlg0 = await fillCreate();
+    m.getPurchaseGoals.mockRejectedValueOnce(new Error(SECRET));
+    fireEvent.click(within(dlg0).getByRole('button', { name: '추가' }));
+    expect(await screen.findByText(/저장은 완료됐지만 목록을 새로 불러오지 못했습니다/)).toBeTruthy();
+    NO_RAW();
+    expect(screen.queryByText(/저장하지 못했습니다/)).toBeNull();
+    await waitFor(modalClosed);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '다시 불러오기' }));
+    await waitFor(() => expect(screen.queryByText(/저장은 완료됐지만/)).toBeNull());
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(3);
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['동기 예외', () => { throw new Error(SECRET); }],
+    ['비동기 거부', () => Promise.reject(new Error(SECRET))],
+  ])('부모 알림이 %s로 실패해도 저장 실패로 보이지 않고 쓰기는 한 번만 보낸다', async (_n, impl) => {
+    m.createPurchaseGoal.mockResolvedValue({ ...GOALS[0], id: 9 });
+    const onChanged = vi.fn(impl as () => void);
+    render(<PurchaseGoalsManager onChanged={onChanged} />);
+    const dlg = await fillCreate();
+    fireEvent.click(within(dlg).getByRole('button', { name: '추가' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    await waitFor(modalClosed);
+    expect(screen.queryByText(/저장하지 못했습니다/)).toBeNull();
+    expect(await screen.findByText(/저장은 완료/)).toBeTruthy();
+    NO_RAW();
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
+    expect(m.updatePurchaseGoal).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('저장이 진행되는 동안에는 취소·닫기로 모달을 닫을 수 없다', async () => {
+    let release: (v: unknown) => void = () => {};
+    m.createPurchaseGoal.mockReturnValue(new Promise(r => { release = r; }));
+    render(<PurchaseGoalsManager />);
+    const dlg = await fillCreate();
+    fireEvent.click(within(dlg).getByRole('button', { name: '추가' }));
+    await waitFor(() => expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1));
+    expect((within(dlg).getByRole('button', { name: '취소' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(dlg).queryByRole('button', { name: /close|닫기/i })).toBeNull();
+    fireEvent.click(within(dlg).getByRole('button', { name: '취소' }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    release({ ...GOALS[0], id: 9 });
+    await waitFor(modalClosed);
+    expect(m.createPurchaseGoal).toHaveBeenCalledTimes(1);
   });
 });

@@ -36,6 +36,13 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
   const [editTarget, setEditTarget] = useState<ApiPurchaseGoal | null>(null);
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [loadError, setLoadError] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [savedPending, setSavedPending] = useState(false); // 저장은 끝났으나 목록 갱신 전
+  const [saveError, setSaveError] = useState(false);
+  const [notifyFailed, setNotifyFailed] = useState(false);
+  const loadSeq = useRef(0);
 
   // 용돈 비교: 조회 전용. 입력값은 화면에서만 쓰고 저장하지 않는다.
   const [cmpGoal, setCmpGoal] = useState<ApiPurchaseGoal | null>(null);
@@ -48,9 +55,20 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
   const [cmpResult, setCmpResult] = useState<AllowanceResult | null>(null);
   const cmpSeq = useRef(0);
 
+  // 조회 전용. 실패해도 쓰기는 다시 보내지 않고, 오래된 응답은 버린다.
   async function load() {
-    setLoading(true);
-    try { setGoals(await getPurchaseGoals()); } finally { setLoading(false); }
+    const seq = ++loadSeq.current;
+    setLoading(true); setLoadError(false);
+    try {
+      const rows = await getPurchaseGoals();
+      if (seq !== loadSeq.current) return;
+      setGoals(rows); setLoaded(true); setSavedPending(false);
+    } catch {
+      if (seq !== loadSeq.current) return;
+      setLoadError(true);
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
+    }
   }
 
   useEffect(() => { load(); }, []);
@@ -87,7 +105,7 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
     }));
   }
 
-  function openCreate() { setEditTarget(null); form.resetFields(); setModalOpen(true); }
+  function openCreate() { setEditTarget(null); form.resetFields(); setSaveError(false); setModalOpen(true); }
   function openEdit(g: ApiPurchaseGoal) {
     setEditTarget(g);
     form.setFieldsValue({
@@ -98,35 +116,51 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
       note: g.note ?? '',
       status: g.status,
     });
+    setSaveError(false);
     setModalOpen(true);
   }
 
+  function closeEditModal() { if (!submittingRef.current) setModalOpen(false); }
+
   async function handleSubmit(values: Record<string, unknown>) {
-    setSubmitting(true);
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true); setSaveError(false); setNotifyFailed(false);
     try {
-      if (editTarget) {
-        await updatePurchaseGoal(editTarget.id, {
-          name: values.name as string,
-          price: values.price as number,
-          priority: values.priority as number,
-          target_date: (values.target_date as string) || undefined,
-          note: (values.note as string) || undefined,
-          status: values.status as string,
-        });
-      } else {
-        await createPurchaseGoal({
-          name: values.name as string,
-          price: values.price as number,
-          priority: (values.priority as number) ?? 0,
-          target_date: (values.target_date as string) || undefined,
-          note: (values.note as string) || undefined,
-        });
+      try {
+        if (editTarget) {
+          await updatePurchaseGoal(editTarget.id, {
+            name: values.name as string,
+            price: values.price as number,
+            priority: values.priority as number,
+            target_date: (values.target_date as string) || undefined,
+            note: (values.note as string) || undefined,
+            status: values.status as string,
+          });
+        } else {
+          await createPurchaseGoal({
+            name: values.name as string,
+            price: values.price as number,
+            priority: (values.priority as number) ?? 0,
+            target_date: (values.target_date as string) || undefined,
+            note: (values.note as string) || undefined,
+          });
+        }
+      } catch {
+        // 쓰기 실패: 입력과 모달을 유지하고 원문 없이 안내한다. 부모 알림·목록 조회는 하지 않는다.
+        setSaveError(true);
+        return;
       }
+      // 여기부터 저장은 성공. 이후 실패는 쓰기 실패가 아니며 쓰기를 다시 보내지 않는다.
+      setSavedPending(true);
       setModalOpen(false);
       form.resetFields();
       await load();
-      onChanged?.();
-    } finally { setSubmitting(false); }
+      try { await onChanged?.(); } catch { setNotifyFailed(true); }
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   }
 
   const columns = [
@@ -153,17 +187,49 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={openCreate}>목표 추가</Button>
       </div>
-      <Table size="small" loading={loading} dataSource={goals.map(g => ({ ...g, key: g.id }))} columns={columns} pagination={false} />
+      {savedPending && loadError && (
+        <Alert
+          style={{ marginBottom: 12 }} type="warning" showIcon
+          message="저장은 완료됐지만 목록을 새로 불러오지 못했습니다. 아래 목록은 이전 상태일 수 있습니다."
+          action={<Button size="small" onClick={() => void load()}>다시 불러오기</Button>}
+        />
+      )}
+      {!savedPending && loadError && (
+        <Alert
+          style={{ marginBottom: 12 }} type="error" showIcon
+          message={loaded ? '구매 목표를 새로 불러오지 못했습니다. 아래 목록은 이전 상태일 수 있습니다.' : '구매 목표를 불러오지 못했습니다. 목록이 비어 있는 것이 아닙니다.'}
+          action={<Button size="small" onClick={() => void load()}>다시 불러오기</Button>}
+        />
+      )}
+      {notifyFailed && (
+        <Alert
+          style={{ marginBottom: 12 }} type="warning" showIcon
+          message="저장은 완료됐지만 다른 화면에 변경을 알리지 못했습니다. 화면을 새로 고치면 반영됩니다."
+        />
+      )}
+      {(loaded || !loadError) && (
+        <Table size="small" loading={loading} dataSource={goals.map(g => ({ ...g, key: g.id }))} columns={columns} pagination={false} />
+      )}
 
       <Modal
         open={modalOpen}
         title={editTarget ? '구매 목표 편집' : '구매 목표 추가'}
-        onCancel={() => setModalOpen(false)}
+        onCancel={closeEditModal}
         onOk={() => form.submit()}
         okText={editTarget ? '저장' : '추가'}
         cancelText="취소"
         confirmLoading={submitting}
+        cancelButtonProps={{ disabled: submitting }}
+        closable={!submitting}
+        mask={{ closable: false }}
+        keyboard={!submitting}
       >
+        {saveError && (
+          <Alert
+            style={{ marginBottom: 12 }} type="error" showIcon
+            message="저장하지 못했습니다. 입력한 내용은 그대로 두었으니 확인 후 다시 시도해 주세요."
+          />
+        )}
         <Form form={form} layout="vertical" onFinish={handleSubmit}>
           <Form.Item name="name" label="항목명" rules={[{ required: true }]}>
             <Input placeholder="MX Master 4" />
