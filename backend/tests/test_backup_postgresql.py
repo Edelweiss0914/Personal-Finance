@@ -722,3 +722,106 @@ async def test_rollback_failure_does_not_mask_export_or_preview_results(dbs, cli
         r = await client.get(f"{BASE}/backups/download", headers=H("src"))
         assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch"
         assert "SECRET" not in r.text
+
+
+# ── 후속 보완: 거래 0건 + 삭제된 거래 번호 이력 / 검증 실패 + 정리 실패 안내 ─────────────────────
+
+def _history_only_rows(where: str) -> dict[str, list[tuple]]:
+    """거래 행은 0건이고, 외래키 없는 정정 이력만 삭제된 거래 번호 77 을 가리키는 합성 자료."""
+    rows = sample_rows()
+    for t in ("transactions", "ledger_entries", "card_statement_items", "budget_movements", "ingestion_events"):
+        rows[t] = []
+    rows["subscriptions"] = [r[:7] + (None,) + r[8:] for r in rows["subscriptions"]]            # 거래 참조 열 비움
+    rows["purchase_goals"] = [r[:7] + (None,) + r[8:] for r in rows["purchase_goals"]]
+    rows["payment_plans"] = [r[:5] + (None,) + r[6:] for r in rows["payment_plans"]]
+    rows["obligations"] = [r[:6] + (None,) + r[7:] for r in rows["obligations"]]
+    op = rows["budget_correction_operations"][0]
+    if where == "events":
+        rows["budget_correction_operations"] = [op[:3] + (None,) + op[4:]]       # 연산 쪽은 번호 없음, 이벤트만 77
+    elif where == "operations":
+        rows["budget_correction_events"] = []
+        rows["budget_correction_entries"] = []
+    return rows
+
+
+@pytest.mark.parametrize("where", ["operations", "events", "both"])
+async def test_empty_transactions_with_deleted_id_history_never_reuses_old_number(dbs, client, where):
+    await seed(dbs.engines["src"], _history_only_rows(where))
+    z = await download(client)
+    tok = (await preview(client, z)).json()["confirm_token"]
+    r = await restore(client, z, tok)
+    assert r.status_code == 200, r.text
+    async with dbs.engines["tgt"].begin() as c:
+        ids = list((await c.execute(sa.text(
+            "INSERT INTO transactions (kind, amount, occurred_on, status, created_at) "
+            "SELECT 'income', 1, DATE '2026-12-01', 'normal', now() FROM generate_series(1, 5) RETURNING id"))).scalars())
+        past = [v for t in ("budget_correction_operations", "budget_correction_events")
+                for v in (await c.execute(sa.text(f'SELECT transaction_id FROM "{t}" WHERE transaction_id IS NOT NULL'))).scalars()]
+    assert past and min(ids) > 77 and not set(ids) & set(past)                  # 새 거래가 과거 번호와 겹치지 않는다
+
+
+async def test_empty_transactions_without_history_sequence_stays_unchanged(dbs, client):
+    src = _history_only_rows("both")
+    for t in ("budget_correction_operations", "budget_correction_events", "budget_correction_entries"):
+        src[t] = []
+    await seed(dbs.engines["src"], src)
+    z = await download(client)
+    tok = (await preview(client, z)).json()["confirm_token"]
+    before = (await seq_state(dbs.engines["tgt"]))["transactions"]
+    assert (await restore(client, z, tok)).status_code == 200
+    assert (await seq_state(dbs.engines["tgt"]))["transactions"][:2] == before[:2]   # 이력도 거래도 없으면 시퀀스 그대로
+
+
+async def test_history_sequence_restart_is_rolled_back_and_never_lowers_sequence(dbs, client):
+    await seed(dbs.engines["src"], _history_only_rows("both"))
+    z = await download(client)
+    async with dbs.engines["tgt"].begin() as c:                                  # 대상 시퀀스를 이미 200 까지 사용된 상태로
+        await c.execute(sa.text("SELECT setval(pg_get_serial_sequence('transactions', 'id'), 200)"))
+    tok = (await preview(client, z)).json()["confirm_token"]
+    before = await seq_state(dbs.engines["tgt"])
+    orig = svc._restart_sequences
+
+    async def restart_then_fail(conn, parsed):
+        await orig(conn, parsed)
+        raise RuntimeError("fail after restart")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(svc, "_restart_sequences", restart_then_fail)
+        assert (await restore(client, z, tok)).status_code == 500
+    assert await seq_state(dbs.engines["tgt"]) == before                         # RESTART 도 롤백된다
+    assert (await restore(client, z, tok)).status_code == 200
+    async with dbs.engines["tgt"].connect() as c:
+        last, called = await svc._sequence_state(c, "transactions")
+    assert (last + 1 if called else last) >= 201                                 # 다음 번호가 201 보다 뒤로 내려가지 않는다
+
+
+async def test_verify_failed_with_rollback_failure_keeps_code_without_cancel_claim(dbs, client):
+    await seed(dbs.engines["src"], seed_rows())
+    z = await download(client)
+    tok = (await preview(client, z)).json()["confirm_token"]
+    orig = svc._read_tables
+    n = {"c": 0}
+
+    async def tampered(conn, hook=False):
+        out = await orig(conn, hook=hook)
+        n["c"] += 1
+        if n["c"] == 1:                                                          # 복원 중 검증 단계의 재읽기만 어긋나게
+            out = dict(out)
+            out["categories"] = out["categories"][:-1]
+        return out
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(svc, "_read_tables", tampered)
+        _fail_rollback(mp)
+        r = await restore(client, z, tok)
+    d = r.json()["detail"]
+    assert n["c"] >= 1 and r.status_code == 500 and d["code"] == "verify_failed" and "SECRET" not in r.text
+    for claim in ("취소했습니다", "모두 취소", "변경된 내용은 없습니다", "변경 없음"):
+        assert claim not in d["message"]                                         # 취소 완료/무변경 단정 금지
+    assert "확인" in d["message"]
+
+
+async def test_with_rollback_note_never_claims_cancelled_for_known_messages():
+    for e in (svc.BackupError("verify_failed", "복원 결과 검증에 실패해 취소했습니다.", 500),
+              svc.BackupError("restore_failed", "복원 중 오류가 발생해 모두 취소했습니다. 변경된 내용은 없습니다.", 500)):
+        out = svc._with_rollback_note(e)
+        assert out.code == e.code and out.status == e.status and "확인" in out.message
+        assert "취소했습니다" not in out.message and "변경된 내용은 없습니다" not in out.message

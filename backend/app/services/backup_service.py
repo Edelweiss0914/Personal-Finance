@@ -183,7 +183,9 @@ _ROLLBACK_NOTE = " 다만 취소(정리) 처리가 정상 완료됐는지 확인
 
 def _with_rollback_note(e: BackupError) -> BackupError:
     """원래 오류의 코드·상태는 유지하고, '변경 없음' 단정은 빼고 확인 안내를 붙인다."""
-    msg = e.message.replace(" 변경된 내용은 없습니다.", "").replace("모두 취소했습니다.", "취소를 시도했습니다.")
+    msg = (e.message.replace(" 변경된 내용은 없습니다.", "")
+           .replace("실패해 취소했습니다.", "실패했습니다. 취소를 시도했습니다.")
+           .replace("모두 취소했습니다.", "취소를 시도했습니다."))
     return BackupError(e.code, msg + _ROLLBACK_NOTE, e.status)
 
 
@@ -282,15 +284,15 @@ def _sqlstate(e: BaseException) -> str | None:
 async def _restart_sequences(conn, parsed: bf.ParsedBackup) -> None:
     for t in TABLE_ORDER:
         rows = parsed.rows[t]
-        if not rows:
-            continue
-        top = max(r[0] for r in rows)
+        tops = [r[0] for r in rows]
         if t == "transactions":
-            # 삭제된 거래 번호가 정정 이력(외래키 없음)에 남아 있으므로 그 번호도 재사용하지 않는다.
+            # 삭제된 거래 번호가 정정 이력(외래키 없음)에 남아 있으므로, 거래 행이 0건이어도 그 번호를 재사용하지 않는다.
             for ref_t in ("budget_correction_operations", "budget_correction_events"):
-                spec = TABLES[ref_t]
-                i = spec.names.index("transaction_id")
-                top = max([top] + [r[i] for r in parsed.rows[ref_t] if r[i] is not None])
+                i = TABLES[ref_t].names.index("transaction_id")
+                tops += [r[i] for r in parsed.rows[ref_t] if r[i] is not None]
+        if not tops:
+            continue
+        top = max(tops)
         seq = await _sequence_name(conn, t)
         last, called = await _sequence_state(conn, t)
         nxt = max(top + 1, last + 1 if called else last)  # 시퀀스를 뒤로 되돌리지 않는다
