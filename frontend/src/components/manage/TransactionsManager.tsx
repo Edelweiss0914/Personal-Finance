@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Dropdown, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 import { getAllTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories, getBudgetCorrectionOperation } from '../../api';
 import { TodayInput } from '../TodayInput';
@@ -27,10 +27,6 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   internal_transfer: { label: '이체',    color: 'blue'   },
   card_payment:      { label: '카드대금 납부', color: 'purple' },
 };
-
-// 표를 가용 폭에 맞추는 레이아웃: 긴 문자열은 셀 안에서 줄바꿈(잘라내거나 숨기지 않음), 태그는 줄바꿈 허용.
-const wrapCell = () => ({ style: { overflowWrap: 'anywhere' as const } });
-const WRAP_TAG = { whiteSpace: 'normal' as const, height: 'auto', overflowWrap: 'anywhere' as const };
 
 const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능\n환불: 지출의 \'환불 기록\'으로 이미 받은 환불을 원거래에 연결해 기록 (수입·이체·카드대금 납부는 전액 취소만. 지출 환불은 달·급여기간이 달라도 기록할 수 있으며 환불을 받은 날짜의 달·급여기간에서 차감됨. 환불일이 마감된 기간이거나 기간이 겹치면 저장되지 않음)\n환불이 연결된 거래는 단독으로 편집·삭제할 수 없음';
 
@@ -67,6 +63,11 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ApiTransaction | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // 행 작업 메뉴: 열린 행, 확인을 기다리는 삭제/전액 취소, 진행 중 표시(재진입 차단).
+  const [menuRowId, setMenuRowId] = useState<number | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ type: 'delete' | 'cancel'; id: number } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const actionBusyRef = useRef(false);
   // Synchronous in-flight guard: state updates lag behind a second submit/click in the same tick.
   const submittingRef = useRef(false);
   const [createForm] = Form.useForm<TransactionCreate>();
@@ -275,6 +276,14 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     await runWrite('취소/환불', () => reverseTransaction(tx.id, { occurred_on: today, expected_remaining: remainingRefundable(tx) }));
   }
 
+  /** 삭제·전액 취소 진행 중에는 다른 작업이 겹치지 않게 막는다. */
+  async function runAction(fn: () => Promise<void>) {
+    if (actionBusyRef.current || submittingRef.current) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    try { await fn(); } finally { actionBusyRef.current = false; if (mounted.current) setActionBusy(false); }
+  }
+
   function openRefund(tx: ApiTransaction) {
     if (submittingRef.current) return;
     setModalError(null);
@@ -353,91 +362,113 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const needsCard = kind === 'card_payment';
 
   const columns = [
-    { title: '날짜', dataIndex: 'occurred_on', key: 'occurred_on', width: 100, onCell: wrapCell },
+    { title: '날짜', dataIndex: 'occurred_on', key: 'occurred_on', width: 100 },
     {
-      title: '종류', dataIndex: 'kind', key: 'kind', width: 110, onCell: wrapCell,
+      title: '종류', dataIndex: 'kind', key: 'kind', width: 90,
       render: (v: string) => {
         const cfg = KIND_LABELS[v] ?? { label: v, color: 'default' };
-        return <Tag color={cfg.color} style={WRAP_TAG}>{cfg.label}</Tag>;
+        return <Tag color={cfg.color}>{cfg.label}</Tag>;
       },
     },
     {
-      title: '금액', dataIndex: 'amount', key: 'amount', align: 'right' as const, width: 150, onCell: wrapCell,
+      title: '금액', dataIndex: 'amount', key: 'amount', align: 'right' as const,
       render: (v: number, record: ApiTransaction) => (
         <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-          <Text style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{fmt(v)}</Text>
+          <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
           {record.original_id === null && (record.refunded_amount ?? 0) > 0 && (
-            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>전체 환불 반영 후 {fmt(record.net_amount ?? 0)}</Text>
+            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>전체 환불 반영 후 {fmt(record.net_amount ?? 0)}</Text>
           )}
         </span>
       ),
     },
     {
-      title: '상태', key: 'refund_status', width: 160, onCell: wrapCell,
+      title: '상태', key: 'refund_status',
       render: (_: unknown, record: ApiTransaction) => {
         if (record.original_id !== null) {
-          return <span><Tag color="geekblue" style={WRAP_TAG}>환불 내역</Tag><Text type="secondary">원거래 #{record.original_id}</Text></span>;
+          return <span><Tag color="geekblue">환불 내역</Tag><Text type="secondary">원거래 #{record.original_id}</Text></span>;
         }
         if (record.unconfirmed_cancel) {
-          return <Tag color="orange" style={WRAP_TAG}>미연결 취소 · 합계 미확정</Tag>;
+          return <Tag color="orange">미연결 취소 · 합계 미확정</Tag>;
         }
         if (record.status === 'partial_refund') {
           return (
             <span style={{ display: 'flex', flexDirection: 'column' }}>
-              <Tag color="gold" style={{ ...WRAP_TAG, width: 'fit-content' }}>부분환불</Tag>
+              <Tag color="gold" style={{ width: 'fit-content' }}>부분환불</Tag>
               <Text type="secondary" style={{ fontSize: 12 }}>환불 {fmt(record.refunded_amount ?? 0)} · 남음 {fmt(record.remaining_refundable ?? 0)}</Text>
             </span>
           );
         }
-        if (record.status === 'cancelled') return <Tag color="default" style={WRAP_TAG}>전액취소/환불 완료</Tag>;
+        if (record.status === 'cancelled') return <Tag color="default">전액취소/환불 완료</Tag>;
         return <Text type="secondary">-</Text>;
       },
     },
     {
-      title: '카테고리', dataIndex: 'category_id', key: 'category_id', onCell: wrapCell,
+      title: '카테고리', dataIndex: 'category_id', key: 'category_id',
       render: (v: number | null) => v ? (categoryMap.get(v) ?? `#${v}`) : <Text type="secondary">-</Text>,
     },
     {
-      title: '계좌', dataIndex: 'ledger_entries', key: 'account', onCell: wrapCell,
+      title: '계좌', dataIndex: 'ledger_entries', key: 'account',
       render: (entries: { account_id: number }[]) =>
         entries[0] ? (accountMap.get(entries[0].account_id) ?? `#${entries[0].account_id}`) : '-',
     },
     {
-      title: '가맹점', dataIndex: 'merchant', key: 'merchant', onCell: wrapCell,
+      title: '가맹점', dataIndex: 'merchant', key: 'merchant',
       render: (v: string | null) => v ?? <Text type="secondary">-</Text>,
     },
     {
-      title: '', key: 'actions', width: 150, onCell: wrapCell,
-      render: (_: unknown, record: ApiTransaction) => (
-        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <Tooltip title={isRefundLinked(record) ? '환불 내역에 연결된 거래는 단독으로 편집·삭제할 수 없습니다.' : undefined}>
-            <Button size="small" disabled={submitting || isRefundLinked(record)} onClick={() => openEdit(record)}>편집</Button>
-          </Tooltip>
-          {remainingRefundable(record) > 0 && record.kind === 'expense' && (
-            <Button size="small" disabled={submitting} onClick={() => openRefund(record)}>환불 기록</Button>
-          )}
-          {remainingRefundable(record) > 0 && record.kind !== 'expense' && (
-            <Popconfirm
-              title="전액 취소를 기록합니다. 원래 계좌의 잔액이 복구되며 소비·예산 사용에는 영향이 없습니다."
-              onConfirm={() => handleFullCancel(record)}
-              okText="전액 취소"
-              cancelText="아니오"
-            >
-              <Button size="small">전액 취소</Button>
-            </Popconfirm>
-          )}
+      title: '', key: 'actions',
+      render: (_: unknown, record: ApiTransaction) => {
+        const linked = isRefundLinked(record);
+        const remaining = remainingRefundable(record);
+        const busy = submitting || actionBusy;
+        const linkedNote = linked ? '환불 내역에 연결된 거래는 단독으로 편집·삭제할 수 없습니다.' : undefined;
+        const items = [
+          { key: 'edit', label: '편집', disabled: linked, title: linkedNote },
+          ...(remaining > 0 && record.kind === 'expense' ? [{ key: 'refund', label: '환불 기록' }] : []),
+          ...(remaining > 0 && record.kind !== 'expense' ? [{ key: 'cancel', label: '전액 취소' }] : []),
+          { key: 'delete', label: '삭제', danger: true, disabled: linked, title: linkedNote },
+        ];
+        const onSelect = (key: string) => {
+          setMenuRowId(null);
+          if (busy || submittingRef.current || actionBusyRef.current) return;
+          if (key === 'edit') openEdit(record);
+          else if (key === 'refund') openRefund(record);
+          else if (key === 'cancel') setPendingConfirm({ type: 'cancel', id: record.id });
+          else if (key === 'delete') setPendingConfirm({ type: 'delete', id: record.id });
+        };
+        const mine = pendingConfirm?.id === record.id ? pendingConfirm : null;
+        const isCancel = mine?.type === 'cancel';
+        const onConfirm = () => {
+          setPendingConfirm(null);
+          if (!mine) return;
+          void runAction(() => (mine.type === 'cancel' ? handleFullCancel(record) : handleDelete(record.id)));
+        };
+        return (
           <Popconfirm
-            title="거래를 삭제하시겠습니까? 잔액에 반영됩니다."
-            onConfirm={() => handleDelete(record.id)}
-            okText="삭제"
-            cancelText="취소"
-            okButtonProps={{ danger: true }}
-            disabled={isRefundLinked(record)}
+            open={mine !== null}
+            title={isCancel
+              ? '전액 취소를 기록합니다. 원래 계좌의 잔액이 복구되며 소비·예산 사용에는 영향이 없습니다.'
+              : '거래를 삭제하시겠습니까? 잔액에 반영됩니다.'}
+            onConfirm={onConfirm}
+            onCancel={() => setPendingConfirm(null)}
+            onOpenChange={o => { if (!o) setPendingConfirm(null); }}
+            okText={isCancel ? '전액 취소' : '삭제'}
+            cancelText={isCancel ? '아니오' : '취소'}
+            okButtonProps={{ danger: !isCancel }}
           >
-            <Button size="small" danger disabled={isRefundLinked(record)}>삭제</Button>
+            <span>
+              <Dropdown
+                trigger={['click']}
+                open={menuRowId === record.id && !busy}
+                onOpenChange={o => setMenuRowId(o && !busy ? record.id : null)}
+                menu={{ items, onClick: ({ key }) => onSelect(key) }}
+              >
+                <Button size="small" disabled={busy} aria-haspopup="menu">더보기</Button>
+              </Dropdown>
+            </span>
           </Popconfirm>
-        </span>
-      ),
+        );
+      },
     },
   ];
 
@@ -527,7 +558,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         dataSource={filteredTransactions.map(t => ({ ...t, key: t.id }))}
         columns={columns}
         pagination={{ pageSize: 20, size: 'small' }}
-        tableLayout="fixed"
+        scroll={{ x: 'max-content' }}
       />
 
       {/* Create modal */}

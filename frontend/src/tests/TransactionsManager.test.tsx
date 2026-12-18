@@ -79,8 +79,23 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-async function confirmDelete() {
-  fireEvent.click(screen.getAllByRole('button', { name: '삭제' })[0]);
+// 행 작업은 '더보기' 버튼을 눌러 메뉴를 연 뒤 항목을 고른다(hover 전용 아님).
+function openMenu(idx = 0) {
+  fireEvent.click(screen.getAllByRole('button', { name: '더보기' })[idx]);
+}
+// 닫히는 중(jsdom은 애니메이션을 끝내지 않음)이거나 숨겨진 메뉴는 열린 것으로 세지 않는다.
+function openMenuPopups() {
+  return Array.from(document.querySelectorAll('.ant-dropdown')).filter(
+    el => !/ant-dropdown-hidden|-leave/.test(el.className),
+  );
+}
+async function pickAction(label: string | RegExp, idx = 0) {
+  openMenu(idx);
+  const items = await screen.findAllByRole('menuitem', { name: label });
+  fireEvent.click(items[items.length - 1]);
+}
+async function confirmDelete(idx = 0) {
+  await pickAction('삭제', idx);
   const buttons = await screen.findAllByRole('button', { name: '삭제' });
   fireEvent.click(buttons[buttons.length - 1]);
 }
@@ -134,7 +149,7 @@ describe('TransactionsManager request failures', () => {
     m.updateTransaction.mockRejectedValue(new ApiError(409, 'locked'));
     render(<TransactionsManager />);
     await screen.findByText('가게');
-    fireEvent.click(screen.getByRole('button', { name: '편집' }));
+    await pickAction('편집');
     const input = (await screen.findAllByDisplayValue('가게'))[0] as HTMLInputElement;
     fireEvent.change(input, { target: { value: '새가게' } });
     fireEvent.click(screen.getByRole('button', { name: /저\s*장/ }));
@@ -194,7 +209,7 @@ describe('TransactionsManager request failures', () => {
       m.updateTransaction.mockReturnValue(d.promise);
       render(<TransactionsManager />);
       await screen.findByText('다른가게');
-      fireEvent.click(screen.getAllByRole('button', { name: '편집' })[0]);
+      await pickAction('편집');
       const input = (await screen.findAllByDisplayValue('가게'))[0] as HTMLInputElement;
       fireEvent.change(input, { target: { value: '새가게' } });
       fireEvent.click(screen.getByRole('button', { name: /저\s*장/ }));
@@ -216,8 +231,12 @@ describe('TransactionsManager request failures', () => {
 
     it('cannot switch to another transaction while saving; late success closes the modal once', async () => {
       const { d } = await startEdit();
-      fireEvent.click(screen.getAllByRole('button', { name: '편집', hidden: true })[1]);
+      // 저장 중에는 다른 행의 더보기 버튼이 막혀 메뉴가 열리지 않는다.
+      const more = screen.getAllByRole('button', { name: '더보기', hidden: true })[1] as HTMLButtonElement;
+      expect(more.disabled).toBe(true);
+      fireEvent.click(more);
       await new Promise(r => setTimeout(r, 30));
+      expect(openMenuPopups()).toHaveLength(0);
       expect(screen.queryByDisplayValue('다른가게')).toBeNull();
       expect((screen.getByDisplayValue('새가게') as HTMLInputElement).value).toBe('새가게');
       d.resolve({});
@@ -276,7 +295,7 @@ describe('TransactionsManager refunds', () => {
   const INCOME = { ...ORIG, id: 9, kind: 'income', merchant: '월급', ledger_entries: [{ account_id: 1, signed_amount: 5000 }], remaining_refundable: 5000 };
 
   async function openRefund(label = '환불 기록') {
-    fireEvent.click(screen.getAllByRole('button', { name: label })[0]);
+    await pickAction(label);
     return await screen.findByRole('dialog');
   }
 
@@ -344,29 +363,44 @@ describe('TransactionsManager refunds', () => {
     m.getTransactions.mockResolvedValue([PARTIAL, REFUND_ROW]);
     render(<TransactionsManager />);
     await screen.findByText('부분가게');
-    for (const b of screen.getAllByRole('button', { name: '편집' })) expect((b as HTMLButtonElement).disabled).toBe(true);
-    for (const b of screen.getAllByRole('button', { name: '삭제' })) expect((b as HTMLButtonElement).disabled).toBe(true);
+    for (const i of [0, 1]) {
+      openMenu(i);
+      const edit = (await screen.findAllByRole('menuitem', { name: '편집' })).pop() as HTMLElement;
+      const del = (await screen.findAllByRole('menuitem', { name: '삭제' })).pop() as HTMLElement;
+      expect(edit.getAttribute('aria-disabled')).toBe('true');
+      expect(del.getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(del);
+      fireEvent.click(edit);
+    }
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(m.deleteTransaction).not.toHaveBeenCalled();
   });
 
   it('completed originals, refund rows and unlinked old cancellations offer no refund button; old ones are flagged', async () => {
     m.getTransactions.mockResolvedValue([DONE, REFUND_ROW, LEGACY]);
     render(<TransactionsManager />);
     await screen.findByText('완료가게');
-    expect(screen.queryAllByRole('button', { name: '환불 기록' })).toHaveLength(0);
-    expect(screen.queryAllByRole('button', { name: /^취\s*소$/ })).toHaveLength(0);
     expect(screen.getAllByText(/합계 미확정/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/환불 내역/).length).toBeGreaterThan(0);
-    // 미연결 일반(옛) 거래의 편집은 유지
-    const edit = screen.getAllByRole('button', { name: '편집' });
-    expect(edit.some(b => !(b as HTMLButtonElement).disabled)).toBe(true);
+    const edits: HTMLElement[] = [];
+    for (const i of [0, 1, 2]) {
+      openMenu(i);
+      edits.push((await screen.findAllByRole('menuitem', { name: '편집' })).pop() as HTMLElement);
+    }
+    expect(screen.queryAllByRole('menuitem', { name: '환불 기록', hidden: true })).toHaveLength(0);
+    expect(screen.queryAllByRole('menuitem', { name: /전액\s*취소/, hidden: true })).toHaveLength(0);
+    // 미연결 일반(옛) 거래의 편집은 유지: 환불 연결된 행(DONE·REFUND_ROW)은 막히고 옛 취소(LEGACY)는 열려 있다.
+    expect(edits.map(e => e.getAttribute('aria-disabled'))).toEqual(['true', 'true', 'false']);
   });
 
   it('income gets a full-cancel only action without a partial amount input', async () => {
     m.getTransactions.mockResolvedValue([INCOME]);
     render(<TransactionsManager />);
     await screen.findByText('월급');
-    expect(screen.queryAllByRole('button', { name: '환불 기록' })).toHaveLength(0);
-    fireEvent.click(screen.getByRole('button', { name: /전액\s*취소/ }));
+    openMenu();
+    expect(await screen.findByRole('menuitem', { name: /전액\s*취소/ })).toBeTruthy();
+    expect(screen.queryAllByRole('menuitem', { name: '환불 기록' })).toHaveLength(0);
+    fireEvent.click(screen.getByRole('menuitem', { name: /전액\s*취소/ }));
     const ok = (await screen.findAllByRole('button', { name: /전액\s*취소/ })).pop() as HTMLElement;
     m.reverseTransaction.mockResolvedValue({});
     fireEvent.click(ok);
@@ -384,7 +418,7 @@ describe('TransactionsManager cross-period refunds (M1-4)', () => {
   const PARTIAL = { ...ORIG, id: 5, status: 'partial_refund', merchant: '부분가게', refunded_amount: 10000, remaining_refundable: 20000, net_amount: 20000, refund_count: 1 };
 
   async function submitRefund(day: string) {
-    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    await pickAction('환불 기록');
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByText('부분 금액'));
     fireEvent.change(await within(dialog).findByRole('spinbutton'), { target: { value: '10000' } });
@@ -397,7 +431,7 @@ describe('TransactionsManager cross-period refunds (M1-4)', () => {
     m.reverseTransaction.mockResolvedValue({ budget_applied: true, budget_note: null });
     render(<TransactionsManager />);
     await screen.findByText('가게');
-    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    await pickAction('환불 기록');
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText(/받은 날짜의 달·급여기간에서 차감/)).toBeTruthy();
     expect(within(dialog).getByText(/원래 기간의 소비·예산은 바뀌지 않/)).toBeTruthy();
@@ -439,7 +473,7 @@ describe('TransactionsManager cross-period refunds (M1-4)', () => {
     render(<TransactionsManager />);
     await screen.findByText('부분가게');
     expect(screen.getByText(/전체 환불 반영 후 20,000원/)).toBeTruthy();
-    fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+    await pickAction('환불 기록');
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText(/원금: 30,000원/)).toBeTruthy();
     expect(within(dialog).getByText(/누적 환불: 10,000원/)).toBeTruthy();
@@ -479,7 +513,7 @@ describe('TransactionsManager default dates use the browser-local today', () => 
       m.getTransactions.mockResolvedValue([ORIG]);
       render(<TransactionsManager />);
       await screen.findByText('가게');
-      fireEvent.click(screen.getAllByRole('button', { name: '환불 기록' })[0]);
+      await pickAction('환불 기록');
       const dialog = await screen.findByRole('dialog');
       expect((within(dialog).getByPlaceholderText('YYYY-MM-DD') as HTMLInputElement).value).toBe(local);
     });
@@ -492,7 +526,7 @@ describe('TransactionsManager default dates use the browser-local today', () => 
       m.reverseTransaction.mockResolvedValue({});
       render(<TransactionsManager />);
       await screen.findByText('월급');
-      fireEvent.click(screen.getByRole('button', { name: /전액\s*취소/ }));
+      await pickAction(/전액\s*취소/);
       const ok = (await screen.findAllByRole('button', { name: /전액\s*취소/ })).pop() as HTMLElement;
       fireEvent.click(ok);
       await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
@@ -659,7 +693,7 @@ describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
   async function openEdit(idx = 0) {
     render(<TransactionsManager onChanged={onChanged} />);
     await screen.findByText('다른가게');
-    fireEvent.click(screen.getAllByRole('button', { name: '편집' })[idx]);
+    await pickAction('편집', idx);
     const dlg = await screen.findByRole('dialog');
     return dlg;
   }
@@ -849,7 +883,7 @@ describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
     // 지출 행 두 개의 삭제 버튼: 표 안의 버튼이 먼저, 확인 창의 버튼은 나중에 나타난다.
     const okButtons = () => Array.from(document.querySelectorAll('.ant-popconfirm-buttons .ant-btn-primary')) as HTMLElement[];
     async function confirmAt(idx: number, expectOkButtons: number) {
-      fireEvent.click(screen.getAllByRole('button', { name: '삭제' })[idx]);
+      await pickAction('삭제', idx);
       await waitFor(() => expect(okButtons().length).toBeGreaterThanOrEqual(expectOkButtons));
       okButtons()[okButtons().length - 1].click();
     }
@@ -866,9 +900,10 @@ describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
   });
 });
 
-// 레이아웃 계약(구조/스타일 단언): jsdom은 실제 폭을 측정하지 못하므로, 아래는 "가로 스크롤을 만드는 설정이 없고
-// 줄바꿈이 허용되어 있다"만 확인한다. 실제 화면에서 가로 스크롤이 없는지는 브라우저로 따로 확인해야 한다.
-describe('TransactionsManager table layout (structure only)', () => {
+// 레이아웃·작업 메뉴 계약(구조/동작 단언): jsdom은 실제 폭을 측정하지 못한다.
+// 글자를 쪼개는 강제 줄바꿈·고정 폭은 쓰지 않고(사용자가 거절한 방식), 공간은 행당 '더보기' 메뉴 하나로 확보한다.
+// 실제 브라우저 화면에서의 폭·스크롤은 여기서 확인하지 않는다.
+describe('TransactionsManager table layout and row action menu', () => {
   const LONG = '아주긴가맹점이름'.repeat(12);
   const WIDE = [{
     id: 7, kind: 'expense', amount: 1234567890, occurred_on: '2026-12-12', category_id: null,
@@ -877,47 +912,139 @@ describe('TransactionsManager table layout (structure only)', () => {
     ledger_entries: [{ account_id: 1, signed_amount: -1234567890 }],
   }, {
     id: 8, kind: 'income', amount: 3000, occurred_on: '2026-12-13', category_id: null,
-    merchant: null, memo: null, status: 'normal', original_id: null, created_at: '',
+    merchant: '월급가게', memo: null, status: 'normal', original_id: null, created_at: '',
     refunded_amount: 0, remaining_refundable: 3000, refund_count: 0,
     ledger_entries: [{ account_id: 1, signed_amount: 3000 }],
   }, {
     id: 9, kind: 'expense', amount: 2000, occurred_on: '2026-12-14', category_id: null,
     merchant: '취소건', memo: null, status: 'normal', original_id: null, created_at: '', unconfirmed_cancel: true,
     ledger_entries: [{ account_id: 1, signed_amount: -2000 }],
+  }, {
+    id: 10, kind: 'expense', amount: 4000, occurred_on: '2026-12-15', category_id: null,
+    merchant: '보통지출', memo: null, status: 'normal', original_id: null, created_at: '',
+    refunded_amount: 0, remaining_refundable: 4000, refund_count: 0,
+    ledger_entries: [{ account_id: 1, signed_amount: -4000 }],
   }];
+  const ACCOUNT = '계좌이름'.repeat(15);
 
-  async function renderWide() {
+  async function renderWide(onChanged?: () => void) {
     m.getTransactions.mockResolvedValue(WIDE);
-    m.getAccounts.mockResolvedValue([{ id: 1, name: '계좌이름'.repeat(15), active: true }]);
-    render(<TransactionsManager />);
+    m.getAccounts.mockResolvedValue([{ id: 1, name: ACCOUNT, active: true }]);
+    render(<TransactionsManager onChanged={onChanged} />);
     await screen.findByText(LONG);
   }
 
-  it('표가 max-content 폭/가로 스크롤 영역을 쓰지 않고 고정 레이아웃으로 가용 폭에 맞춘다', async () => {
+  it('글자를 쪼개는 강제 줄바꿈·고정 폭 레이아웃을 쓰지 않는다', async () => {
     await renderWide();
     const table = document.querySelector('.ant-table table') as HTMLElement;
-    expect(table.style.width).not.toBe('max-content');
-    expect(table.style.tableLayout).toBe('fixed');
-    expect(document.querySelector('.ant-table-content')?.getAttribute('style') ?? '').not.toMatch(/overflow-x/);
+    expect(table.style.tableLayout).not.toBe('fixed');
+    for (const el of Array.from(document.querySelectorAll('.ant-table td, .ant-table th, .ant-table .ant-tag')) as HTMLElement[]) {
+      expect(el.style.overflowWrap).toBe('');
+      expect(el.style.wordBreak).toBe('');
+      expect(el.style.overflow).not.toBe('hidden');
+      expect(el.style.textOverflow).toBe('');
+    }
+    // 가맹점·계좌명은 줄임표 없이 전체가 그대로 보인다.
+    expect(screen.getByText(LONG).textContent).toBe(LONG);
+    expect(screen.getAllByText(ACCOUNT)[0].textContent).toBe(ACCOUNT);
   });
 
-  it('긴 가맹점·계좌명 셀은 줄바꿈을 허용한다(잘라내거나 숨기지 않음)', async () => {
+  it('행마다 더보기 버튼 하나만 보이고 편집·환불 기록·전액 취소·삭제 버튼은 직접 나오지 않는다', async () => {
     await renderWide();
-    const merchantCell = screen.getByText(LONG).closest('td') as HTMLElement;
-    expect(merchantCell.style.overflowWrap).toBe('anywhere');
-    expect(merchantCell.style.overflow).not.toBe('hidden');
-    expect(screen.getAllByText('계좌이름'.repeat(15))[0].closest('td')!.style.overflowWrap).toBe('anywhere');
+    expect(screen.getAllByRole('button', { name: '더보기' })).toHaveLength(WIDE.length);
+    for (const name of ['편집', '환불 기록', /전액\s*취소/, '삭제']) {
+      expect(screen.queryAllByRole('button', { name })).toHaveLength(0);
+    }
   });
 
-  it('상태 태그와 보조문구, 버튼 묶음이 줄바꿈되고 버튼은 모두 남아 있다', async () => {
+  it('더보기를 클릭하면 그 행에 가능한 항목만 열리고, 메뉴를 여는 것만으로는 API를 부르지 않는다', async () => {
     await renderWide();
-    const tag = screen.getByText('미연결 취소 · 합계 미확정').closest('.ant-tag') as HTMLElement;
-    expect(tag.style.whiteSpace).toBe('normal');
-    const editBtn = screen.getAllByRole('button', { name: '편집' })[0];
-    expect((editBtn.parentElement as HTMLElement).style.flexWrap).toBe('wrap');
-    expect(screen.getAllByRole('button', { name: '삭제' }).length).toBe(3);
-    expect(screen.getByRole('button', { name: '환불 기록' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '전액 취소' })).toBeTruthy();
-    expect(screen.getByText(/환불 1,000/)).toBeTruthy();
+    openMenu(3); // 보통 지출
+    const names = (await screen.findAllByRole('menuitem')).map(i => i.textContent);
+    expect(names).toEqual(['편집', '환불 기록', '삭제']);
+    expect(m.deleteTransaction).not.toHaveBeenCalled();
+    expect(m.reverseTransaction).not.toHaveBeenCalled();
+    expect(m.updateTransaction).not.toHaveBeenCalled();
+    expect(m.createTransaction).not.toHaveBeenCalled();
+    expect(m.getTransactionRefunds).not.toHaveBeenCalled();
+  });
+
+  it('수입 행은 환불 기록 대신 전액 취소를, 환불 연결 행은 편집·삭제 비활성 + 환불 기록(남은 액 있음)을 보여준다', async () => {
+    await renderWide();
+    openMenu(1);
+    const income = (await screen.findAllByRole('menuitem')).map(i => i.textContent);
+    expect(income).toEqual(['편집', '전액 취소', '삭제']);
+    cleanup();
+    await renderWide();
+    openMenu(0); // 부분환불: 환불 연결됨
+    const linked = await screen.findAllByRole('menuitem');
+    expect(linked.map(i => i.textContent)).toEqual(['편집', '환불 기록', '삭제']);
+    expect(linked[0].getAttribute('aria-disabled')).toBe('true');
+    expect(linked[1].getAttribute('aria-disabled')).toBeNull();
+    expect(linked[2].getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('삭제를 고르면 메뉴가 닫혀도 확인 창이 남고, 확인 전·취소 시 API 0회, 확인하면 그 행 ID로 정확히 1회', async () => {
+    m.deleteTransaction.mockResolvedValue(undefined);
+    await renderWide();
+    await pickAction('삭제', 3);
+    await screen.findByText('거래를 삭제하시겠습니까? 잔액에 반영됩니다.');
+    await waitFor(() => expect(openMenuPopups()).toHaveLength(0));
+    expect(m.deleteTransaction).toHaveBeenCalledTimes(0);
+    // 취소
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+    await new Promise(r => setTimeout(r, 30));
+    expect(m.deleteTransaction).toHaveBeenCalledTimes(0);
+    // 다시 열어 확인
+    await pickAction('삭제', 3);
+    const ok = (await screen.findAllByRole('button', { name: '삭제' })).pop() as HTMLElement;
+    fireEvent.click(ok);
+    await waitFor(() => expect(m.deleteTransaction).toHaveBeenCalledTimes(1));
+    expect(m.deleteTransaction.mock.calls[0][0]).toBe(10);
+  });
+
+  it('전액 취소도 확인 전·취소 시 API 0회, 확인하면 그 행 ID로 정확히 1회', async () => {
+    m.reverseTransaction.mockResolvedValue({});
+    await renderWide();
+    await pickAction(/전액\s*취소/, 1);
+    await screen.findByText(/전액 취소를 기록합니다/);
+    expect(m.reverseTransaction).toHaveBeenCalledTimes(0);
+    fireEvent.click(screen.getByRole('button', { name: '아니오' }));
+    await new Promise(r => setTimeout(r, 30));
+    expect(m.reverseTransaction).toHaveBeenCalledTimes(0);
+    await pickAction(/전액\s*취소/, 1);
+    const ok = (await screen.findAllByRole('button', { name: /전액\s*취소/ })).pop() as HTMLElement;
+    fireEvent.click(ok);
+    await waitFor(() => expect(m.reverseTransaction).toHaveBeenCalledTimes(1));
+    expect(m.reverseTransaction.mock.calls[0][0]).toBe(8);
+  });
+
+  it('삭제 진행 중에는 더보기가 막혀 메뉴가 다시 열리지 않는다', async () => {
+    let resolveDelete!: () => void;
+    m.deleteTransaction.mockReturnValue(new Promise<void>(res => { resolveDelete = res; }));
+    await renderWide();
+    await confirmDelete(3);
+    await waitFor(() => expect(m.deleteTransaction).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      for (const b of screen.getAllByRole('button', { name: '더보기' })) expect((b as HTMLButtonElement).disabled).toBe(true);
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: '더보기' })[0]);
+    await new Promise(r => setTimeout(r, 30));
+    expect(openMenuPopups()).toHaveLength(0);
+    expect(m.deleteTransaction).toHaveBeenCalledTimes(1);
+    resolveDelete();
+    await waitFor(() => expect(m.getTransactions.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  it('금액 보조줄·상태 문구·환불 이력은 그대로 읽힌다', async () => {
+    m.getTransactionRefunds.mockResolvedValue([]);
+    await renderWide();
+    expect(screen.getByText(/전체 환불 반영 후 1,233,567,890원/)).toBeTruthy();
+    expect(screen.getByText(/환불 1,000원 · 남음/)).toBeTruthy();
+    expect(screen.getByText('미연결 취소 · 합계 미확정')).toBeTruthy();
+    await pickAction('환불 기록', 0);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('연결된 환불 이력')).toBeTruthy();
+    expect(m.getTransactionRefunds).toHaveBeenCalledWith(7);
   });
 });
