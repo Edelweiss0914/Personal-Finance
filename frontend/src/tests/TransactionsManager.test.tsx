@@ -865,3 +865,59 @@ describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
     expect(m.deleteTransaction.mock.calls[2]).toEqual([2, 'key-2']);
   });
 });
+
+// 레이아웃 계약(구조/스타일 단언): jsdom은 실제 폭을 측정하지 못하므로, 아래는 "가로 스크롤을 만드는 설정이 없고
+// 줄바꿈이 허용되어 있다"만 확인한다. 실제 화면에서 가로 스크롤이 없는지는 브라우저로 따로 확인해야 한다.
+describe('TransactionsManager table layout (structure only)', () => {
+  const LONG = '아주긴가맹점이름'.repeat(12);
+  const WIDE = [{
+    id: 7, kind: 'expense', amount: 1234567890, occurred_on: '2026-12-12', category_id: null,
+    merchant: LONG, memo: null, status: 'partial_refund', original_id: null, created_at: '',
+    refunded_amount: 1000, net_amount: 1233567890, remaining_refundable: 1233567890, refund_count: 1,
+    ledger_entries: [{ account_id: 1, signed_amount: -1234567890 }],
+  }, {
+    id: 8, kind: 'income', amount: 3000, occurred_on: '2026-12-13', category_id: null,
+    merchant: null, memo: null, status: 'normal', original_id: null, created_at: '',
+    refunded_amount: 0, remaining_refundable: 3000, refund_count: 0,
+    ledger_entries: [{ account_id: 1, signed_amount: 3000 }],
+  }, {
+    id: 9, kind: 'expense', amount: 2000, occurred_on: '2026-12-14', category_id: null,
+    merchant: '취소건', memo: null, status: 'normal', original_id: null, created_at: '', unconfirmed_cancel: true,
+    ledger_entries: [{ account_id: 1, signed_amount: -2000 }],
+  }];
+
+  async function renderWide() {
+    m.getTransactions.mockResolvedValue(WIDE);
+    m.getAccounts.mockResolvedValue([{ id: 1, name: '계좌이름'.repeat(15), active: true }]);
+    render(<TransactionsManager />);
+    await screen.findByText(LONG);
+  }
+
+  it('표가 max-content 폭/가로 스크롤 영역을 쓰지 않고 고정 레이아웃으로 가용 폭에 맞춘다', async () => {
+    await renderWide();
+    const table = document.querySelector('.ant-table table') as HTMLElement;
+    expect(table.style.width).not.toBe('max-content');
+    expect(table.style.tableLayout).toBe('fixed');
+    expect(document.querySelector('.ant-table-content')?.getAttribute('style') ?? '').not.toMatch(/overflow-x/);
+  });
+
+  it('긴 가맹점·계좌명 셀은 줄바꿈을 허용한다(잘라내거나 숨기지 않음)', async () => {
+    await renderWide();
+    const merchantCell = screen.getByText(LONG).closest('td') as HTMLElement;
+    expect(merchantCell.style.overflowWrap).toBe('anywhere');
+    expect(merchantCell.style.overflow).not.toBe('hidden');
+    expect(screen.getAllByText('계좌이름'.repeat(15))[0].closest('td')!.style.overflowWrap).toBe('anywhere');
+  });
+
+  it('상태 태그와 보조문구, 버튼 묶음이 줄바꿈되고 버튼은 모두 남아 있다', async () => {
+    await renderWide();
+    const tag = screen.getByText('미연결 취소 · 합계 미확정').closest('.ant-tag') as HTMLElement;
+    expect(tag.style.whiteSpace).toBe('normal');
+    const editBtn = screen.getAllByRole('button', { name: '편집' })[0];
+    expect((editBtn.parentElement as HTMLElement).style.flexWrap).toBe('wrap');
+    expect(screen.getAllByRole('button', { name: '삭제' }).length).toBe(3);
+    expect(screen.getByRole('button', { name: '환불 기록' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '전액 취소' })).toBeTruthy();
+    expect(screen.getByText(/환불 1,000/)).toBeTruthy();
+  });
+});

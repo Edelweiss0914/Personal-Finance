@@ -28,6 +28,10 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   card_payment:      { label: '카드대금 납부', color: 'purple' },
 };
 
+// 표를 가용 폭에 맞추는 레이아웃: 긴 문자열은 셀 안에서 줄바꿈(잘라내거나 숨기지 않음), 태그는 줄바꿈 허용.
+const wrapCell = () => ({ style: { overflowWrap: 'anywhere' as const } });
+const WRAP_TAG = { whiteSpace: 'normal' as const, height: 'auto', overflowWrap: 'anywhere' as const };
+
 const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 계좌 1개\n• 지출: 출금되는 계좌 1개\n• 이체: 출금 계좌 → 입금 계좌\n• 카드대금 납부: 현금 출금 계좌 + 카드 계좌 (소비·예산 사용에 포함되지 않음)\n편집: 가맹점·메모·카테고리만 수정 가능\n환불: 지출의 \'환불 기록\'으로 이미 받은 환불을 원거래에 연결해 기록 (수입·이체·카드대금 납부는 전액 취소만. 지출 환불은 달·급여기간이 달라도 기록할 수 있으며 환불을 받은 날짜의 달·급여기간에서 차감됨. 환불일이 마감된 기간이거나 기간이 겹치면 저장되지 않음)\n환불이 연결된 거래는 단독으로 편집·삭제할 수 없음';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -349,63 +353,63 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const needsCard = kind === 'card_payment';
 
   const columns = [
-    { title: '날짜', dataIndex: 'occurred_on', key: 'occurred_on', width: 100 },
+    { title: '날짜', dataIndex: 'occurred_on', key: 'occurred_on', width: 100, onCell: wrapCell },
     {
-      title: '종류', dataIndex: 'kind', key: 'kind', width: 90,
+      title: '종류', dataIndex: 'kind', key: 'kind', width: 110, onCell: wrapCell,
       render: (v: string) => {
         const cfg = KIND_LABELS[v] ?? { label: v, color: 'default' };
-        return <Tag color={cfg.color}>{cfg.label}</Tag>;
+        return <Tag color={cfg.color} style={WRAP_TAG}>{cfg.label}</Tag>;
       },
     },
     {
-      title: '금액', dataIndex: 'amount', key: 'amount', align: 'right' as const,
+      title: '금액', dataIndex: 'amount', key: 'amount', align: 'right' as const, width: 150, onCell: wrapCell,
       render: (v: number, record: ApiTransaction) => (
         <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-          <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{fmt(v)}</Text>
+          <Text style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{fmt(v)}</Text>
           {record.original_id === null && (record.refunded_amount ?? 0) > 0 && (
-            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>전체 환불 반영 후 {fmt(record.net_amount ?? 0)}</Text>
+            <Text type="secondary" style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>전체 환불 반영 후 {fmt(record.net_amount ?? 0)}</Text>
           )}
         </span>
       ),
     },
     {
-      title: '상태', key: 'refund_status',
+      title: '상태', key: 'refund_status', width: 160, onCell: wrapCell,
       render: (_: unknown, record: ApiTransaction) => {
         if (record.original_id !== null) {
-          return <span><Tag color="geekblue">환불 내역</Tag><Text type="secondary">원거래 #{record.original_id}</Text></span>;
+          return <span><Tag color="geekblue" style={WRAP_TAG}>환불 내역</Tag><Text type="secondary">원거래 #{record.original_id}</Text></span>;
         }
         if (record.unconfirmed_cancel) {
-          return <Tag color="orange">미연결 취소 · 합계 미확정</Tag>;
+          return <Tag color="orange" style={WRAP_TAG}>미연결 취소 · 합계 미확정</Tag>;
         }
         if (record.status === 'partial_refund') {
           return (
             <span style={{ display: 'flex', flexDirection: 'column' }}>
-              <Tag color="gold" style={{ width: 'fit-content' }}>부분환불</Tag>
+              <Tag color="gold" style={{ ...WRAP_TAG, width: 'fit-content' }}>부분환불</Tag>
               <Text type="secondary" style={{ fontSize: 12 }}>환불 {fmt(record.refunded_amount ?? 0)} · 남음 {fmt(record.remaining_refundable ?? 0)}</Text>
             </span>
           );
         }
-        if (record.status === 'cancelled') return <Tag color="default">전액취소/환불 완료</Tag>;
+        if (record.status === 'cancelled') return <Tag color="default" style={WRAP_TAG}>전액취소/환불 완료</Tag>;
         return <Text type="secondary">-</Text>;
       },
     },
     {
-      title: '카테고리', dataIndex: 'category_id', key: 'category_id',
+      title: '카테고리', dataIndex: 'category_id', key: 'category_id', onCell: wrapCell,
       render: (v: number | null) => v ? (categoryMap.get(v) ?? `#${v}`) : <Text type="secondary">-</Text>,
     },
     {
-      title: '계좌', dataIndex: 'ledger_entries', key: 'account',
+      title: '계좌', dataIndex: 'ledger_entries', key: 'account', onCell: wrapCell,
       render: (entries: { account_id: number }[]) =>
         entries[0] ? (accountMap.get(entries[0].account_id) ?? `#${entries[0].account_id}`) : '-',
     },
     {
-      title: '가맹점', dataIndex: 'merchant', key: 'merchant',
+      title: '가맹점', dataIndex: 'merchant', key: 'merchant', onCell: wrapCell,
       render: (v: string | null) => v ?? <Text type="secondary">-</Text>,
     },
     {
-      title: '', key: 'actions',
+      title: '', key: 'actions', width: 150, onCell: wrapCell,
       render: (_: unknown, record: ApiTransaction) => (
-        <span style={{ display: 'flex', gap: 8 }}>
+        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <Tooltip title={isRefundLinked(record) ? '환불 내역에 연결된 거래는 단독으로 편집·삭제할 수 없습니다.' : undefined}>
             <Button size="small" disabled={submitting || isRefundLinked(record)} onClick={() => openEdit(record)}>편집</Button>
           </Tooltip>
@@ -523,7 +527,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
         dataSource={filteredTransactions.map(t => ({ ...t, key: t.id }))}
         columns={columns}
         pagination={{ pageSize: 20, size: 'small' }}
-        scroll={{ x: 'max-content' }}
+        tableLayout="fixed"
       />
 
       {/* Create modal */}
