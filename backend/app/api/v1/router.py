@@ -12,6 +12,7 @@ from app.api.v1 import export
 from app.api.v1 import categories
 from app.api.v1 import purpose_funds
 from app.api.v1 import obligations
+from app.api.v1 import backups
 
 router = APIRouter()
 router.include_router(health.router, tags=["health"])
@@ -27,3 +28,4 @@ router.include_router(export.router)
 router.include_router(categories.router)
 router.include_router(purpose_funds.router)
 router.include_router(obligations.router)
+router.include_router(backups.router)
