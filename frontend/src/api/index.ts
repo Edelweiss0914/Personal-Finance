@@ -1,4 +1,4 @@
-import { api } from './client';
+import { api, BinaryApiError } from './client';
 import type {
   ApiAccount, ApiCategory, ApiTransaction, ApiBudgetPeriod,
   ApiPurposeFund, ApiObligation, ApiDashboard,
@@ -11,6 +11,7 @@ import type {
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
   ApiCorrectionEvent, ApiCorrectionOperation, ApiRecheckResult, CorrectionQuery, UsageLinkParams, UsageLinkResult,
   TransactionUpdateBody, AccountUpdate, CategoryUpdate,
+  BackupDownload, BackupPreview, BackupRestoreResult,
 } from './types';
 
 // Accounts
@@ -197,3 +198,61 @@ export const confirmTransfer = (eventId: number, body: TransferConfirmBody) =>
   api.post<ApiIngestionEvent>(`/ingestion/notifications/${eventId}/confirm-transfer`, body);
 export const ignoreIngestionEvent = (id: number) =>
   api.patch<ApiIngestionEvent>(`/ingestion/notifications/${id}/ignore`, {});
+
+// Backups (CSV ZIP). 서버 계약은 backend/app/api/v1/backups.py. 성공 응답도 필드를 검증해 어긋나면 malformed.
+// 서버(backend/app/services/backup_format.py TABLE_ORDER)의 정확한 20개 테이블명. 이 목록만 허용한다.
+const BACKUP_TABLES = [
+  'categories', 'accounts', 'transactions', 'ledger_entries', 'cards', 'card_statements',
+  'card_statement_items', 'budget_periods', 'budget_allocations', 'budget_movements',
+  'budget_close_snapshots', 'budget_correction_operations', 'budget_correction_events',
+  'budget_correction_entries', 'subscriptions', 'payment_plans', 'purchase_goals',
+  'purpose_funds', 'obligations', 'ingestion_events',
+] as const;
+const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+const malformed = (what: string) => new BinaryApiError('malformed', 200, null, `${what} 응답 형식이 올바르지 않습니다.`);
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function readTables(v: unknown, what: string): { tables: Record<string, number>; total: number } {
+  if (!isObj(v)) throw malformed(what);
+  // 누락·추가·치환(__proto__/constructor 등)을 모두 거부: 키 집합이 허용 목록과 정확히 같고 전부 own 속성이어야 한다.
+  const keys = Object.keys(v);
+  if (keys.length !== BACKUP_TABLES.length || !keys.every(k => (BACKUP_TABLES as readonly string[]).includes(k))) throw malformed(what);
+  const tables: Record<string, number> = {};
+  let total = 0;
+  for (const name of BACKUP_TABLES) {
+    if (!hasOwn(v, name)) throw malformed(what);
+    const n = v[name];
+    if (!isCount(n)) throw malformed(what);
+    tables[name] = n;
+    total += n;
+  }
+  return { tables, total };
+}
+
+export const downloadBackup = (): Promise<BackupDownload> => api.getBlob('/backups/download');
+
+export const previewBackup = async (file: File): Promise<BackupPreview> => {
+  const r = await api.postBinary('/backups/preview', file);
+  if (!isObj(r) || r.status !== 'ok') throw malformed('미리보기');
+  const { tables, total } = readTables(r.tables, '미리보기');
+  if (typeof r.confirm_token !== 'string' || !r.confirm_token) throw malformed('미리보기');
+  if (typeof r.created_at !== 'string' || !r.created_at) throw malformed('미리보기');
+  if (r.total_rows !== total || r.no_change !== (total === 0)) throw malformed('미리보기');
+  if (typeof r.expires_in_seconds !== 'number' || !(r.expires_in_seconds > 0)) throw malformed('미리보기');
+  if (typeof r.format_version !== 'number' || typeof r.schema_revision !== 'string') throw malformed('미리보기');
+  return {
+    status: 'ok', format_version: r.format_version, schema_revision: r.schema_revision, created_at: r.created_at,
+    tables, total_rows: total, no_change: total === 0, confirm_token: r.confirm_token,
+    expires_in_seconds: r.expires_in_seconds, message: typeof r.message === 'string' ? r.message : '',
+  };
+};
+
+/** 같은 File 원본 + 확인 헤더 + 미리보기 토큰. 한 번만 호출하며 어떤 실패에서도 자동 재전송하지 않는다. */
+export const restoreBackup = async (file: File, token: string): Promise<BackupRestoreResult> => {
+  const r = await api.postBinary('/backups/restore', file, { 'X-Backup-Confirm': 'RESTORE', 'X-Backup-Confirm-Token': token });
+  if (!isObj(r) || (r.status !== 'restored' && r.status !== 'no_change')) throw malformed('복원');
+  const { tables, total } = readTables(r.tables, '복원');
+  if (r.total_rows !== total || (r.status === 'restored') !== (total > 0)) throw malformed('복원');
+  return { status: r.status, tables, total_rows: total, message: typeof r.message === 'string' ? r.message : '' };
+};

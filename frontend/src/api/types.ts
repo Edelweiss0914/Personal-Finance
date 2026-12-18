@@ -587,3 +587,32 @@ export interface ApiIngestionEvent {
   review_note: string | null;
   received_at: string;
 }
+
+// ── CSV 백업·복원 (서버 계약: backend/app/api/v1/backups.py) ─────────────────────────────
+export interface BackupDownload {
+  blob: Blob;
+  filename: string;
+}
+
+export interface BackupPreview {
+  status: 'ok';
+  format_version: number;
+  schema_revision: string;
+  /** 백업 파일이 만들어진 UTC 시각(ISO 8601). */
+  created_at: string;
+  /** 20종 테이블별 데이터 행 수. */
+  tables: Record<string, number>;
+  total_rows: number;
+  /** 모든 테이블이 0건이라 복원해도 바뀌는 내용이 없음. */
+  no_change: boolean;
+  confirm_token: string;
+  expires_in_seconds: number;
+  message: string;
+}
+
+export interface BackupRestoreResult {
+  status: 'restored' | 'no_change';
+  tables: Record<string, number>;
+  total_rows: number;
+  message: string;
+}
