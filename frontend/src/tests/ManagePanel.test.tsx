@@ -42,14 +42,24 @@ beforeAll(() => {
     }),
   });
 });
+// 최소 fixture(이유): 백업·복원 탭의 인증 패널이 마운트 때 GET /owner-auth/status 를 부른다. 이 파일은 그 fetch 를 지정하지 않아
+// 첫 상태 조회 실패가 암묵적이었고, 이제 첫 조회 실패/진행 중에는 미리보기·복원이 막히므로 실제 서버 계약의 7개 필드
+// disabled-status 응답(기능 꺼짐)을 명시한다. 가상 합성 응답이며, 예상 밖 fetch 는 숨기지 않고 실패하도록 둔다(이 URL 외에는 오류).
+const OWNER_OFF = { enabled: false, authenticated: false, code_sent: false, recipient: null, expires_at: null, retry_after_seconds: 0, csrf_token: null };
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url) === '/api/v1/owner-auth/status') {
+      return new Response(JSON.stringify(OWNER_OFF), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`예상 밖 fetch: ${String(url)}`);
+  }));
   m.getAccounts.mockResolvedValue([acc(1, '급여계좌', true)]);
   m.getCategories.mockResolvedValue([cat(1, '월세', true), cat(2, '취미', false)]);
   m.getBudgetPeriods.mockResolvedValue([]);
   m.getBudgetCorrections.mockResolvedValue([]);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const rowOf = async (name: string) => (await screen.findByText(name, { selector: 'td, td *' })).closest('tr') as HTMLElement;
 
@@ -133,6 +143,7 @@ describe('ManagePanel 백업·복원 탭', () => {
 
   async function runRestore() {
     await openTab('백업·복원');
+    await screen.findByTestId('owner-auth-disabled');   // 첫 상태 조회가 끝나야 미리보기를 시작할 수 있다
     const file = new File([new Uint8Array([80, 75])], 'finance-backup.zip', { type: 'application/zip' });
     fireEvent.change(await screen.findByLabelText('백업 ZIP 파일 선택'), { target: { files: [file] } });
     fireEvent.click(screen.getByRole('button', { name: /미리보기/ }));

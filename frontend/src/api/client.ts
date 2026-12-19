@@ -1,4 +1,6 @@
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1';
+/** 인증 API 모듈이 같은 기준 경로를 쓰도록 노출한다(요청 로직은 공유하지 않는다). */
+export const API_BASE = BASE;
 
 export class ApiError extends Error {
   status: number;
@@ -77,6 +79,12 @@ async function binaryRequest(path: string, init?: RequestInit): Promise<Response
   return res;
 }
 
+/** 이메일 인증 세션의 CSRF 토큰(메모리에만 둔다. 저장소·쿠키에 쓰지 않는다). 백업 바이너리 POST 에만 붙는다. */
+let backupCsrfToken: string | null = null;
+export function setBackupCsrfToken(token: string | null): void {
+  backupCsrfToken = token ? token : null;
+}
+
 const DEFAULT_ZIP_NAME = 'finance-backup.zip';
 
 /** Content-Disposition의 filename을 읽어 경로 조각·제어문자를 제거한다. 안전한 .zip 이름이 아니면 기본 이름. */
@@ -113,7 +121,7 @@ export const api = {
   },
   /** ZIP 원본을 본문으로 보내고 JSON 성공 응답(검증 전 unknown)을 돌려준다. 자동 재시도 없음. */
   postBinary: async (path: string, body: Blob, headers?: Record<string, string>): Promise<unknown> => {
-    const res = await binaryRequest(path, { method: 'POST', body, headers: { 'Content-Type': 'application/zip', ...headers } });
+    const res = await binaryRequest(path, { method: 'POST', body, headers: { 'Content-Type': 'application/zip', ...headers, ...(backupCsrfToken ? { 'X-CSRF-Token': backupCsrfToken } : {}) } });
     try { return await res.json(); } catch { throw new BinaryApiError('malformed', res.status, null, '응답을 읽을 수 없습니다.'); }
   },
 };

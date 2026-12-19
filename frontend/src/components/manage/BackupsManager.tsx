@@ -3,6 +3,7 @@ import { Alert, Button, Checkbox, Typography } from 'antd';
 import { downloadBackup, previewBackup, restoreBackup } from '../../api';
 import { BinaryApiError } from '../../api/client';
 import type { BackupPreview, BackupRestoreResult } from '../../api/types';
+import { OwnerAuthPanel, type OwnerAuthGuard, type OwnerSessionReason } from './OwnerAuthPanel';
 
 const { Text } = Typography;
 
@@ -25,12 +26,17 @@ interface Notice { title: string; detail?: string; hint?: string; unknown?: bool
 const NOTHING_WRITTEN = new Set([
   'confirm_required', 'bad_token', 'token_file_mismatch', 'token_expired', 'not_empty', 'state_changed', 'busy',
   'schema_mismatch', 'unsupported_db', 'too_large', 'invalid_api_key', 'backup_disabled',
+  'owner_auth_required', 'owner_auth_expired', 'owner_csrf_failed', 'owner_origin_forbidden',
   'bad_zip', 'bad_manifest', 'bad_tables', 'bad_csv', 'bad_value', 'bad_reference', 'checksum', 'duplicate', 'unsupported_version',
 ]);
 const FILE_ERRORS = new Set(['bad_zip', 'bad_manifest', 'bad_tables', 'bad_csv', 'bad_value', 'bad_reference', 'checksum', 'duplicate', 'unsupported_version']);
 
 const AUTH_HINT = '이 화면에는 키를 입력하는 곳이 없습니다. 접속 경로(프록시/로그인) 쪽 인증 설정을 확인해 주세요.';
 const REPREVIEW = '이 미리보기 확인은 사용이 끝났습니다. 다시 하려면 새로 미리보기를 해 주세요.';
+const OWNER_HINT = '위 "이메일 인증"에서 인증번호를 받아 인증한 뒤 다시 시도해 주세요.';
+const SECURITY_HINT = '인증 상태를 다시 읽었습니다. 필요하면 다시 인증한 뒤 시도해 주세요(자동으로 다시 보내지 않습니다).';
+/** 이 코드를 받으면 인증 패널이 서버 상태를 다시 읽는다(GET 만. 백업 요청은 재전송하지 않는다). */
+const OWNER_REFRESH = new Set(['owner_auth_required', 'owner_auth_expired', 'owner_csrf_failed']);
 
 /** 오류를 화면용 안내로 바꾼다. 복원에서 결과를 알 수 없는 경우(unknown)는 실패/변경 없음으로 단정하지 않는다. */
 function explainError(e: unknown, phase: Phase): Notice {
@@ -41,6 +47,9 @@ function explainError(e: unknown, phase: Phase): Notice {
   const hint = phase === 'restore' ? REPREVIEW : undefined;
 
   if (phase === 'download') {
+    if (code === 'owner_auth_required') return { title: '이메일 인증이 필요합니다. 백업 파일을 받지 못했습니다.', detail: server, hint: OWNER_HINT };
+    if (code === 'owner_auth_expired') return { title: '인증 시간이 지났습니다. 백업 파일을 받지 못했습니다.', detail: server, hint: OWNER_HINT };
+    if (code === 'owner_csrf_failed' || code === 'owner_origin_forbidden') return { title: '보안 확인에 실패해 백업 파일을 받지 못했습니다.', detail: server, hint: SECURITY_HINT };
     if (status === 401 || code === 'invalid_api_key') return { title: '인증이 필요합니다. 백업 파일을 받지 못했습니다.', detail: server, hint: AUTH_HINT };
     if (code === 'backup_disabled') return { title: '백업 기능이 꺼져 있습니다. 백업 파일을 받지 못했습니다.', detail: server };
     return { title: '백업 파일을 받지 못했습니다.', detail: server ?? err?.message ?? '알 수 없는 오류입니다.', hint: '잠시 후 다시 시도해 주세요.' };
@@ -63,6 +72,9 @@ function explainError(e: unknown, phase: Phase): Notice {
   if (!err) return { title: '알 수 없는 오류가 났습니다.', hint };
   if (err.kind === 'malformed') return { title: '서버 응답 형식이 올바르지 않아 결과를 사용하지 않았습니다.', detail: '미리보기는 아무것도 저장하지 않습니다. 잠시 후 다시 시도해 주세요.' };
   if (err.kind === 'network') return { title: '서버에 연결하지 못했습니다.', detail: '미리보기는 아무것도 저장하지 않습니다.' };
+  if (code === 'owner_auth_required') return { title: '이메일 인증이 필요합니다.', detail: server, hint: [OWNER_HINT, hint].filter(Boolean).join(' ') };
+  if (code === 'owner_auth_expired') return { title: '인증 시간이 지났습니다.', detail: server, hint: [OWNER_HINT, hint].filter(Boolean).join(' ') };
+  if (code === 'owner_csrf_failed' || code === 'owner_origin_forbidden') return { title: '보안 확인에 실패해 요청하지 않았습니다.', detail: server, hint: [SECURITY_HINT, hint].filter(Boolean).join(' ') };
   if (status === 401 || code === 'invalid_api_key') return { title: '인증이 필요합니다.', detail: server, hint: [AUTH_HINT, hint].filter(Boolean).join(' ') };
   if (code === 'backup_disabled') return { title: '백업 기능이 꺼져 있습니다.', detail: server ?? '서버에 API 키가 설정되지 않았습니다.', hint };
   if (status === 403) return { title: '이 작업을 할 권한이 없습니다.', detail: server, hint };
@@ -100,9 +112,17 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<Notice | null>(null);
+  // 인증 패널 연동: 서버 상태 재조회 요청 신호, 복원 요청 처리 중 인증 상태가 바뀌었는지 여부.
+  const [authRefresh, setAuthRefresh] = useState(0);
+  const [sessionChangedDuringRestore, setSessionChangedDuringRestore] = useState(false);
+  // 인증 상태를 알 수 없음(상태 GET 실패): 성공한 재확인 전에는 새 미리보기·복원을 시작하지 않는다.
+  const [authUnknown, setAuthUnknown] = useState(false);
 
   // 동기 guard: state 갱신 전의 연속 클릭도 막는다.
   const busyRef = useRef<'preview' | 'restore' | null>(null);
+  const authUnknownRef = useRef(false);
+  // 인증 패널과 공유하는 동기 guard: 먼저 눌린 쪽(복원 또는 로그아웃/인증 작업)이 렌더 전에도 상대를 막는다.
+  const authGuardRef = useRef<OwnerAuthGuard>({ restoring: false, authBusy: null, checking: 0 });
   const downloadingRef = useRef(false);
   // 세대 번호: 파일 교체/취소/새 미리보기/언마운트 때 올려서 늦게 온 응답을 버린다.
   const genRef = useRef(0);
@@ -127,6 +147,36 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
     setOutcome(null);
   }
 
+  /** 인증 코드 오류를 받으면 패널이 서버 상태를 GET 으로 다시 읽게 한다. 백업 요청은 재전송하지 않는다. */
+  function askAuthRefresh(e: unknown) {
+    if (e instanceof BinaryApiError && e.code && OWNER_REFRESH.has(e.code) && mountedRef.current) setAuthRefresh(n => n + 1);
+  }
+
+  /** 인증 세션이 시작·교체·종료되면 이전 미리보기/확인을 폐기한다. 복원 요청 처리 중이면 이미 보낸 요청은 건드리지 않고 알림만 둔다. */
+  function handleSessionChange(e: { reason: OwnerSessionReason }) {
+    if (!mountedRef.current) return;
+    if (e.reason === 'recovered') {                       // 상태 조회에 성공: 이제 새 미리보기를 시작할 수 있다(폐기된 이전 것은 되살리지 않는다).
+      authUnknownRef.current = false;
+      setAuthUnknown(false);
+      return;
+    }
+    if (e.reason === 'unknown') { authUnknownRef.current = true; setAuthUnknown(true); }
+    if (busyRef.current === 'restore') { setSessionChangedDuringRestore(true); return; }
+    if (armedRef.current === null && busyRef.current !== 'preview') return; // 버릴 미리보기/확인이 없으면 기존 화면(오류·결과)을 그대로 둔다.
+    invalidate();
+    busyRef.current = null;
+    setBusy(null);
+    setNotice(e.reason === 'unknown' ? {
+      title: '인증 상태를 확인하지 못해 이전 미리보기와 최종 확인을 폐기했습니다.',
+      detail: '복원 요청은 보내지 않았습니다.',
+      hint: '위 "다시 확인"으로 인증 상태를 확인한 뒤 새로 미리보기를 해 주세요. 선택한 파일은 그대로 남아 있습니다.',
+    } : {
+      title: '인증 상태가 바뀌어 이전 미리보기와 최종 확인을 폐기했습니다.',
+      detail: '복원 요청은 보내지 않았습니다.',
+      hint: '인증을 마친 뒤 새로 미리보기를 해 주세요. 선택한 파일은 그대로 남아 있습니다.',
+    });
+  }
+
   async function handleDownload() {
     if (downloadingRef.current) return;
     downloadingRef.current = true;
@@ -148,6 +198,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
       }
     } catch (e) {
       if (mountedRef.current) setDownloadNotice(explainError(e, 'download'));
+      askAuthRefresh(e);
     } finally {
       downloadingRef.current = false;
       if (mountedRef.current) setDownloading(false);
@@ -171,7 +222,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   }
 
   async function handlePreview() {
-    if (busyRef.current || !file) return;
+    if (busyRef.current || !file || authUnknownRef.current) return;
     invalidate();
     const gen = genRef.current;
     const target = file;
@@ -186,6 +237,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
     } catch (e) {
       if (gen !== genRef.current) return;
       setNotice(explainError(e, 'preview'));
+      askAuthRefresh(e);
     } finally {
       if (gen === genRef.current) {
         busyRef.current = null;
@@ -196,9 +248,20 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
 
   async function handleRestore() {
     const a = armedRef.current;
-    if (busyRef.current || !a || !agreed || a.gen !== genRef.current || a.file !== file) return;
+    if (busyRef.current || !a || !agreed || a.gen !== genRef.current || a.file !== file || authUnknownRef.current) return;
+    // 인증 작업(로그아웃·번호 확인 등)이나 상태 재확인(GET)이 이미 진행 중이면 복원을 시작하지 않는다.
+    // 미리보기·최종 확인은 그대로 두고(요청을 보내지 않았으므로) 사용자가 끝난 뒤 다시 누르게 한다.
+    if (authGuardRef.current.authBusy !== null || authGuardRef.current.checking > 0) {
+      setNotice({
+        title: '인증 작업 또는 상태 확인이 진행 중이라 복원을 시작하지 않았습니다.',
+        detail: '복원 요청은 보내지 않았습니다.',
+        hint: '진행 중인 인증 작업이 끝난 뒤 다시 눌러 주세요. 인증 상태가 바뀌면 이전 미리보기는 자동으로 폐기됩니다.',
+      });
+      return;
+    }
     armedRef.current = null; // 토큰은 한 번만: 어떤 결과든 이 토큰으로 다시 보내지 않는다.
     busyRef.current = 'restore';
+    authGuardRef.current.restoring = true;       // 렌더 전에도 인증 패널의 로그아웃·번호 요청·확인을 막는다.
     setBusy('restore');
     setArmed(false);
     setNotice(null);
@@ -223,11 +286,14 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
       }
     } catch (e) {
       failure = explainError(e, 'restore');
+      askAuthRefresh(e);
     } finally {
       busyRef.current = null;
+      authGuardRef.current.restoring = false;
     }
     if (!mountedRef.current) return;
     setBusy(null);
+    setSessionChangedDuringRestore(false);
     setPreview(null);
     setAgreed(false);
     setOutcome(next);
@@ -241,10 +307,12 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   }
 
   const restoring = busy === 'restore';
-  const canRestore = armed && agreed && busy === null && preview !== null;
+  const canRestore = armed && agreed && busy === null && preview !== null && !authUnknown;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 720 }}>
+      <OwnerAuthPanel locked={restoring} guard={authGuardRef} refreshSignal={authRefresh} onSessionChange={handleSessionChange} />
+
       <section>
         <Text strong>1. 백업 내려받기</Text>
         <div style={{ margin: '6px 0 8px' }}>
@@ -276,12 +344,23 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
             onChange={handleFile}
             disabled={busy !== null}
           />
-          <Button onClick={handlePreview} disabled={!file || busy !== null} loading={busy === 'preview'}>미리보기(저장 안 함)</Button>
+          <Button onClick={handlePreview} disabled={!file || busy !== null || authUnknown} loading={busy === 'preview'}>미리보기(저장 안 함)</Button>
           <Button onClick={handleCancel} disabled={!file || restoring}>선택 취소</Button>
         </div>
         {file && (
           <div data-testid="backup-selected-file" style={{ marginTop: 6 }}>
             <Text type="secondary">선택한 파일: {file.name}</Text>
+          </div>
+        )}
+
+        {restoring && sessionChangedDuringRestore && (
+          <div data-testid="backup-restore-session-note" style={{ marginTop: 10 }}>
+            <Alert
+              type="warning"
+              showIcon
+              title="복원 요청을 처리하는 동안 인증 상태가 바뀌었거나 확인되지 않았습니다(만료·로그아웃·교체·상태 확인 실패)."
+              description="이미 보낸 복원 요청은 취소된 것이 아닙니다. 서버의 응답을 기다리는 중이며, 결과가 나오기 전에는 저장됐다고도 안 됐다고도 판단하지 마세요. 요청을 다시 보내지 않습니다."
+            />
           </div>
         )}
 

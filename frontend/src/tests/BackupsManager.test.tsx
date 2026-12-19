@@ -1,5 +1,6 @@
+import { StrictMode } from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, within, act } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 vi.mock('../api', () => ({
@@ -54,8 +55,13 @@ beforeAll(() => {
     }),
   });
 });
+// 기존 시험 fixture 최소 갱신(이유): BackupsManager 가 이제 마운트 때 GET /owner-auth/status 를 한 번 부른다.
+// 기존 시험은 이메일 인증과 무관하므로 실제 서버 계약대로 '기능 꺼짐' 응답(enabled=false, 나머지 false/null/0)을 돌려주는 가짜 fetch 를 기본으로 둔다.
+// 각 시험이 자기 fetch 를 stubGlobal 로 다시 지정하는 경우에는 그쪽이 우선한다. 기존 단언은 하나도 바꾸지 않았다.
+const OWNER_OFF = { enabled: false, authenticated: false, code_sent: false, recipient: null, expires_at: null, retry_after_seconds: 0, csrf_token: null };
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(OWNER_OFF), { status: 200, headers: { 'Content-Type': 'application/json' } })));
   clicked = [];
   URL.createObjectURL = vi.fn(() => 'blob:synthetic-1');
   URL.revokeObjectURL = vi.fn();
@@ -65,6 +71,13 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+// 기존 시험 fixture 추가 갱신(이유): 인증 패널의 첫 상태 조회가 끝나기 전에는 이제 미리보기가 의도적으로 막힌다(최초 unknown 가드).
+// 기존 시험은 '기능 꺼짐' 응답을 즉시 받는다고 가정했으므로, 첫 조회 완료(꺼짐 안내 표시)를 기다린 뒤 시작하는 render 도우미를 쓴다. 기존 단언은 바꾸지 않았다.
+async function renderSettled(ui: React.ReactElement) {
+  const out = render(ui);
+  await screen.findByTestId('owner-auth-disabled');
+  return out;
+}
 const input = () => screen.getByLabelText('백업 ZIP 파일 선택') as HTMLInputElement;
 const pick = (f: File) => fireEvent.change(input(), { target: { files: [f] } });
 const previewBtn = () => screen.getByRole('button', { name: /미리보기/ });
@@ -280,7 +293,7 @@ describe('백업 API 함수(fetch 계약)', () => {
 describe('BackupsManager 다운로드', () => {
   it('내려받기: 서버 파일명으로 저장하고 Blob URL을 정리한다', async () => {
     m.downloadBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'finance-backup-20261218T030405Z.zip' });
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
     await waitFor(() => expect(clicked).toHaveLength(1));
     expect(clicked[0].download).toBe('finance-backup-20261218T030405Z.zip');
@@ -292,7 +305,7 @@ describe('BackupsManager 다운로드', () => {
   it('내려받기 연타는 요청 1번만 보낸다', async () => {
     const d = deferred<{ blob: Blob; filename: string }>();
     m.downloadBackup.mockReturnValue(d.promise);
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     const btn = screen.getByRole('button', { name: /내려받기/ });
     fireEvent.click(btn); fireEvent.click(btn);
     expect(m.downloadBackup).toHaveBeenCalledTimes(1);
@@ -302,7 +315,7 @@ describe('BackupsManager 다운로드', () => {
 
   it('내려받기 실패: 안내를 보이고 파일/URL을 만들지 않으며, 다시 누르면 재시도된다', async () => {
     m.downloadBackup.mockRejectedValueOnce(httpErr(403, 'backup_disabled', 'API_KEY 가 설정되지 않아 백업 기능을 사용할 수 없습니다.'));
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
     expect(await screen.findByTestId('backup-download-error')).toHaveTextContent('백업 기능이 꺼져 있습니다');
     expect(URL.createObjectURL).not.toHaveBeenCalled();
@@ -315,7 +328,7 @@ describe('BackupsManager 다운로드', () => {
 
   it('내려받기 네트워크 실패도 안내한다', async () => {
     m.downloadBackup.mockRejectedValueOnce(new BinaryApiError('network', 0, null, '서버 응답을 받지 못했습니다.'));
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
     expect(await screen.findByTestId('backup-download-error')).toHaveTextContent('파일을 받지 못했습니다');
   });
@@ -323,7 +336,7 @@ describe('BackupsManager 다운로드', () => {
 
 describe('BackupsManager 미리보기', () => {
   it('파일 선택만으로는 서버를 부르지 않고, 미리보기에서 20종 건수와 UTC 시각을 보여 준다', async () => {
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     const f = zip();
     pick(f);
     expect(m.previewBackup).not.toHaveBeenCalled();
@@ -343,7 +356,7 @@ describe('BackupsManager 미리보기', () => {
   });
 
   it('전부 0건인 백업은 빈 상태를 설명한다', async () => {
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     await previewed(zip(), mkPreview({ tables: mkTables(), total_rows: 0, no_change: true }));
     expect(screen.getByTestId('backup-preview')).toHaveTextContent('모두 0건');
     expect(screen.getByTestId('backup-preview')).toHaveTextContent('바뀌는 내용이 없습니다');
@@ -352,7 +365,7 @@ describe('BackupsManager 미리보기', () => {
   it('미리보기 중복 클릭은 1번만 보내고, 진행 중에는 파일 교체가 막힌다', async () => {
     const d = deferred<ReturnType<typeof mkPreview>>();
     m.previewBackup.mockReturnValue(d.promise);
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     const f1 = zip('a.zip');
     pick(f1);
     fireEvent.click(previewBtn()); fireEvent.click(previewBtn());
@@ -375,7 +388,7 @@ describe('BackupsManager 미리보기', () => {
     ['malformed', new BinaryApiError('malformed', 200, null, 'x'), '응답 형식이 올바르지 않아'],
   ])('미리보기 오류 %s는 구분된 안내를 보이고 복원 단추가 생기지 않는다', async (_n, err, text) => {
     m.previewBackup.mockRejectedValueOnce(err);
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     pick(zip());
     fireEvent.click(previewBtn());
     expect(await screen.findByTestId('backup-error')).toHaveTextContent(text);
@@ -386,7 +399,7 @@ describe('BackupsManager 미리보기', () => {
 
   it('401 안내는 키 입력창을 만들지 않고 접속 경로 인증을 확인하라고 안내한다', async () => {
     m.previewBackup.mockRejectedValueOnce(httpErr(401, 'invalid_api_key', 'Invalid or missing API key'));
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     pick(zip());
     fireEvent.click(previewBtn());
     expect(await screen.findByTestId('backup-error')).toHaveTextContent('키를 입력하는 곳이 없습니다');
@@ -397,7 +410,7 @@ describe('BackupsManager 미리보기', () => {
 
 describe('BackupsManager 무효화·경합', () => {
   it('파일을 바꾸면 이전 미리보기·최종 확인이 사라지고 새 미리보기 전에는 복원할 수 없다', async () => {
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     await previewed();
     fireEvent.click(confirmBox());
     expect(restoreBtn()).toBeEnabled();
@@ -412,7 +425,7 @@ describe('BackupsManager 무효화·경합', () => {
   });
 
   it('선택 취소는 파일·미리보기·확인을 모두 지운다', async () => {
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(screen.getByRole('button', { name: /선택 취소/ }));
@@ -423,7 +436,7 @@ describe('BackupsManager 무효화·경합', () => {
   });
 
   it('같은 파일로 새 미리보기를 시작하면 이전 확인이 풀리고 새 토큰만 쓰인다', async () => {
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     const file = await previewed();
     fireEvent.click(confirmBox());
     const d = deferred<ReturnType<typeof mkPreview>>();
@@ -445,7 +458,7 @@ describe('BackupsManager 무효화·경합', () => {
     const d1 = deferred<ReturnType<typeof mkPreview>>();
     const d2 = deferred<ReturnType<typeof mkPreview>>();
     m.previewBackup.mockReturnValueOnce(d1.promise).mockReturnValueOnce(d2.promise);
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     pick(zip('old.zip'));
     fireEvent.click(previewBtn());
     fireEvent.click(screen.getByRole('button', { name: /선택 취소/ }));
@@ -468,7 +481,7 @@ describe('BackupsManager 무효화·경합', () => {
   it('취소한 미리보기의 늦은 오류는 화면에 나타나지 않는다', async () => {
     const d1 = deferred<ReturnType<typeof mkPreview>>();
     m.previewBackup.mockReturnValueOnce(d1.promise);
-    render(<BackupsManager />);
+    await renderSettled(<BackupsManager />);
     pick(zip());
     fireEvent.click(previewBtn());
     fireEvent.click(screen.getByRole('button', { name: /선택 취소/ }));
@@ -484,7 +497,7 @@ describe('BackupsManager 복원', () => {
     const d = deferred<ReturnType<typeof mkRestore>>();
     m.restoreBackup.mockReturnValue(d.promise);
     const onRestored = vi.fn();
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     const file = await previewed();
     fireEvent.click(restoreBtn()!);
     expect(m.restoreBackup).not.toHaveBeenCalled();
@@ -506,7 +519,7 @@ describe('BackupsManager 복원', () => {
   it('no_change는 변경 없음으로 구분하고 상위 알림을 부르지 않는다', async () => {
     m.restoreBackup.mockResolvedValue(mkRestore({ status: 'no_change', total_rows: 0, tables: mkTables(), message: '빈 백업이라 변경된 내용이 없습니다.' }));
     const onRestored = vi.fn();
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed(zip(), mkPreview({ tables: mkTables(), total_rows: 0, no_change: true }));
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -519,7 +532,7 @@ describe('BackupsManager 복원', () => {
   it('복원 성공 후 알림 callback이 던져도 성공으로 남고 다시 복원하라고 하지 않는다', async () => {
     m.restoreBackup.mockResolvedValue(mkRestore());
     const onRestored = vi.fn(() => { throw new Error('boom'); });
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -544,7 +557,7 @@ describe('BackupsManager 복원', () => {
   ])('복원 오류 %s: 구분 안내 + 변경 없음 + 토큰 소진(재전송 불가, 새 미리보기 필요)', async (_n, err, text) => {
     m.restoreBackup.mockRejectedValue(err);
     const onRestored = vi.fn();
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -567,7 +580,7 @@ describe('BackupsManager 복원', () => {
   ])('복원 %s: 저장 실패/변경 없음으로 단정하지 않고 상태 확인을 안내하며 자동 재전송하지 않는다', async (_n, err) => {
     m.restoreBackup.mockRejectedValue(err);
     const onRestored = vi.fn();
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -584,7 +597,7 @@ describe('BackupsManager 복원', () => {
   // ── 보완 3: 상위 callback의 Promise 반환을 await/catch. 조회 실패는 복원 성공과 분리 ──
   const restoreOnce = async (onRestored: () => unknown, res = mkRestore()) => {
     m.restoreBackup.mockResolvedValue(res);
-    render(<BackupsManager onRestored={onRestored as () => void} />);
+    await renderSettled(<BackupsManager onRestored={onRestored as () => void} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -641,7 +654,7 @@ describe('BackupsManager 복원', () => {
   it('no_change는 callback을 부르지 않고, restore 실패는 callback 없이 복원 오류로 표시한다', async () => {
     const onRestored = vi.fn(() => Promise.reject(new Error('x')));
     m.restoreBackup.mockResolvedValue(mkRestore({ status: 'no_change', total_rows: 0, tables: mkTables() }));
-    const { unmount } = render(<BackupsManager onRestored={onRestored} />);
+    const { unmount } = await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed(zip(), mkPreview({ tables: mkTables(), total_rows: 0, no_change: true }));
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -649,7 +662,7 @@ describe('BackupsManager 복원', () => {
     unmount();
     cleanup();
     m.restoreBackup.mockRejectedValue(httpErr(409, 'not_empty', '기존 데이터'));
-    render(<BackupsManager onRestored={onRestored} />);
+    await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
@@ -671,12 +684,524 @@ describe('BackupsManager 복원', () => {
     const d = deferred<ReturnType<typeof mkRestore>>();
     m.restoreBackup.mockReturnValue(d.promise);
     const onRestored = vi.fn();
-    const { unmount } = render(<BackupsManager onRestored={onRestored} />);
+    const { unmount } = await renderSettled(<BackupsManager onRestored={onRestored} />);
     await previewed();
     fireEvent.click(confirmBox());
     fireEvent.click(restoreBtn()!);
     unmount();
     d.resolve(mkRestore());
     await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1)); // 확정된 복원 성공은 알린다
+  });
+});
+
+// ── 이메일 소유자 인증 연결(B). 실제 ownerAuth 코드 + 가짜 fetch. 실브라우저/실서버/실메일 시험이 아니다. ──
+describe('BackupsManager 이메일 인증 연결', () => {
+  const ojson = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+  const iso = (ms: number) => new Date(Date.now() + ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const unauth = (over: Record<string, unknown> = {}) => ({ ...OWNER_OFF, enabled: true, recipient: 'zo***@naver.com', csrf_token: 'csrf-A', ...over });
+  const sentSt = (over: Record<string, unknown> = {}) => unauth({ code_sent: true, expires_at: '2099-12-19T03:05:00Z', ...over });
+  const authedSt = (over: Record<string, unknown> = {}) => unauth({ authenticated: true, expires_at: '2099-12-19T03:10:00Z', csrf_token: 'csrf-S1', ...over });
+
+  type H = ReturnType<typeof vi.fn<() => Response | Promise<Response>>>;
+  function ownerFetch() {
+    const r: Record<'status' | 'request' | 'verify' | 'logout' | 'other', H> = {
+      status: vi.fn(), request: vi.fn(), verify: vi.fn(), logout: vi.fn(), other: vi.fn(() => ojson({ status: 'ok' })),
+    };
+    const f = vi.fn(async (url: string) => {
+      const t = String(url).split('/owner-auth/')[1];
+      const k = t === undefined ? 'other' : t === 'status' ? 'status' : t === 'request-code' ? 'request' : t === 'verify-code' ? 'verify' : 'logout';
+      const res = r[k]();
+      if (!res) throw new Error(`응답 미지정: ${k}`);
+      return res;
+    });
+    vi.stubGlobal('fetch', f);
+    const statusCalls = () => f.mock.calls.filter(c => c[0] === '/api/v1/owner-auth/status').length;
+    const posts = () => f.mock.calls.filter(c => (c as unknown as [string, RequestInit])[1]?.method === 'POST').map(c => c[0] as string);
+    return { r, f, statusCalls, posts };
+  }
+  const logoutBtn = () => screen.getByRole('button', { name: /로그아웃/ });
+  const panel = () => screen.getByTestId('owner-auth-panel');
+
+  it('인증 기능이 꺼져 있어도 패널은 꺼짐 안내만 보이고, 내려받기·미리보기 흐름은 그대로 동작한다', async () => {
+    m.downloadBackup.mockResolvedValue({ blob: new Blob(['z']), filename: 'a.zip' });
+    render(<BackupsManager />);
+    expect(await screen.findByTestId('owner-auth-disabled')).toHaveTextContent('이메일 인증이 꺼져 있습니다');
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    await waitFor(() => expect(clicked).toHaveLength(1));
+    await previewed();
+    expect(screen.getByTestId('backup-preview')).toBeInTheDocument();
+  });
+
+  it('로그아웃하면 미리보기·최종 확인이 폐기되고 복원 요청은 나가지 않는다. 파일은 유지, 새 인증 후 새 미리보기만 복원에 쓰인다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const file = zip();
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed(file);
+    fireEvent.click(confirmBox());
+    expect(restoreBtn()).toBeEnabled();
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth({ csrf_token: 'csrf-B' })));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('backup-preview')).toBeNull());
+    expect(restoreBtn()).toBeNull();
+    expect(screen.getByTestId('backup-error')).toHaveTextContent('인증 상태가 바뀌어');
+    expect(screen.getByTestId('backup-error')).toHaveTextContent('새로 미리보기');
+    expect(screen.getByTestId('backup-selected-file')).toHaveTextContent(file.name);
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+    expect(posts()).toEqual(['/api/v1/owner-auth/logout']);
+    // 새 인증
+    await waitFor(() => expect(screen.getByRole('button', { name: /인증번호.*받기/ })).toBeEnabled());
+    r.request.mockImplementation(() => ojson(sentSt({ csrf_token: 'csrf-B' })));
+    fireEvent.click(screen.getByRole('button', { name: /인증번호.*받기/ }));
+    const codeBox = await screen.findByLabelText('인증번호 6자리');
+    fireEvent.change(codeBox, { target: { value: '123456' } });
+    r.verify.mockImplementation(() => ojson(authedSt({ csrf_token: 'csrf-S2' })));
+    fireEvent.click(screen.getByRole('button', { name: /인증 확인/ }));
+    await screen.findByTestId('owner-auth-authed');
+    expect(m.previewBackup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('backup-preview')).toBeNull();
+    m.previewBackup.mockResolvedValueOnce(mkPreview({ confirm_token: 'tok-synthetic-AFTER-REAUTH' }));
+    fireEvent.click(previewBtn());
+    await screen.findByTestId('backup-preview');
+    expect((confirmBox() as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(confirmBox());
+    m.restoreBackup.mockResolvedValue(mkRestore());
+    fireEvent.click(restoreBtn()!);
+    await waitFor(() => expect(m.restoreBackup).toHaveBeenCalledTimes(1));
+    expect(m.restoreBackup).toHaveBeenCalledWith(file, 'tok-synthetic-AFTER-REAUTH');
+  });
+
+  it('인증 세션이 있는 동안만 실제 백업 POST 에 CSRF 가 붙고, 로그아웃하면 붙지 않는다', async () => {
+    const { r, f } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const { api: client } = await vi.importActual<typeof import('../api/client')>('../api/client');
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await client.postBinary('/backups/preview', new Blob(['x']));
+    const hdr = () => new Headers((f.mock.calls[f.mock.calls.length - 1] as unknown as [string, RequestInit])[1].headers).get('X-CSRF-Token');
+    expect(hdr()).toBe('csrf-S1');
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    await client.postBinary('/backups/preview', new Blob(['x']));
+    expect(hdr()).toBeNull();
+  });
+
+  it('다른 탭에서 세션이 교체되면(CSRF 달라짐) 기존 미리보기를 폐기한다', async () => {
+    const { r, statusCalls } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    r.status.mockImplementation(() => ojson(authedSt({ csrf_token: 'csrf-S-OTHER' })));
+    m.downloadBackup.mockRejectedValueOnce(httpErr(403, 'owner_csrf_failed', '서버:owner_csrf_failed'));
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    expect(await screen.findByTestId('backup-download-error')).toHaveTextContent('보안 확인');
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    await waitFor(() => expect(screen.queryByTestId('backup-preview')).toBeNull());
+    expect(restoreBtn()).toBeNull();
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+  });
+
+  it('인증 필요(401 owner_auth_required) 오류: 이메일 인증 안내 + 상태 재조회, 키 입력창은 만들지 않는다', async () => {
+    const { r, statusCalls } = ownerFetch();
+    r.status.mockImplementation(() => ojson(unauth()));
+    m.previewBackup.mockRejectedValueOnce(httpErr(401, 'owner_auth_required', '서버:owner_auth_required'));
+    render(<BackupsManager />);
+    await waitFor(() => expect(panel()).toHaveTextContent('인증이 필요합니다'));
+    pick(zip());
+    fireEvent.click(previewBtn());
+    const e = await screen.findByTestId('backup-error');
+    expect(e).toHaveTextContent('이메일 인증이 필요합니다');
+    expect(e).not.toHaveTextContent('키를 입력하는 곳이 없습니다');
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    expect(screen.queryByPlaceholderText(/키/)).toBeNull();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(restoreBtn()).toBeNull();
+  });
+
+  it('다운로드 중 인증 만료(401 owner_auth_expired)는 만료 안내를 보이고 재시도하지 않는다', async () => {
+    const { r, statusCalls } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    m.downloadBackup.mockRejectedValueOnce(httpErr(401, 'owner_auth_expired', '서버:owner_auth_expired'));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    expect(await screen.findByTestId('backup-download-error')).toHaveTextContent('인증 시간이 지났습니다');
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    expect(m.downloadBackup).toHaveBeenCalledTimes(1);
+    expect(clicked).toHaveLength(0);
+  });
+
+  it('복원 오류 owner_csrf_failed(403): 쓰기 전 거절로 안내하고 상태만 다시 읽으며 복원을 자동 재전송하지 않는다', async () => {
+    const { r, statusCalls } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    m.restoreBackup.mockRejectedValue(httpErr(403, 'owner_csrf_failed', '서버:owner_csrf_failed'));
+    const onRestored = vi.fn();
+    render(<BackupsManager onRestored={onRestored} />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    r.status.mockImplementation(() => ojson(authedSt({ csrf_token: 'csrf-S-NEW' })));
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    const e = await screen.findByTestId('backup-error');
+    expect(e).toHaveTextContent('보안 확인');
+    expect(e).toHaveTextContent('새로 미리보기');
+    expect(e).not.toHaveTextContent('저장 여부를 알 수 없습니다');
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(restoreBtn()).toBeNull();
+  });
+
+  it('복원 처리 중에는 로그아웃이 막히고(요청 없음), 끝나면 다시 열린다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementation(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    await waitFor(() => expect(logoutBtn()).toBeDisabled());
+    fireEvent.click(logoutBtn());
+    expect(panel()).toHaveTextContent('복원 처리 중');
+    expect(posts()).toHaveLength(0);
+    d.resolve(mkRestore());
+    await screen.findByTestId('backup-result');
+    await waitFor(() => expect(logoutBtn()).toBeEnabled());
+  });
+
+  it('복원 처리 중 인증 시간이 지나도 요청을 취소/미저장으로 단정하지 않고 완료를 그대로 표시한다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt({ expires_at: iso(2800) })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    const onRestored = vi.fn();
+    render(<BackupsManager onRestored={onRestored} />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    const note = await screen.findByTestId('backup-restore-session-note', undefined, { timeout: 4000 });
+    expect(note).toHaveTextContent('취소된 것이 아닙니다');
+    expect(note.textContent).not.toMatch(/취소되었|저장되지 않|복원에 실패|변경된 내용은 없습니다/);
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('backup-error')).toBeNull();
+    expect(screen.queryByTestId('backup-result')).toBeNull();
+    d.resolve(mkRestore());
+    expect(await screen.findByTestId('backup-result')).toHaveTextContent('복원이 끝났습니다');
+    expect(screen.queryByTestId('backup-restore-session-note')).toBeNull();
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+  }, 12000);
+
+  it('복원 처리 중 인증 시간이 지난 뒤 응답이 유실되면 기존대로 저장 여부 불명으로 처리하고 재전송하지 않는다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt({ expires_at: iso(2800) })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    await screen.findByTestId('backup-restore-session-note', undefined, { timeout: 4000 });
+    d.reject(new BinaryApiError('network', 0, null, '서버 응답을 받지 못했습니다.'));
+    const e = await screen.findByTestId('backup-error');
+    expect(e).toHaveTextContent('저장 여부를 알 수 없습니다');
+    expect(e.textContent).not.toMatch(/변경된 내용은 없습니다|저장되지 않았습니다|복원에 실패/);
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('backup-restore-session-note')).toBeNull();
+  }, 12000);
+
+  it('미리보기 응답을 기다리는 중 로그아웃하면 그 미리보기는 버려지고 늦게 온 응답이 화면에 나타나지 않는다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkPreview>>();
+    m.previewBackup.mockReturnValueOnce(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    pick(zip());
+    fireEvent.click(previewBtn());
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    expect(screen.getByTestId('backup-error')).toHaveTextContent('인증 상태가 바뀌어');
+    await waitFor(() => expect(previewBtn()).toBeEnabled());
+    d.resolve(mkPreview({ confirm_token: 'tok-synthetic-LATE' }));
+    await new Promise(res => setTimeout(res, 30));
+    expect(screen.queryByTestId('backup-preview')).toBeNull();
+    expect(restoreBtn()).toBeNull();
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+  });
+
+  it('복원이 끝난 뒤 로그아웃해도 이미 표시된 복원 결과는 지워지지 않는다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    m.restoreBackup.mockResolvedValue(mkRestore());
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    await screen.findByTestId('backup-result');
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    expect(screen.getByTestId('backup-result')).toHaveTextContent('복원이 끝났습니다');
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+  });
+
+  // ── 보완: 상태 알 수 없음 · 로그아웃↔복원 양방향 동시 가드 · 상태 재확인 경계 ──
+  const csrfOnBackupPost = async (f: ReturnType<typeof vi.fn>) => {
+    const { api: client } = await vi.importActual<typeof import('../api/client')>('../api/client');
+    await client.postBinary('/backups/preview', new Blob(['x']));
+    return new Headers((f.mock.calls[f.mock.calls.length - 1] as unknown as [string, RequestInit])[1].headers).get('X-CSRF-Token');
+  };
+
+  it('상태 재조회가 실패하면 알 수 없음: 이전 미리보기·최종 확인·백업 CSRF 를 쓰지 못하고, 확인에 성공해야 새 미리보기부터 다시 준비된다', async () => {
+    const { r, f, statusCalls, posts } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const file = zip();
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed(file);
+    fireEvent.click(confirmBox());
+    expect(restoreBtn()).toBeEnabled();
+    expect(await csrfOnBackupPost(f)).toBe('csrf-S1');
+    // 다운로드 중 CSRF 오류 → 패널이 상태를 다시 읽는데 그 GET 이 실패한다.
+    r.status.mockImplementation(() => { throw new TypeError('Failed to fetch'); });
+    m.downloadBackup.mockRejectedValueOnce(httpErr(403, 'owner_csrf_failed', '서버:owner_csrf_failed'));
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    await screen.findByTestId('owner-auth-error');
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    expect(panel()).toHaveTextContent('알 수 없');
+    expect(screen.queryByTestId('owner-auth-authed')).toBeNull();
+    expect(screen.queryByTestId('backup-preview')).toBeNull();          // 이전 미리보기·최종 확인 폐기
+    expect(restoreBtn()).toBeNull();
+    expect(previewBtn()).toBeDisabled();                                 // 상태 확인 전에는 새 미리보기도 시작하지 않는다
+    expect(screen.getByTestId('backup-selected-file')).toHaveTextContent(file.name);
+    expect(await csrfOnBackupPost(f)).toBeNull();
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+    expect(posts().filter(p => p.includes('/owner-auth/'))).toHaveLength(0);   // (위 csrfOnBackupPost 의 시험용 백업 POST 는 제외)
+    // 상태 확인 성공 → 그 뒤에만 재준비
+    r.status.mockImplementation(() => ojson(authedSt({ csrf_token: 'csrf-S3' })));
+    fireEvent.click(screen.getByRole('button', { name: /다시 확인/ }));
+    await screen.findByTestId('owner-auth-authed');
+    await waitFor(() => expect(previewBtn()).toBeEnabled());
+    expect(screen.queryByTestId('backup-preview')).toBeNull();           // 이전 미리보기는 되살아나지 않는다
+    expect(await csrfOnBackupPost(f)).toBe('csrf-S3');
+    m.previewBackup.mockResolvedValueOnce(mkPreview({ confirm_token: 'tok-synthetic-AFTER-UNKNOWN' }));
+    fireEvent.click(previewBtn());
+    await screen.findByTestId('backup-preview');
+    fireEvent.click(confirmBox());
+    m.restoreBackup.mockResolvedValue(mkRestore());
+    fireEvent.click(restoreBtn()!);
+    await waitFor(() => expect(m.restoreBackup).toHaveBeenCalledWith(file, 'tok-synthetic-AFTER-UNKNOWN'));
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+  });
+
+  it('복원 요청을 이미 보낸 뒤 상태 확인이 실패해도 그 요청을 취소/실패/미저장으로 바꾸지 않고, 완료 응답은 완료로 표시한다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt({ expires_at: iso(1800) })));
+    r.status.mockImplementation(() => { throw new TypeError('Failed to fetch'); });
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    const onRestored = vi.fn();
+    render(<BackupsManager onRestored={onRestored} />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    const note = await screen.findByTestId('backup-restore-session-note', undefined, { timeout: 4000 });
+    expect(note).toHaveTextContent('취소된 것이 아닙니다');
+    expect(screen.queryByTestId('backup-error')).toBeNull();
+    expect(screen.queryByTestId('backup-result')).toBeNull();
+    d.resolve(mkRestore());
+    expect(await screen.findByTestId('backup-result')).toHaveTextContent('복원이 끝났습니다');
+    expect(screen.queryByTestId('backup-error')).toBeNull();
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+    expect(restoreBtn()).toBeNull();                                      // 상태 불명이어도 같은 토큰으로 다시 복원할 수 없다
+  }, 12000);
+
+  it('복원 요청 후 상태 확인이 실패하고 응답까지 유실되면 저장 여부 불명으로만 안내한다(재전송·취소 단정 없음)', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt({ expires_at: iso(1800) })));
+    r.status.mockImplementation(() => { throw new TypeError('Failed to fetch'); });
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);
+    await screen.findByTestId('backup-restore-session-note', undefined, { timeout: 4000 });
+    d.reject(new BinaryApiError('network', 0, null, '서버 응답을 받지 못했습니다.'));
+    const e = await screen.findByTestId('backup-error');
+    expect(e).toHaveTextContent('저장 여부를 알 수 없습니다');
+    expect(e.textContent).not.toMatch(/변경된 내용은 없습니다|저장되지 않았습니다|복원에 실패|취소되었/);
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+  }, 12000);
+
+  it('복원 클릭과 로그아웃 클릭이 같은 렌더 전에 연달아 와도 먼저 눌린 복원이 이기고 로그아웃 요청은 나가지 않는다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementation(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    const restore = restoreBtn()!;
+    const out = logoutBtn();
+    act(() => { fireEvent.click(restore); fireEvent.click(out); });      // 렌더(locked 전파) 전에 두 클릭이 모두 처리된다
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.restoreBackup).toHaveBeenCalledTimes(1);
+    expect(posts()).toHaveLength(0);
+    d.resolve(mkRestore());
+    expect(await screen.findByTestId('backup-result')).toHaveTextContent('복원이 끝났습니다');
+    await waitFor(() => expect(logoutBtn()).toBeEnabled());
+  });
+
+  it('로그아웃 클릭과 복원 클릭이 같은 렌더 전에 연달아 와도 먼저 눌린 로그아웃이 이기고 복원 요청은 나가지 않는다(미리보기는 그대로)', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const dl = deferred<Response>();
+    r.logout.mockReturnValue(dl.promise);
+    r.status.mockImplementation(() => ojson(unauth({ csrf_token: 'csrf-B' })));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await previewed();
+    fireEvent.click(confirmBox());
+    const restore = restoreBtn()!;
+    const out = logoutBtn();
+    act(() => { fireEvent.click(out); fireEvent.click(restore); });
+    await new Promise(res => setTimeout(res, 30));
+    expect(posts()).toEqual(['/api/v1/owner-auth/logout']);
+    expect(m.restoreBackup).not.toHaveBeenCalled();                       // 이미 눌린 로그아웃이 세션을 바꿀 수 있으므로 복원은 시작하지 않는다
+    expect(screen.getByTestId('backup-error')).toHaveTextContent('복원을 시작하지 않았습니다');
+    dl.resolve(ojson(unauth({ csrf_token: null })));
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId('backup-preview')).toBeNull());   // 로그아웃 결과로 미리보기가 폐기된다
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+  });
+
+  it('상태 재확인(GET)이 진행 중일 때 복원 클릭은 시작되지 않고, 확인이 끝나면 같은 미리보기로 사용자가 다시 눌러 진행할 수 있다', async () => {
+    const { r, statusCalls } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    const file = await previewed();
+    fireEvent.click(confirmBox());
+    const gate = deferred<Response>();
+    r.status.mockReturnValueOnce(gate.promise);
+    m.downloadBackup.mockRejectedValueOnce(httpErr(403, 'owner_csrf_failed', '서버:owner_csrf_failed'));
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    await waitFor(() => expect(statusCalls()).toBe(2));                    // 재확인 GET 이 대기 중
+    fireEvent.click(restoreBtn()!);
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+    expect(screen.getByTestId('backup-error')).toHaveTextContent('복원을 시작하지 않았습니다');
+    gate.resolve(ojson(authedSt()));                                      // 같은 세션 확인
+    await waitFor(() => expect(screen.getByTestId('backup-preview')).toBeInTheDocument());
+    m.restoreBackup.mockResolvedValue(mkRestore());
+    fireEvent.click(restoreBtn()!);
+    await waitFor(() => expect(m.restoreBackup).toHaveBeenCalledTimes(1));
+    expect(m.restoreBackup).toHaveBeenCalledWith(file, 'tok-synthetic-1');
+  });
+
+  // ── 최초 상태 조회(알려진 인증 상태가 아직 없음) 동안·실패 뒤에도 새 미리보기·복원을 시작하지 않는다 ──
+  // 기존에는 이전 성공 상태가 있었던 경우만 부모에 unknown 이 전달돼, 첫 GET 이 진행 중/실패일 때 화면 안내와 실제 차단이 어긋났다.
+  describe('최초 상태 조회 차단', () => {
+    const initialFailures: Array<[string, () => Response]> = [
+      ['네트워크 실패', () => { throw new TypeError('Failed to fetch'); }],
+      ['HTTP 502(HTML)', () => new Response('<html>502</html>', { status: 502 })],
+      ['잘못된 응답(필드 추가)', () => ojson({ ...authedSt(), extra: 1 })],
+    ];
+
+    it('첫 GET 이 진행 중인 동안 파일을 골라도 미리보기는 비활성·클릭해도 요청 0회이고, 성공해도 자동 미리보기는 없으며 사용자의 새 클릭에만 1회', async () => {
+      const gate = deferred<Response>();
+      const { r, posts } = ownerFetch();
+      r.status.mockReturnValueOnce(gate.promise);
+      const file = zip();
+      render(<BackupsManager />);
+      pick(file);
+      expect(previewBtn()).toBeDisabled();
+      fireEvent.click(previewBtn());
+      await new Promise(res => setTimeout(res, 30));
+      expect(m.previewBackup).not.toHaveBeenCalled();
+      gate.resolve(ojson(unauth()));
+      await waitFor(() => expect(previewBtn()).toBeEnabled());
+      await new Promise(res => setTimeout(res, 30));
+      expect(m.previewBackup).not.toHaveBeenCalled();           // 복구 뒤에도 자동 미리보기 없음
+      expect(screen.queryByTestId('backup-preview')).toBeNull();
+      m.previewBackup.mockResolvedValueOnce(mkPreview({ confirm_token: 'tok-synthetic-AFTER-INITIAL' }));
+      fireEvent.click(previewBtn());
+      await screen.findByTestId('backup-preview');
+      expect(m.previewBackup).toHaveBeenCalledTimes(1);
+      expect(m.restoreBackup).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(0);
+    });
+
+    it.each(initialFailures)('첫 GET %s: unknown 안내, 미리보기 요청 0회·복원 0회. 다시 확인 성공 뒤에도 자동 미리보기 없고 새 클릭 1회, 복원은 새 미리보기+최종 확인 뒤에만', async (_n, make) => {
+      const { r, statusCalls, posts } = ownerFetch();
+      r.status.mockImplementationOnce(make);
+      const file = zip();
+      render(<BackupsManager />);
+      pick(file);
+      expect(await screen.findByTestId('owner-auth-error')).toHaveTextContent('알 수 없');
+      expect(previewBtn()).toBeDisabled();
+      fireEvent.click(previewBtn());
+      await new Promise(res => setTimeout(res, 30));
+      expect(m.previewBackup).not.toHaveBeenCalled();
+      expect(m.restoreBackup).not.toHaveBeenCalled();
+      expect(statusCalls()).toBe(1);                              // 자동 재시도 없음
+      r.status.mockImplementationOnce(() => ojson(unauth()));
+      fireEvent.click(screen.getByRole('button', { name: /다시 확인/ }));
+      await waitFor(() => expect(previewBtn()).toBeEnabled());
+      await new Promise(res => setTimeout(res, 30));
+      expect(m.previewBackup).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('backup-preview')).toBeNull();
+      m.previewBackup.mockResolvedValueOnce(mkPreview({ confirm_token: 'tok-synthetic-AFTER-RECHECK' }));
+      fireEvent.click(previewBtn());
+      await screen.findByTestId('backup-preview');
+      expect(m.previewBackup).toHaveBeenCalledTimes(1);
+      expect(m.restoreBackup).not.toHaveBeenCalled();
+      expect(restoreBtn()).toBeDisabled();                        // 최종 확인 전에는 복원 불가
+      fireEvent.click(confirmBox());
+      m.restoreBackup.mockResolvedValue(mkRestore());
+      fireEvent.click(restoreBtn()!);
+      await waitFor(() => expect(m.restoreBackup).toHaveBeenCalledTimes(1));
+      expect(m.restoreBackup).toHaveBeenCalledWith(file, 'tok-synthetic-AFTER-RECHECK');
+      expect(posts()).toHaveLength(0);
+    });
+
+    it('StrictMode 에서도 첫 GET 이 진행 중이면 막혀 있고 성공 뒤 활성화되며 자동 미리보기는 없다', async () => {
+      const gate = deferred<Response>();
+      const { r } = ownerFetch();
+      r.status.mockImplementation(() => gate.promise.then(res => res.clone()));   // StrictMode 이중 effect 로 GET 이 2번 나가도 본문은 호출마다 새로 읽는다
+      render(<StrictMode><BackupsManager /></StrictMode>);
+      pick(zip());
+      expect(previewBtn()).toBeDisabled();
+      gate.resolve(ojson(unauth()));
+      await waitFor(() => expect(previewBtn()).toBeEnabled());
+      await new Promise(res => setTimeout(res, 30));
+      expect(m.previewBackup).not.toHaveBeenCalled();
+    });
   });
 });

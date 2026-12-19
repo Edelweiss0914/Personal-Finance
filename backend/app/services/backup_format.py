@@ -22,9 +22,15 @@ from sqlalchemy import BigInteger, Boolean, Date, DateTime, Enum as SAEnum, Inte
 
 from app.core.database import Base
 import app.models  # noqa: F401  (모든 모델을 metadata 에 등록)
+from app.models.owner_auth import OwnerAuthBase
 
 FORMAT_VERSION = 1
+# 장부 데이터 계약 버전(ZIP manifest 에 기록, 20개 장부 테이블 구조). DB alembic 리비전과는 별개다: 0014 는 인증 전용
+# 리비전이라 장부 구조가 같으므로 계약 값을 0013 으로 유지한다. DB 리비전을 0013 으로 위장하지 않는다.
 SCHEMA_REVISION = "0013"
+# 이 계약이 읽고 쓸 수 있는 실제 DB 리비전(명시 목록). 0012/알 수 없는 향후 리비전/복수 head 는 거절한다.
+ACCEPTED_DB_REVISIONS: tuple[str, ...] = ("0013", "0014")
+AUTH_DB_REVISION = "0014"          # 이 리비전부터 인증 3개 테이블이 있어야 한다(ZIP 대상 아님)
 MANIFEST_NAME = "manifest.json"
 
 MAX_ZIP_BYTES = 16 * 1024 * 1024
@@ -119,6 +125,11 @@ def _build_specs() -> dict[str, Table]:
 
 
 TABLES: dict[str, Table] = _build_specs()
+
+# 인증 테이블(migration 0014): TABLE_ORDER·ZIP·빈 장부 판정·복원 대상에 포함하지 않는다. DB 검사(0014 일 때 존재 확인)에만 쓴다.
+AUTH_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    name: frozenset(c.name for c in t.columns) for name, t in OwnerAuthBase.metadata.tables.items()
+}
 
 csv.field_size_limit(MAX_CSV_BYTES)
 

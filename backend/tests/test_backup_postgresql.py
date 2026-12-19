@@ -2,12 +2,13 @@
 스키마(bkt_*)를 만들고, 실제 alembic 체인(0001→0013)으로 스키마를 구성한 뒤 합성 자료만 쓴다.
 BACKUP_TEST_DATABASE_URL 이 없으면 건너뛰며, SQLite 로 대체하지 않는다. public 스키마·실제 자료에는 접근하지 않는다."""
 import asyncio
+import contextlib
 import io
 import json
 import os
 import uuid
 import zipfile
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,14 @@ pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.skipif(not PG_URL, reason="BACKUP_TEST_DATABASE_URL 미설정: 격리 PostgreSQL 시험은 건너뜀"),
 ]
+
+AUTH_COLUMNS = {
+    "owner_auth_contexts": ("id", "token_hash", "created_at", "expires_at", "authenticated_at", "revoked_at"),
+    "owner_auth_challenges": ("id", "context_id", "code_salt", "code_hash", "status", "attempts", "created_at", "expires_at",
+                              "sent_at", "consumed_at"),
+    "owner_auth_limits": ("id", "key", "stamps", "updated_at"),
+}
+AUTH_TABLES = set(AUTH_COLUMNS)
 
 BASE = "/api/v1"
 KEY = "pg-test-key"
@@ -198,13 +207,15 @@ async def restore(client, data: bytes, token: str, which="tgt", confirm="RESTORE
 
 async def test_real_alembic_chain_matches_backup_contract(dbs):
     async with dbs.engines["tgt"].connect() as c:
-        assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0013"]
+        assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0014"]   # DB 리비전 0014, 장부 계약은 0013
         info = {}
         for r in (await c.execute(sa.text(
             "SELECT table_name, column_name, is_nullable, data_type, udt_name FROM information_schema.columns "
             "WHERE table_schema = current_schema() AND table_name <> 'alembic_version'"))).all():
             info.setdefault(r[0], {})[r[1]] = r
-        assert set(info) == set(bf.TABLE_ORDER)
+        assert set(info) == set(bf.TABLE_ORDER) | AUTH_TABLES                     # 인증 3개는 장부 20개와 분리
+        for t in AUTH_TABLES:
+            assert set(info[t]) == set(AUTH_COLUMNS[t]), t
         kind_to_pg = {"bool": {"boolean"}, "date": {"date"}, "dt": {"timestamp with time zone"},
                       "ndt": {"timestamp without time zone"}, "str": {"character varying", "text"},
                       "enum": {"USER-DEFINED"}, "int": {"integer", "bigint"}}
@@ -825,3 +836,219 @@ async def test_with_rollback_note_never_claims_cancelled_for_known_messages():
         out = svc._with_rollback_note(e)
         assert out.code == e.code and out.status == e.status and "확인" in out.message
         assert "취소했습니다" not in out.message and "변경된 내용은 없습니다" not in out.message
+
+
+# ── 소유자 인증 도입(DB 0014) 호환: 0013/0014 명시 허용, 인증 상태는 ZIP·복원 대상 밖 ──────────────────
+
+@contextlib.asynccontextmanager
+async def _open_dbs(src_target: str, tgt_target: str):
+    """실제 alembic 체인을 target 까지만 적용한 격리 스키마 두 개(src/tgt). 0013 상태 DB 재현에 쓴다."""
+    _require_isolated_url()
+    admin = create_async_engine(PG_URL)
+    tag = uuid.uuid4().hex[:10]
+    schemas = {"src": f"bkt_src_{tag}", "tgt": f"bkt_tgt_{tag}"}
+    targets = {"src": src_target, "tgt": tgt_target}
+    out = Dbs()
+    try:
+        async with admin.begin() as c:
+            for s in schemas.values():
+                await c.execute(sa.text(f'CREATE SCHEMA "{s}"'))
+        for which, s in schemas.items():
+            eng = _engine(s)
+            out.engines[which] = eng
+            out.factories[which] = async_sessionmaker(eng, expire_on_commit=False)
+            async with eng.begin() as c:
+                await c.run_sync(lambda sync_conn, t=targets[which]: _alembic_upgrade(sync_conn, t))
+        yield out
+    finally:
+        for eng in out.engines.values():
+            await eng.dispose()
+        async with admin.begin() as c:
+            for s in schemas.values():
+                await c.execute(sa.text(f'DROP SCHEMA IF EXISTS "{s}" CASCADE'))
+        await admin.dispose()
+
+
+@contextlib.asynccontextmanager
+async def _with_client(dbs_obj, monkeypatch):
+    monkeypatch.setattr(config_module.settings, "API_KEY", KEY)
+
+    async def override(request: Request):
+        async with dbs_obj.session(request.headers.get("X-Test-Db", "src")) as s:
+            yield s
+
+    app.dependency_overrides[get_db] = override
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", timeout=60) as ac:
+            yield ac
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def db_revisions(engine) -> list:
+    async with engine.connect() as c:
+        return (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all()
+
+
+async def seed_auth(engine, tag: str = "a") -> None:
+    now = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
+    exp = datetime(2026, 12, 19, 9, 10, 0, tzinfo=timezone.utc)
+    async with engine.begin() as c:
+        cid = (await c.execute(sa.text(
+            "INSERT INTO owner_auth_contexts (token_hash, created_at, expires_at, authenticated_at) "
+            "VALUES (:h, :n, :e, :n) RETURNING id"), {"h": tag * 64, "n": now, "e": exp})).scalar_one()
+        await c.execute(sa.text(
+            "INSERT INTO owner_auth_challenges (context_id, code_salt, code_hash, status, attempts, created_at, expires_at) "
+            "VALUES (:c, 'salt', :h, 'sent', 2, :n, :e)"), {"c": cid, "h": tag * 64, "n": now, "e": exp})
+        await c.execute(sa.text(
+            "INSERT INTO owner_auth_limits (key, stamps, updated_at) VALUES (:k, '[1.0]', :n)"), {"k": "k-" + tag, "n": now})
+
+
+async def auth_rows(engine) -> dict:
+    out = {}
+    async with engine.connect() as c:
+        for t in sorted(AUTH_TABLES):
+            out[t] = [tuple(r) for r in (await c.execute(sa.text(f'SELECT * FROM "{t}" ORDER BY id'))).all()]
+    return out
+
+
+def _members(z: bytes) -> dict:
+    with zipfile.ZipFile(io.BytesIO(z)) as f:
+        return {i.filename: f.read(i) for i in f.infolist()}
+
+
+@pytest.mark.parametrize("src_rev,tgt_rev", [("0013", "head"), ("head", "0013"), ("0013", "0013"), ("head", "head")])
+async def test_zip_roundtrip_across_db_revisions_0013_and_0014(monkeypatch, src_rev, tgt_rev):
+    async with _open_dbs(src_rev, tgt_rev) as d, _with_client(d, monkeypatch) as c:
+        rows = seed_rows(bulk=20)
+        await seed(d.engines["src"], rows)
+        assert await db_revisions(d.engines["src"]) == ["0013" if src_rev == "0013" else "0014"]
+        z = await download(c)
+        mf = json.loads(_members(z)["manifest.json"])
+        assert mf["format_version"] == 1 and mf["schema_revision"] == "0013"               # 계약 버전은 DB 리비전과 분리
+        assert sorted(_members(z)) == sorted(["manifest.json"] + [f"{t}.csv" for t in bf.TABLE_ORDER])
+        pv = await preview(c, z)
+        assert pv.status_code == 200, pv.text
+        rs = await restore(c, z, pv.json()["confirm_token"])
+        assert rs.status_code == 200 and rs.json()["status"] == "restored", rs.text
+        assert await raw_tables(d.engines["src"]) == await raw_tables(d.engines["tgt"])
+        assert await db_revisions(d.engines["tgt"]) == ["0013" if tgt_rev == "0013" else "0014"]      # 리비전을 위장·변경하지 않음
+        z2 = await download(c, "tgt")
+        a, b = _members(z), _members(z2)
+        assert {k: v for k, v in a.items() if k != "manifest.json"} == {k: v for k, v in b.items() if k != "manifest.json"}
+
+
+async def test_unknown_or_incomplete_db_revisions_are_refused_without_changes(dbs, client):
+    await seed(dbs.engines["src"], seed_rows())
+    z = await download(client)
+    tgt = dbs.engines["tgt"]
+    before = await counts(tgt)
+
+    async def refused():
+        r = await preview(client, z)
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
+        r = await restore(client, z, svc.make_token(bf.read_backup(z).file_sha256, "x", "y"))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
+        assert await counts(tgt) == before
+
+    for bad in ("0012", "0015", "0099", "0013 ", "9999", ""):
+        async with tgt.begin() as c:
+            await c.execute(sa.text("UPDATE alembic_version SET version_num = :v"), {"v": bad})
+        await refused()
+    async with tgt.begin() as c:                                                   # 복수 head
+        await c.execute(sa.text("UPDATE alembic_version SET version_num = '0014'"))
+        await c.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0013')"))
+    await refused()
+    async with tgt.begin() as c:                                                   # head 없음
+        await c.execute(sa.text("DELETE FROM alembic_version"))
+    await refused()
+    async with tgt.begin() as c:
+        await c.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0014')"))
+        await c.execute(sa.text("DROP TABLE owner_auth_limits"))                   # 0014 인데 인증 테이블 누락
+    await refused()
+    async with tgt.begin() as c:
+        await c.execute(sa.text("CREATE TABLE owner_auth_limits (id serial PRIMARY KEY, key varchar(64) UNIQUE NOT NULL, stamps text, updated_at timestamptz)"))
+        await c.execute(sa.text("ALTER TABLE owner_auth_contexts DROP COLUMN revoked_at"))      # 필요한 열 누락
+    await refused()
+    async with tgt.begin() as c:
+        await c.execute(sa.text("ALTER TABLE owner_auth_contexts ADD COLUMN revoked_at timestamptz"))
+    pv = await preview(client, z)                                                  # 정상 복구하면 다시 허용
+    assert pv.status_code == 200, pv.text
+    # 장부 열 검사는 그대로: 장부 테이블 열이 어긋나면 0014 여도 거절
+    async with tgt.begin() as c:
+        await c.execute(sa.text("ALTER TABLE categories ADD COLUMN stray_col integer"))
+    await refused()
+
+
+async def test_ledger_roundtrip_with_auth_rows_excludes_and_never_overwrites_auth_state(dbs, client):
+    await seed(dbs.engines["src"], seed_rows(bulk=5))
+    await seed_auth(dbs.engines["src"], "a")
+    await seed_auth(dbs.engines["tgt"], "b")                       # 대상은 빈 장부 + 인증 행 존재
+    src_auth, tgt_auth = await auth_rows(dbs.engines["src"]), await auth_rows(dbs.engines["tgt"])
+    assert src_auth != tgt_auth and all(tgt_auth[t] for t in AUTH_TABLES)
+    z = await download(client)
+    names = set(_members(z))
+    assert len(names) == 21 and not any(a in n for a in AUTH_TABLES for n in names)
+    assert b"a" * 64 not in b"".join(_members(z).values())          # 인증 해시가 ZIP 어디에도 없다
+    pv = await preview(client, z)
+    assert pv.status_code == 200, pv.text                          # 인증 행 때문에 '비어 있지 않음' 판정이 되지 않는다
+    rs = await restore(client, z, pv.json()["confirm_token"])
+    assert rs.status_code == 200 and rs.json()["status"] == "restored", rs.text
+    assert await raw_tables(dbs.engines["src"]) == await raw_tables(dbs.engines["tgt"])
+    assert await auth_rows(dbs.engines["tgt"]) == tgt_auth          # 복원이 현재 인증 상태를 덮어쓰지 않음
+    assert await auth_rows(dbs.engines["src"]) == src_auth
+
+
+async def test_empty_backup_into_empty_ledger_with_auth_rows_and_download_of_auth_only_db(dbs, client):
+    await seed_auth(dbs.engines["src"], "a")
+    await seed_auth(dbs.engines["tgt"], "b")
+    z = await download(client)                                      # 장부는 비고 인증 행만 있는 DB 의 백업
+    assert all(n == 0 for n in bf.read_backup(z).counts.values())
+    before = await auth_rows(dbs.engines["tgt"])
+    pv = await preview(client, z)
+    assert pv.status_code == 200 and pv.json()["no_change"] is True
+    rs = await restore(client, z, pv.json()["confirm_token"])
+    assert rs.status_code == 200 and rs.json()["status"] == "no_change"
+    assert await auth_rows(dbs.engines["tgt"]) == before
+
+
+async def test_non_empty_ledger_is_still_refused_even_with_auth_rows(dbs, client):
+    await seed(dbs.engines["src"], seed_rows())
+    z = await download(client)
+    await seed_auth(dbs.engines["tgt"], "b")
+    pv = await preview(client, z)
+    tok = pv.json()["confirm_token"]
+    await seed(dbs.engines["tgt"], {**{t: [] for t in bf.TABLE_ORDER}, "categories": [(50, "끼어든", "expense", True, False, 0)]})
+    before, auth_before = await raw_tables(dbs.engines["tgt"]), await auth_rows(dbs.engines["tgt"])
+    r = await restore(client, z, tok)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "not_empty"
+    r = await preview(client, z)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "not_empty"
+    assert await raw_tables(dbs.engines["tgt"]) == before and await auth_rows(dbs.engines["tgt"]) == auth_before
+
+
+async def test_atomic_rollback_and_next_ids_with_auth_rows_present(dbs, client, monkeypatch):
+    await seed(dbs.engines["src"], seed_rows())
+    await seed_auth(dbs.engines["tgt"], "b")
+    z = await download(client)
+    tok = (await preview(client, z)).json()["confirm_token"]
+    before_seq, auth_before = await seq_state(dbs.engines["tgt"]), await auth_rows(dbs.engines["tgt"])
+
+    async def boom(name):
+        if name == "restore_inserted":
+            raise RuntimeError("SECRET-ROW-VALUE injected")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(svc, "_checkpoint", boom)
+        r = await restore(client, z, tok)
+    assert r.status_code == 500 and r.json()["detail"]["code"] == "restore_failed" and "SECRET" not in r.text
+    assert sum((await counts(dbs.engines["tgt"])).values()) == 0
+    assert await seq_state(dbs.engines["tgt"]) == before_seq and await auth_rows(dbs.engines["tgt"]) == auth_before
+    assert (await restore(client, z, tok)).status_code == 200
+    async with dbs.engines["tgt"].begin() as c:                                    # 복원 뒤 새 번호는 기존 최대 id 보다 크다
+        new_tx = (await c.execute(sa.text(
+            "INSERT INTO transactions (kind, amount, occurred_on, status, created_at) "
+            "VALUES ('income', 1, DATE '2026-12-01', 'normal', now()) RETURNING id"))).scalar_one()
+        new_cat = (await c.execute(sa.text(
+            "INSERT INTO categories (name, kind, active, is_essential, sort_order) VALUES ('새','expense',true,false,0) RETURNING id"))).scalar_one()
+    assert new_tx > 9 and new_cat > 4
+    assert await auth_rows(dbs.engines["tgt"]) == auth_before

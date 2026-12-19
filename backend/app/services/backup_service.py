@@ -55,20 +55,27 @@ async def _snapshot_conn(db: AsyncSession, *, read_only_snapshot: bool):
 
 
 async def _check_schema(conn) -> None:
+    """DB 리비전은 정확히 하나이며 0013 또는 0014(명시 허용)여야 한다. 장부 20개 테이블의 열 검사는 그대로 하고,
+    0014 이면 인증 3개 테이블(ZIP 대상 아님)의 존재·열도 확인한다. 그 밖(0012·알 수 없는 리비전·복수 head)은 거절."""
     def inspect_all(sync_conn):
         insp = sa.inspect(sync_conn)
         if not insp.has_table("alembic_version"):
-            return None, {}
+            return None, {}, {}
         rev = sync_conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars().all()
         cols = {t: {c["name"] for c in insp.get_columns(t)} if insp.has_table(t) else None for t in TABLE_ORDER}
-        return rev, cols
+        auth = {t: {c["name"] for c in insp.get_columns(t)} if insp.has_table(t) else None for t in bf.AUTH_TABLE_COLUMNS}
+        return rev, cols, auth
 
-    rev, cols = await conn.run_sync(inspect_all)
-    if rev != [bf.SCHEMA_REVISION]:
-        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0013 과 다릅니다. 변경된 내용은 없습니다.", 409)
+    rev, cols, auth = await conn.run_sync(inspect_all)
+    if not rev or len(rev) != 1 or rev[0] not in bf.ACCEPTED_DB_REVISIONS:
+        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0013/0014 와 다릅니다. 변경된 내용은 없습니다.", 409)
     for t in TABLE_ORDER:
         if cols[t] != set(TABLES[t].names):
             raise BackupError("schema_mismatch", "DB 테이블/열 구성이 백업 형식과 다릅니다. 변경된 내용은 없습니다.", 409)
+    if rev[0] == bf.AUTH_DB_REVISION:
+        for t, expected in bf.AUTH_TABLE_COLUMNS.items():
+            if auth[t] != set(expected):
+                raise BackupError("schema_mismatch", "DB 인증 테이블 구성이 0014 와 다릅니다. 변경된 내용은 없습니다.", 409)
 
 
 async def _identity(conn) -> str:

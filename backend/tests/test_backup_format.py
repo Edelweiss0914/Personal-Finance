@@ -434,3 +434,35 @@ async def test_token_is_bound_to_file_signature_and_expiry(good, api_key):
             svc.verify_token(tok, fh, now=1_001)
     finally:
         config_module.settings.API_KEY = api_key
+
+
+# ── 소유자 인증 도입 후 호환 계약(CSV FORMAT 1 / 장부 schema 0013 유지, DB 0013·0014 명시 허용) ─────────────
+
+async def test_format_and_ledger_schema_contract_unchanged_and_db_revisions_explicit():
+    assert bf.FORMAT_VERSION == 1 and bf.SCHEMA_REVISION == "0013"
+    assert bf.ACCEPTED_DB_REVISIONS == ("0013", "0014")
+    assert len(bf.TABLE_ORDER) == 20
+
+
+async def test_auth_state_is_outside_ledger_metadata_table_order_and_zip():
+    from app.core.database import Base
+    from app.models.owner_auth import OwnerAuthBase
+    auth = {"owner_auth_contexts", "owner_auth_challenges", "owner_auth_limits"}
+    assert set(OwnerAuthBase.metadata.tables) == auth
+    assert not auth & set(Base.metadata.tables) and not auth & set(bf.TABLE_ORDER) and not auth & set(bf.TABLES)
+    z = bf.build_backup_zip(sample_rows(), NOW)
+    names = set(_files(z))
+    assert len(names) == 21 and not any(a in n for a in auth for n in names)
+    m = json.loads(_files(z)["manifest.json"])
+    assert m["format_version"] == 1 and m["schema_revision"] == "0013" and {e["name"] for e in m["tables"]} == set(bf.TABLE_ORDER)
+
+
+async def test_zip_with_auth_table_entry_or_db_revision_label_is_rejected(good):
+    files = _files(good)
+    files["owner_auth_contexts.csv"] = b"id\r\n"
+    _expect(_zip(files), "bad_zip")
+    files = _files(good)
+    m = json.loads(files["manifest.json"])
+    m["schema_revision"] = "0014"                       # 장부 계약 버전은 0013 만 허용(DB 리비전과 분리)
+    files["manifest.json"] = json.dumps(m).encode()
+    _expect(_zip(files), "unsupported_version")

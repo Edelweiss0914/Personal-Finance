@@ -8,3 +8,5 @@ from app.models.purchase import PurchaseGoal, PurchaseGoalStatus  # noqa: F401
 from app.models.ingestion import IngestionEvent, IngestionStatus  # noqa: F401
 from app.models.purpose_fund import PurposeFund  # noqa: F401
 from app.models.obligation import Obligation  # noqa: F401
+# 소유자 인증 상태(migration 0014)는 별도 metadata(OwnerAuthBase)라 장부 Base.metadata·CSV 백업 대상에 들어가지 않는다.
+from app.models.owner_auth import OwnerAuthBase, OwnerAuthContext, OwnerAuthChallenge, OwnerAuthLimit  # noqa: F401
