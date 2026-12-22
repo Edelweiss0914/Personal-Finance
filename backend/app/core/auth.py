@@ -20,6 +20,11 @@ BACKUP_ROUTES = frozenset({
     ("POST", "/api/v1/backups/restore"),
 })
 DELEGATED_ROUTES = OWNER_AUTH_ROUTES | BACKUP_ROUTES
+# 전체 장부 삭제(미리보기·삭제) 두 경로. 위 7개 계약은 그대로 두고 별도의 정확한 (method, path) 쌍으로만 위임한다.
+RESET_ROUTES = frozenset({
+    ("POST", "/api/v1/backups/reset-preview"),
+    ("POST", "/api/v1/backups/reset"),
+})
 
 
 def _unauthorized() -> JSONResponse:
@@ -40,7 +45,7 @@ async def verify_api_key(request: Request, call_next):
         # API_KEY not configured — allow (dev mode)
         return await call_next(request)
     route = (request.method, request.url.path)
-    if route in DELEGATED_ROUTES:
+    if route in DELEGATED_ROUTES or route in RESET_ROUTES:
         # 백업 세 경로는 route 의 권한 검사(키/소유자 세션)에 맡긴다. 소유자 인증 경로는 키가 필요 없지만
         # 명시된 키가 틀리면 여기서도 거절한다.
         if route in OWNER_AUTH_ROUTES and api_key is not None and not hmac.compare_digest(api_key.encode(), settings.API_KEY.encode()):

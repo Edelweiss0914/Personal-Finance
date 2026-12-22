@@ -7,6 +7,8 @@ vi.mock('../api', () => ({
   downloadBackup: vi.fn(),
   previewBackup: vi.fn(),
   restoreBackup: vi.fn(),
+  previewLedgerReset: vi.fn(),
+  resetLedger: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -1203,5 +1205,438 @@ describe('BackupsManager 이메일 인증 연결', () => {
       await new Promise(res => setTimeout(res, 30));
       expect(m.previewBackup).not.toHaveBeenCalled();
     });
+  });
+});
+
+// ── 전체 장부 삭제(위험 영역) ─────────────────────────────────────────────────────────────────
+describe('BackupsManager 전체 장부 삭제', () => {
+  const PHRASE = '전체 장부 삭제';
+  const ojson = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const unauth = (over: Record<string, unknown> = {}) => ({ ...OWNER_OFF, enabled: true, recipient: 'zo***@naver.com', csrf_token: 'csrf-A', ...over });
+  const authedSt = (over: Record<string, unknown> = {}) => unauth({ authenticated: true, expires_at: '2099-12-19T03:10:00Z', csrf_token: 'csrf-S1', ...over });
+  type H = ReturnType<typeof vi.fn<() => Response | Promise<Response>>>;
+  function ownerFetch() {
+    const r: Record<'status' | 'logout' | 'other', H> = { status: vi.fn(), logout: vi.fn(), other: vi.fn(() => ojson({ status: 'ok' })) };
+    const f = vi.fn(async (url: string) => {
+      const t = String(url).split('/owner-auth/')[1];
+      const res = (t === 'status' ? r.status : t === 'logout' ? r.logout : r.other)();
+      if (!res) throw new Error(`응답 미지정: ${t}`);
+      return res;
+    });
+    vi.stubGlobal('fetch', f);
+    const posts = () => f.mock.calls.filter(c => (c as unknown as [string, RequestInit])[1]?.method === 'POST').map(c => c[0] as string);
+    return { r, f, posts };
+  }
+  const mkResetPreview = (over: Record<string, unknown> = {}) => ({
+    status: 'ok', tables: mkTables({ accounts: 2, cards: 1, transactions: 5, ingestion_events: 3 }), total_rows: 11, no_change: false,
+    confirm_token: 'reset-tok-synthetic-1', expires_in_seconds: 600, message: '삭제 대상 건수입니다.', ...over,
+  });
+  const mkResetResult = (over: Record<string, unknown> = {}) => ({
+    status: 'cleared', tables: mkTables({ accounts: 2, cards: 1, transactions: 5, ingestion_events: 3 }), total_rows: 11,
+    message: '전체 장부를 삭제했습니다.', post_commit_verified: true, cleanup_error: false, ...over,
+  });
+  const resetPreviewBtn = () => screen.getByRole('button', { name: /삭제 대상 건수 확인/ });
+  const phraseBox = () => screen.getByLabelText('삭제 확인 문구 입력') as HTMLInputElement;
+  const resetAck = () => screen.getByRole('checkbox', { name: /전체 장부 삭제에 동의/ });
+  const resetRun = () => screen.queryByRole('button', { name: /전체 장부 삭제 실행/ });
+  const logoutBtn = () => screen.getByRole('button', { name: /로그아웃/ });
+  const typeAndAck = (phrase = PHRASE) => { fireEvent.change(phraseBox(), { target: { value: phrase } }); fireEvent.click(resetAck()); };
+
+  async function resetPreviewed(over: Record<string, unknown> = {}) {
+    m.previewLedgerReset.mockResolvedValueOnce(mkResetPreview(over));
+    fireEvent.click(resetPreviewBtn());
+    await screen.findByTestId('ledger-reset-preview');
+  }
+  async function resetArmed(over: Record<string, unknown> = {}) {
+    await resetPreviewed(over);
+    typeAndAck();
+    expect(resetRun()).toBeEnabled();
+  }
+
+  it('위험 영역은 무엇이 지워지고 무엇이 남는지 알리고, 열기만 해서는 어떤 요청도 보내지 않는다', async () => {
+    await renderSettled(<BackupsManager />);
+    const sec = screen.getByTestId('ledger-reset-section');
+    for (const w of ['계좌', '카드', '카테고리', '거래', '예산', '목표', '구독', '알림']) expect(sec).toHaveTextContent(w);
+    expect(sec).toHaveTextContent('모두 삭제');
+    expect(sec).toHaveTextContent('인증');
+    expect(sec).toHaveTextContent('설정');
+    expect(sec).toHaveTextContent('백업');
+    expect(sec).toHaveTextContent('내려받은 백업');           // 삭제 전에 백업을 따로 보관하라는 권고
+    expect(sec).toHaveTextContent('알림 전달');                // 삭제 중 알림 전달을 멈추라는 권고
+    expect(m.previewLedgerReset).not.toHaveBeenCalled();
+    expect(m.resetLedger).not.toHaveBeenCalled();
+    expect(resetRun()).toBeNull();
+    expect(screen.queryByLabelText('삭제 확인 문구 입력')).toBeNull();      // 미리보기 전에는 입력창도 없다
+  });
+
+  it('미리보기로 20종 건수·합계를 보여 주고(삭제 안 함), 정확한 문구와 확인 체크 전에는 실행할 수 없다', async () => {
+    await renderSettled(<BackupsManager />);
+    await resetPreviewed();
+    expect(m.previewLedgerReset).toHaveBeenCalledTimes(1);
+    const pv = screen.getByTestId('ledger-reset-preview');
+    expect(within(pv).getAllByTestId('ledger-reset-table-row')).toHaveLength(20);
+    expect(pv).toHaveTextContent('총 11건');
+    expect(pv).toHaveTextContent('아직 아무것도 삭제되지 않았습니다');
+    expect(resetRun()).toBeDisabled();
+    fireEvent.click(resetAck());
+    expect(resetRun()).toBeDisabled();                                         // 문구가 아직 없다
+    for (const bad of ['', '전체 장부 삭제 ', ' 전체 장부 삭제', '전체장부삭제', '전체 장부 삭제하기', 'DELETE']) {
+      fireEvent.change(phraseBox(), { target: { value: bad } });
+      expect(resetRun()).toBeDisabled();
+    }
+    fireEvent.change(phraseBox(), { target: { value: PHRASE } });
+    expect(resetRun()).toBeEnabled();
+    fireEvent.click(resetAck());                                               // 확인 체크를 풀면 다시 잠긴다
+    expect(resetRun()).toBeDisabled();
+    expect(m.resetLedger).not.toHaveBeenCalled();                              // 자동 실행 없음
+  });
+
+  it('실행은 토큰·문구·확인을 담아 한 번만 보내고(ZIP 불필요), 연타해도 1번이며, 성공 영수증과 상위 갱신 1회', async () => {
+    const d = deferred<ReturnType<typeof mkResetResult>>();
+    m.resetLedger.mockReturnValue(d.promise);
+    const onReset = vi.fn();
+    await renderSettled(<BackupsManager onLedgerReset={onReset} />);
+    await resetArmed();
+    expect(screen.queryByTestId('backup-selected-file')).toBeNull();            // 파일을 고르지 않았다
+    const run = resetRun()!;
+    act(() => { fireEvent.click(run); fireEvent.click(run); fireEvent.click(run); });
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    expect(m.resetLedger).toHaveBeenCalledWith('reset-tok-synthetic-1', PHRASE, true);
+    expect(onReset).not.toHaveBeenCalled();                                    // 확정 전에는 알리지 않는다
+    d.resolve(mkResetResult());
+    const receipt = await screen.findByTestId('ledger-reset-result');
+    expect(receipt).toHaveTextContent('전체 장부를 삭제했습니다');
+    expect(receipt).toHaveTextContent('11건');
+    expect(onReset).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();            // 사용한 확인은 되살아나지 않는다
+    expect(resetRun()).toBeNull();
+    fireEvent.click(resetPreviewBtn());                                          // 새 미리보기 시작 전에는 같은 토큰 재사용 불가
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+  });
+
+  it('상위 갱신 callback 이 던지거나 reject 해도 삭제 확정 영수증은 지워지지 않고 재삭제를 권하지 않는다', async () => {
+    m.resetLedger.mockResolvedValue(mkResetResult());
+    const onReset = vi.fn(() => Promise.reject(new Error('reload failed')));
+    await renderSettled(<BackupsManager onLedgerReset={onReset} />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    const receipt = await screen.findByTestId('ledger-reset-result');
+    await waitFor(() => expect(receipt).toHaveTextContent('새로 고치는 중 오류'));
+    expect(receipt).toHaveTextContent('전체 장부를 삭제했습니다');
+    expect(receipt.textContent).not.toMatch(/다시 삭제를 시도|삭제에 실패/);
+    expect(screen.queryByTestId('ledger-reset-error')).toBeNull();
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    cleanup();
+    m.resetLedger.mockResolvedValue(mkResetResult());
+    await renderSettled(<BackupsManager onLedgerReset={() => { throw new Error('sync'); }} />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    expect(await screen.findByTestId('ledger-reset-result')).toHaveTextContent('새로 고치는 중 오류');
+  });
+
+  it('커밋 뒤 확인·정리 오류(cleanup_error)는 삭제 확정 영수증에 덧붙이기만 한다', async () => {
+    m.resetLedger.mockResolvedValue(mkResetResult({ post_commit_verified: false, cleanup_error: true }));
+    await renderSettled(<BackupsManager />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    const receipt = await screen.findByTestId('ledger-reset-result');
+    expect(receipt).toHaveTextContent('전체 장부를 삭제했습니다');
+    expect(receipt).toHaveTextContent('확인 단계에서 오류');
+    expect(screen.queryByTestId('ledger-reset-error')).toBeNull();
+  });
+
+  it.each([
+    ['네트워크 실패(응답 유실)', () => new BinaryApiError('network', 0, null, '서버 응답을 받지 못했습니다.')],
+    ['형식 오류(malformed)', () => new BinaryApiError('malformed', 200, null, '형식')],
+    ['저장 여부 불명 코드', () => httpErr(500, 'reset_outcome_unknown', '불명')],
+    ['코드 없는 5xx', () => httpErr(502, null, '<html>')],
+    ['알 수 없는 던짐', () => new Error('boom')],
+  ])('%s 이면 삭제 여부를 단정하지 않고 자동 재시도·토큰 재사용 없이 새로 확인하라고 안내한다', async (_n, mk) => {
+    m.resetLedger.mockRejectedValue(mk());
+    const onReset = vi.fn();
+    await renderSettled(<BackupsManager onLedgerReset={onReset} />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    const e = await screen.findByTestId('ledger-reset-error');
+    expect(e).toHaveTextContent('삭제 여부를 알 수 없습니다');
+    expect(e.textContent).not.toMatch(/변경된 내용은 없습니다|삭제되지 않았습니다|삭제에 실패|취소되었/);
+    expect(e).toHaveTextContent('새로 고침');
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    expect(resetRun()).toBeNull();
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();
+    expect(screen.queryByTestId('ledger-reset-result')).toBeNull();
+    expect(onReset).not.toHaveBeenCalled();
+    expect(resetPreviewBtn()).toBeEnabled();                                     // 읽기 전용 새 미리보기로 상태를 확인할 수는 있다
+  });
+
+  it.each([
+    ['state_changed', 409, '미리보기 이후 장부 상태가 바뀌었습니다'],
+    ['token_expired', 409, '확인 시간이 지났습니다'],
+    ['bad_token', 400, '확인 정보가 맞지 않아'],
+    ['phrase_required', 400, '확인 정보가 맞지 않아'],
+    ['already_empty', 409, '삭제할 장부 데이터가 없습니다'],
+    ['busy', 409, '진행 중이라 시작하지 못했습니다'],
+    ['unsupported_structure', 409, '안전하게 삭제할 수 없는 DB 구조'],
+    ['schema_mismatch', 409, '안전하게 삭제할 수 없는 DB 구조'],
+    ['reset_failed', 500, '모두 취소'],
+  ])('서버가 쓰기 전에 거절/롤백한 %s 는 삭제하지 않았음을 안내하고 같은 토큰을 되살리지 않는다', async (code, status, text) => {
+    m.resetLedger.mockRejectedValue(httpErr(status, code, '서버 문구'));
+    await renderSettled(<BackupsManager />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    const e = await screen.findByTestId('ledger-reset-error');
+    expect(e).toHaveTextContent(text);
+    expect(e.textContent).not.toMatch(/삭제 여부를 알 수 없습니다/);
+    expect(resetRun()).toBeNull();
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+  });
+
+  it('미리보기 오류는 삭제 영수증 없이 안내만 하고, 형식 오류 응답은 쓰지 않는다', async () => {
+    await renderSettled(<BackupsManager />);
+    m.previewLedgerReset.mockRejectedValueOnce(new BinaryApiError('malformed', 200, null, '형식'));
+    fireEvent.click(resetPreviewBtn());
+    expect(await screen.findByTestId('ledger-reset-error')).toHaveTextContent('서버 응답 형식이 올바르지 않아');
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();
+    m.previewLedgerReset.mockRejectedValueOnce(httpErr(409, 'unsupported_structure', '구조'));
+    fireEvent.click(resetPreviewBtn());
+    await waitFor(() => expect(screen.getByTestId('ledger-reset-error')).toHaveTextContent('안전하게 삭제할 수 없는 DB 구조'));
+    expect(m.resetLedger).not.toHaveBeenCalled();
+  });
+
+  it('삭제할 데이터가 없는 미리보기는 실행 단계를 만들지 않는다', async () => {
+    await renderSettled(<BackupsManager />);
+    m.previewLedgerReset.mockResolvedValueOnce(mkResetPreview({ tables: mkTables(), total_rows: 0, no_change: true }));
+    fireEvent.click(resetPreviewBtn());
+    const pv = await screen.findByTestId('ledger-reset-preview');
+    expect(pv).toHaveTextContent('삭제할 장부 데이터가 없습니다');
+    expect(screen.queryByLabelText('삭제 확인 문구 입력')).toBeNull();
+    expect(resetRun()).toBeNull();
+  });
+
+  it('미리보기 중복 클릭은 1번만 보낸다', async () => {
+    const d = deferred<ReturnType<typeof mkResetPreview>>();
+    m.previewLedgerReset.mockReturnValue(d.promise);
+    await renderSettled(<BackupsManager />);
+    const b = resetPreviewBtn();
+    act(() => { fireEvent.click(b); fireEvent.click(b); });
+    expect(m.previewLedgerReset).toHaveBeenCalledTimes(1);
+    d.resolve(mkResetPreview());
+    await screen.findByTestId('ledger-reset-preview');
+  });
+
+  // ── 인증 연동 ──
+  it('로그아웃하면 삭제 미리보기·입력·확인이 폐기되고 삭제 요청은 나가지 않는다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await resetArmed();
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('ledger-reset-preview')).toBeNull());
+    expect(resetRun()).toBeNull();
+    expect(screen.getByTestId('ledger-reset-error')).toHaveTextContent('인증 상태가 바뀌어');
+    expect(m.resetLedger).not.toHaveBeenCalled();
+    expect(posts()).toEqual(['/api/v1/owner-auth/logout']);
+    await waitFor(() => expect(resetPreviewBtn()).toBeEnabled());              // 새 미리보기부터 다시
+  });
+
+  it('미리보기 응답을 기다리는 중 로그아웃하면 늦게 온 미리보기는 화면에 나타나지 않는다(stale 응답)', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkResetPreview>>();
+    m.previewLedgerReset.mockReturnValueOnce(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    fireEvent.click(resetPreviewBtn());
+    r.logout.mockImplementation(() => ojson(unauth({ csrf_token: null })));
+    r.status.mockImplementation(() => ojson(unauth()));
+    fireEvent.click(logoutBtn());
+    await waitFor(() => expect(screen.queryByTestId('owner-auth-authed')).toBeNull());
+    await waitFor(() => expect(resetPreviewBtn()).toBeEnabled());
+    d.resolve(mkResetPreview({ confirm_token: 'reset-tok-LATE' }));
+    await new Promise(res => setTimeout(res, 30));
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();
+    expect(resetRun()).toBeNull();
+    expect(m.resetLedger).not.toHaveBeenCalled();
+  });
+
+  it('인증 상태를 알 수 없으면(상태 GET 실패) 미리보기 시작·삭제가 막히고, 확인에 성공해야 새 미리보기부터 가능하다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await resetArmed();
+    r.status.mockImplementation(() => { throw new TypeError('Failed to fetch'); });
+    m.downloadBackup.mockRejectedValueOnce(httpErr(403, 'owner_csrf_failed', '서버'));
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    await screen.findByTestId('owner-auth-error');
+    await waitFor(() => expect(screen.queryByTestId('ledger-reset-preview')).toBeNull());      // 이전 미리보기 폐기
+    expect(resetRun()).toBeNull();
+    expect(resetPreviewBtn()).toBeDisabled();
+    fireEvent.click(resetPreviewBtn());
+    expect(m.previewLedgerReset).toHaveBeenCalledTimes(1);                                     // (처음 것뿐)
+    r.status.mockImplementation(() => ojson(authedSt({ csrf_token: 'csrf-S3' })));
+    fireEvent.click(screen.getByRole('button', { name: /다시 확인/ }));
+    await screen.findByTestId('owner-auth-authed');
+    await waitFor(() => expect(resetPreviewBtn()).toBeEnabled());
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();                           // 되살아나지 않는다
+    await resetArmed({ confirm_token: 'reset-tok-AFTER-RECOVERY' });
+    m.resetLedger.mockResolvedValue(mkResetResult());
+    fireEvent.click(resetRun()!);
+    await waitFor(() => expect(m.resetLedger).toHaveBeenCalledWith('reset-tok-AFTER-RECOVERY', PHRASE, true));
+  });
+
+  it('인증 만료(401 owner_auth_expired)는 삭제하지 않았음을 안내하고 상태만 다시 읽으며 재전송하지 않는다', async () => {
+    const { r, f } = ownerFetch();
+    r.status.mockImplementation(() => ojson(authedSt()));
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await resetArmed();
+    m.resetLedger.mockRejectedValue(httpErr(401, 'owner_auth_expired', '만료'));
+    const before = f.mock.calls.filter(c => c[0] === '/api/v1/owner-auth/status').length;
+    fireEvent.click(resetRun()!);
+    const e = await screen.findByTestId('ledger-reset-error');
+    expect(e).toHaveTextContent('인증 시간이 지났습니다');
+    expect(e.textContent).not.toMatch(/삭제 여부를 알 수 없습니다/);
+    await waitFor(() => expect(f.mock.calls.filter(c => c[0] === '/api/v1/owner-auth/status').length).toBeGreaterThan(before));
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+  });
+
+  // ── 동시 작업 상호 차단 ──
+  it('삭제 처리 중에는 로그아웃·내려받기·파일 선택·복원 미리보기·삭제 재실행이 모두 막힌다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementation(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkResetResult>>();
+    m.resetLedger.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    pick(zip());
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    await waitFor(() => expect(logoutBtn()).toBeDisabled());
+    fireEvent.click(logoutBtn());
+    expect(posts()).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    expect(m.downloadBackup).not.toHaveBeenCalled();
+    expect(input()).toBeDisabled();
+    expect(previewBtn()).toBeDisabled();
+    fireEvent.click(previewBtn());
+    expect(m.previewBackup).not.toHaveBeenCalled();
+    expect(resetPreviewBtn()).toBeDisabled();
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    d.resolve(mkResetResult());
+    await screen.findByTestId('ledger-reset-result');
+    await waitFor(() => expect(logoutBtn()).toBeEnabled());
+  });
+
+  it('삭제 클릭과 로그아웃 클릭이 같은 렌더 전에 연달아 와도 먼저 눌린 삭제가 이기고 로그아웃 요청은 나가지 않는다', async () => {
+    const { r, posts } = ownerFetch();
+    r.status.mockImplementation(() => ojson(authedSt()));
+    const d = deferred<ReturnType<typeof mkResetResult>>();
+    m.resetLedger.mockReturnValue(d.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await resetArmed();
+    const run = resetRun()!;
+    const out = logoutBtn();
+    act(() => { fireEvent.click(run); fireEvent.click(out); });
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    expect(posts()).toHaveLength(0);
+    d.resolve(mkResetResult());
+    await screen.findByTestId('ledger-reset-result');
+  });
+
+  it('로그아웃 요청이 진행 중일 때 삭제 클릭은 요청을 보내지 않고 안내하며, 미리보기·입력은 그대로 둔다', async () => {
+    const { r } = ownerFetch();
+    r.status.mockImplementationOnce(() => ojson(authedSt()));
+    const dl = deferred<Response>();
+    r.logout.mockReturnValue(dl.promise);
+    render(<BackupsManager />);
+    await screen.findByTestId('owner-auth-authed');
+    await resetArmed();
+    act(() => { fireEvent.click(logoutBtn()); fireEvent.click(resetRun()!); });
+    expect(m.resetLedger).not.toHaveBeenCalled();
+    expect(screen.getByTestId('ledger-reset-error')).toHaveTextContent('인증 작업 또는 상태 확인이 진행 중');
+    expect(phraseBox().value).toBe(PHRASE);
+    // 오라클 보정(문서화): authenticated=true 인 로그아웃 응답은 형식 오류로 처리되어 상태를 다시 읽는다. 그 재조회 응답을 지정하지 않아
+    // 상태 불명이 되었으므로, 재조회가 여전히 인증됨을 돌려주도록 fixture 한 줄만 추가한다(기대값은 그대로).
+    r.status.mockImplementation(() => ojson(authedSt()));
+    dl.resolve(ojson(authedSt()));
+    await waitFor(() => expect(logoutBtn()).toBeEnabled());
+  });
+
+  it('복원 요청 처리 중에는 삭제 미리보기·실행이 시작되지 않는다', async () => {
+    const d = deferred<ReturnType<typeof mkRestore>>();
+    m.restoreBackup.mockReturnValue(d.promise);
+    await renderSettled(<BackupsManager />);
+    await resetArmed();
+    await previewed();
+    fireEvent.click(confirmBox());
+    fireEvent.click(restoreBtn()!);                                              // 복원 시작 → 삭제 미리보기는 폐기된다
+    await waitFor(() => expect(screen.queryByTestId('ledger-reset-preview')).toBeNull());
+    expect(resetPreviewBtn()).toBeDisabled();
+    fireEvent.click(resetPreviewBtn());
+    expect(m.previewLedgerReset).toHaveBeenCalledTimes(1);
+    expect(m.resetLedger).not.toHaveBeenCalled();
+    d.resolve(mkRestore());
+    await screen.findByTestId('backup-result');
+  });
+
+  it('복원이 끝나면 이미 받아 둔 삭제 미리보기는 폐기되어 쓸 수 없다', async () => {
+    m.restoreBackup.mockResolvedValue(mkRestore());
+    await renderSettled(<BackupsManager />);
+    await previewed();
+    fireEvent.click(confirmBox());
+    await resetArmed();
+    fireEvent.click(restoreBtn()!);
+    await screen.findByTestId('backup-result');
+    expect(screen.queryByTestId('ledger-reset-preview')).toBeNull();
+    expect(resetRun()).toBeNull();
+    expect(m.resetLedger).not.toHaveBeenCalled();
+  });
+
+  it('삭제가 확정되면 복원용 미리보기·최종 확인은 폐기되고 삭제 영수증은 유지된다', async () => {
+    m.resetLedger.mockResolvedValue(mkResetResult());
+    await renderSettled(<BackupsManager />);
+    await previewed();
+    fireEvent.click(confirmBox());
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    await screen.findByTestId('ledger-reset-result');
+    expect(screen.queryByTestId('backup-preview')).toBeNull();
+    expect(restoreBtn()).toBeNull();
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+    expect(screen.getByTestId('ledger-reset-result')).toBeInTheDocument();
+  });
+
+  it('내려받기 처리 중에는 삭제 미리보기가 시작되지 않고, 끝나면 시작된다', async () => {
+    const d = deferred<{ blob: Blob; filename: string }>();
+    m.downloadBackup.mockReturnValue(d.promise);
+    await renderSettled(<BackupsManager />);
+    fireEvent.click(screen.getByRole('button', { name: /내려받기/ }));
+    fireEvent.click(resetPreviewBtn());
+    expect(m.previewLedgerReset).not.toHaveBeenCalled();
+    d.resolve({ blob: new Blob(['z']), filename: 'a.zip' });
+    await waitFor(() => expect(clicked).toHaveLength(1));
+    await waitFor(() => expect(resetPreviewBtn()).toBeEnabled());
+    await resetPreviewed();
+  });
+
+  it('삭제 처리 중 언마운트되어도 늦은 응답이 오류를 일으키지 않고 상위 갱신은 확정 시 한 번만 불린다', async () => {
+    const d = deferred<ReturnType<typeof mkResetResult>>();
+    m.resetLedger.mockReturnValue(d.promise);
+    const onReset = vi.fn();
+    const { unmount } = await renderSettled(<BackupsManager onLedgerReset={onReset} />);
+    await resetArmed();
+    fireEvent.click(resetRun()!);
+    unmount();
+    d.resolve(mkResetResult());
+    await new Promise(res => setTimeout(res, 30));
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
   });
 });

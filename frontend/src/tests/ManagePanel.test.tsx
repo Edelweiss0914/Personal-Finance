@@ -15,6 +15,8 @@ vi.mock('../api', () => ({
   downloadBackup: vi.fn(),
   previewBackup: vi.fn(),
   restoreBackup: vi.fn(),
+  previewLedgerReset: vi.fn(),
+  resetLedger: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -234,5 +236,77 @@ describe('ManagePanel 백업·복원 탭', () => {
     await runRestore();
     expect(await screen.findByTestId('backup-result')).toHaveTextContent('복원이 끝났습니다');
     await waitFor(() => expect(m.getAccounts.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  // ── 전체 장부 삭제 → 상위 대시보드 + 이미 열린 관리 화면 재조회 ──
+  const resetPreview = { status: 'ok', tables: tables(2), total_rows: 2, no_change: false, confirm_token: 'reset-tok-synthetic', expires_in_seconds: 600, message: 'ok' };
+  const resetResult = { status: 'cleared', tables: tables(2), total_rows: 2, message: '전체 장부를 삭제했습니다.', post_commit_verified: true, cleanup_error: false };
+
+  async function runReset() {
+    await openTab('백업·복원');
+    await screen.findByTestId('owner-auth-disabled');
+    fireEvent.click(screen.getByRole('button', { name: /삭제 대상 건수 확인/ }));
+    await screen.findByTestId('ledger-reset-preview');
+    fireEvent.change(screen.getByLabelText('삭제 확인 문구 입력'), { target: { value: '전체 장부 삭제' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /전체 장부 삭제에 동의/ }));
+    fireEvent.click(screen.getByRole('button', { name: /전체 장부 삭제 실행/ }));
+  }
+
+  it('전체 삭제가 확정되면 onChanged 1회 + 이미 열었던 계좌·예산·카테고리 화면이 다시 조회되고 영수증은 유지된다', async () => {
+    m.previewLedgerReset.mockResolvedValue(resetPreview);
+    m.resetLedger.mockResolvedValue(resetResult);
+    const onChanged = vi.fn();
+    render(<ManagePanel onChanged={onChanged} />);
+    await openPanel();
+    await waitFor(() => expect(m.getAccounts).toHaveBeenCalledTimes(1));
+    await openTab('예산 기간');
+    await waitFor(() => expect(m.getBudgetPeriods).toHaveBeenCalledTimes(1));
+    await openTab('카테고리');
+    await waitFor(() => expect(m.getCategories.mock.calls.length).toBeGreaterThanOrEqual(1));
+    const catCalls = m.getCategories.mock.calls.length;
+
+    await runReset();
+    expect(await screen.findByTestId('ledger-reset-result')).toHaveTextContent('전체 장부를 삭제했습니다');
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(m.getAccounts.mock.calls.length).toBeGreaterThan(1));
+    await waitFor(() => expect(m.getBudgetPeriods.mock.calls.length).toBeGreaterThan(1));
+    expect(m.getCategories.mock.calls.length).toBeGreaterThan(catCalls);
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+    expect(m.resetLedger).toHaveBeenCalledWith('reset-tok-synthetic', '전체 장부 삭제', true);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('ledger-reset-result')).toBeInTheDocument();
+  });
+
+  it('삭제 실패·응답 유실은 onChanged 도 재조회도 하지 않고 삭제 여부 불명으로 안내한다', async () => {
+    const { BinaryApiError } = await import('../api/client');
+    m.previewLedgerReset.mockResolvedValue(resetPreview);
+    m.resetLedger.mockRejectedValue(new BinaryApiError('network', 0, null, '응답 없음'));
+    const onChanged = vi.fn();
+    render(<ManagePanel onChanged={onChanged} />);
+    await openPanel();
+    await waitFor(() => expect(m.getAccounts).toHaveBeenCalledTimes(1));
+    await runReset();
+    expect(await screen.findByTestId('ledger-reset-error')).toHaveTextContent('삭제 여부를 알 수 없습니다');
+    await new Promise(r => setTimeout(r, 30));
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(m.getAccounts).toHaveBeenCalledTimes(1);
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
+  });
+
+  it('상위 onChanged가 rejected Promise여도 열린 화면 재조회와 삭제 영수증은 유지되고 재삭제를 권하지 않는다', async () => {
+    m.previewLedgerReset.mockResolvedValue(resetPreview);
+    m.resetLedger.mockResolvedValue(resetResult);
+    const onChanged = vi.fn(() => Promise.reject(new Error('dashboard reload failed')));
+    render(<ManagePanel onChanged={onChanged} />);
+    await openPanel();
+    await waitFor(() => expect(m.getAccounts).toHaveBeenCalledTimes(1));
+    await runReset();
+    const r = await screen.findByTestId('ledger-reset-result');
+    await waitFor(() => expect(r).toHaveTextContent('새로 고치는 중 오류'));
+    expect(r).toHaveTextContent('전체 장부를 삭제했습니다');
+    await waitFor(() => expect(m.getAccounts.mock.calls.length).toBeGreaterThan(1));
+    expect(screen.queryByTestId('ledger-reset-error')).toBeNull();
+    expect(screen.queryByRole('button', { name: /전체 장부 삭제 실행/ })).toBeNull();
+    expect(m.resetLedger).toHaveBeenCalledTimes(1);
   });
 });

@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.services import backup_service, owner_auth_service
+from app.services import backup_service, ledger_reset_service, owner_auth_service
 from app.services.backup_format import BackupError, MAX_ZIP_BYTES
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 CONFIRM_VALUE = "RESTORE"
+RESET_CONFIRM_VALUE = "DELETE-LEDGER"
+RESET_PHRASE = "전체 장부 삭제"
 
 
 def _backup_disabled() -> HTTPException:
@@ -106,6 +108,34 @@ async def preview_backup(request: Request, db: AsyncSession = Depends(get_db)):
     try:
         data = await _read_body(request)
         result = await backup_service.preview_backup(db, data)
+    except BackupError as e:
+        return _error(e)
+    return JSONResponse(content=result, headers=NO_STORE)
+
+
+@router.post("/reset-preview")
+async def reset_preview(db: AsyncSession = Depends(get_db)):
+    """전체 장부 삭제 미리보기. 쓰지 않으며 20개 테이블 건수와 삭제 전용 확인 토큰을 돌려준다."""
+    try:
+        result = await ledger_reset_service.preview_reset(db)
+    except BackupError as e:
+        return _error(e)
+    return JSONResponse(content=result, headers=NO_STORE)
+
+
+@router.post("/reset")
+async def reset_ledger(request: Request, db: AsyncSession = Depends(get_db)):
+    """전체 장부 삭제. 명시 헤더 + 삭제 전용 토큰 + 본문의 입력 문구·확인 체크가 모두 맞아야 하며, 어느 하나라도 없으면 쓰지 않는다."""
+    try:
+        if request.headers.get("X-Ledger-Reset-Confirm") != RESET_CONFIRM_VALUE:
+            raise BackupError("confirm_required", "최종 확인(X-Ledger-Reset-Confirm)이 없어 삭제하지 않았습니다. 변경된 내용은 없습니다.", 400)
+        token = request.headers.get("X-Ledger-Reset-Token", "")
+        if not token:
+            raise BackupError("bad_token", "삭제 확인 토큰이 없어 삭제하지 않았습니다. 변경된 내용은 없습니다.", 400)
+        body = await owner_auth_service.read_small_json(request)
+        if not (isinstance(body, dict) and body.get("confirm_phrase") == RESET_PHRASE and body.get("acknowledged") is True):
+            raise BackupError("phrase_required", "입력 문구 또는 확인 체크가 맞지 않아 삭제하지 않았습니다. 변경된 내용은 없습니다.", 400)
+        result = await ledger_reset_service.reset_ledger(db, token)
     except BackupError as e:
         return _error(e)
     return JSONResponse(content=result, headers=NO_STORE)

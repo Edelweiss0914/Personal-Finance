@@ -616,3 +616,29 @@ export interface BackupRestoreResult {
   total_rows: number;
   message: string;
 }
+
+// ── 전체 장부 삭제 (서버 계약: backend/app/api/v1/backups.py /reset-preview, /reset) ─────────
+export interface LedgerResetPreview {
+  status: 'ok';
+  /** 20종 테이블별 삭제 대상 행 수. */
+  tables: Record<string, number>;
+  total_rows: number;
+  /** 삭제할 데이터가 없음(20종 모두 0건). */
+  no_change: boolean;
+  /** 삭제 전용 확인 토큰(복원 토큰과 서로 쓸 수 없다). */
+  confirm_token: string;
+  expires_in_seconds: number;
+  message: string;
+}
+
+export interface LedgerResetResult {
+  status: 'cleared';
+  /** 삭제된(삭제 직전) 테이블별 행 수. */
+  tables: Record<string, number>;
+  total_rows: number;
+  message: string;
+  /** 커밋 뒤 별도 연결로 20종이 비었음을 확인했는지. false 여도 삭제는 확정이다. */
+  post_commit_verified: boolean;
+  /** 커밋 뒤 정리·확인 단계에서 오류가 있었는지(삭제 결과와 무관). */
+  cleanup_error: boolean;
+}

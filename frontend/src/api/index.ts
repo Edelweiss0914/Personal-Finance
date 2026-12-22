@@ -11,7 +11,7 @@ import type {
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
   ApiCorrectionEvent, ApiCorrectionOperation, ApiRecheckResult, CorrectionQuery, UsageLinkParams, UsageLinkResult,
   TransactionUpdateBody, AccountUpdate, CategoryUpdate,
-  BackupDownload, BackupPreview, BackupRestoreResult,
+  BackupDownload, BackupPreview, BackupRestoreResult, LedgerResetPreview, LedgerResetResult,
 } from './types';
 
 // Accounts
@@ -255,4 +255,40 @@ export const restoreBackup = async (file: File, token: string): Promise<BackupRe
   const { tables, total } = readTables(r.tables, '복원');
   if (r.total_rows !== total || (r.status === 'restored') !== (total > 0)) throw malformed('복원');
   return { status: r.status, tables, total_rows: total, message: typeof r.message === 'string' ? r.message : '' };
+};
+
+// 전체 장부 삭제. 서버 계약은 backend/app/api/v1/backups.py. 보호된 postBinary(쿠키·CSRF·no-store·자동 재시도 없음)를 재사용하며
+// JSON 을 돌려주는 동작이라 미리보기는 빈 Blob, 삭제는 입력 문구 JSON Blob 을 보낸다. 성공 응답도 필드를 검증한다.
+export const LEDGER_RESET_PHRASE = '전체 장부 삭제';
+
+export const previewLedgerReset = async (): Promise<LedgerResetPreview> => {
+  const r = await api.postBinary('/backups/reset-preview', new Blob([]));
+  if (!isObj(r) || r.status !== 'ok') throw malformed('삭제 미리보기');
+  const { tables, total } = readTables(r.tables, '삭제 미리보기');
+  if (typeof r.confirm_token !== 'string' || !r.confirm_token) throw malformed('삭제 미리보기');
+  if (r.total_rows !== total || r.no_change !== (total === 0)) throw malformed('삭제 미리보기');
+  if (typeof r.expires_in_seconds !== 'number' || !(r.expires_in_seconds > 0)) throw malformed('삭제 미리보기');
+  return {
+    status: 'ok', tables, total_rows: total, no_change: total === 0, confirm_token: r.confirm_token,
+    expires_in_seconds: r.expires_in_seconds, message: typeof r.message === 'string' ? r.message : '',
+  };
+};
+
+/** 한 번만 호출하며 어떤 실패에서도 자동 재전송하지 않는다. 문구·확인이 맞지 않으면 요청 자체를 보내지 않는다(status 0 malformed). */
+export const resetLedger = async (token: string, phrase: string, acknowledged: boolean): Promise<LedgerResetResult> => {
+  if (!token || phrase !== LEDGER_RESET_PHRASE || acknowledged !== true) {
+    throw new BinaryApiError('malformed', 0, null, '삭제 확인 입력이 올바르지 않아 요청을 보내지 않았습니다.');
+  }
+  const body = new Blob([JSON.stringify({ confirm_phrase: phrase, acknowledged: true })]);
+  const r = await api.postBinary('/backups/reset', body, {
+    'Content-Type': 'application/json', 'X-Ledger-Reset-Confirm': 'DELETE-LEDGER', 'X-Ledger-Reset-Token': token,
+  });
+  if (!isObj(r) || r.status !== 'cleared') throw malformed('삭제');
+  const { tables, total } = readTables(r.tables, '삭제');
+  if (r.total_rows !== total || total === 0) throw malformed('삭제');
+  if (typeof r.post_commit_verified !== 'boolean' || typeof r.cleanup_error !== 'boolean') throw malformed('삭제');
+  return {
+    status: 'cleared', tables, total_rows: total, message: typeof r.message === 'string' ? r.message : '',
+    post_commit_verified: r.post_commit_verified, cleanup_error: r.cleanup_error,
+  };
 };

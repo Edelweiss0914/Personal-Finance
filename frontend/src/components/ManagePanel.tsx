@@ -17,7 +17,7 @@ interface Props {
 
 export function ManagePanel({ onChanged }: Props) {
   const [catVersion, setCatVersion] = useState(0);
-  // 백업 복원이 확정되면 올린다. 이미 열려 있던 관리 화면을 key로 다시 만들어 새로 조회하게 한다(백업 탭은 제외).
+  // 백업 복원 또는 전체 장부 삭제가 확정되면 올린다. 이미 열려 있던 관리 화면을 key로 다시 만들어 새로 조회하게 한다(백업 탭은 제외).
   const [restoreVersion, setRestoreVersion] = useState(0);
   const rk = (name: string) => `${name}-${restoreVersion}`;
   const tabs = [
@@ -30,7 +30,10 @@ export function ManagePanel({ onChanged }: Props) {
     { key: 'cards',         label: '카드',       children: <CardsManager key={rk('cards')} onChanged={onChanged} /> },
     { key: 'subscriptions', label: '구독',       children: <SubscriptionsManager key={rk('subscriptions')} onChanged={onChanged} /> },
     { key: 'purchase-goals',label: '구매 목표',  children: <PurchaseGoalsManager key={rk('purchase-goals')} onChanged={onChanged} /> },
-    { key: 'backups',       label: '백업·복원',  children: <BackupsManager onRestored={() => { setRestoreVersion(v => v + 1); return onChanged?.(); }} /> },
+    { key: 'backups',       label: '백업·복원',  children: <BackupsManager
+      onRestored={() => { setRestoreVersion(v => v + 1); return onChanged?.(); }}
+      onLedgerReset={() => { setRestoreVersion(v => v + 1); return onChanged?.(); }}
+    /> },
   ];
 
   return (

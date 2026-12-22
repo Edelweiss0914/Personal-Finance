@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Checkbox, Typography } from 'antd';
-import { downloadBackup, previewBackup, restoreBackup } from '../../api';
+import { Alert, Button, Checkbox, Input, Typography } from 'antd';
+import { downloadBackup, previewBackup, previewLedgerReset, resetLedger, restoreBackup } from '../../api';
 import { BinaryApiError } from '../../api/client';
-import type { BackupPreview, BackupRestoreResult } from '../../api/types';
+import type { BackupPreview, BackupRestoreResult, LedgerResetPreview, LedgerResetResult } from '../../api/types';
 import { OwnerAuthPanel, type OwnerAuthGuard, type OwnerSessionReason } from './OwnerAuthPanel';
 
 const { Text } = Typography;
@@ -21,6 +21,10 @@ const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o,
 
 type Phase = 'download' | 'preview' | 'restore';
 interface Notice { title: string; detail?: string; hint?: string; unknown?: boolean }
+/** 진행 중인 요청 종류(하나만 가능). reset_preview/reset 은 전체 장부 삭제의 미리보기/실행. */
+type BusyKind = 'preview' | 'restore' | 'reset_preview' | 'reset';
+/** 서버(backend/app/api/v1/backups.py)가 요구하는 입력 문구. */
+const RESET_PHRASE = '전체 장부 삭제';
 
 /** 서버가 쓰기 전에 거절한 것이 확실한 코드. */
 const NOTHING_WRITTEN = new Set([
@@ -28,6 +32,7 @@ const NOTHING_WRITTEN = new Set([
   'schema_mismatch', 'unsupported_db', 'too_large', 'invalid_api_key', 'backup_disabled',
   'owner_auth_required', 'owner_auth_expired', 'owner_csrf_failed', 'owner_origin_forbidden',
   'bad_zip', 'bad_manifest', 'bad_tables', 'bad_csv', 'bad_value', 'bad_reference', 'checksum', 'duplicate', 'unsupported_version',
+  'phrase_required', 'already_empty', 'unsupported_structure',
 ]);
 const FILE_ERRORS = new Set(['bad_zip', 'bad_manifest', 'bad_tables', 'bad_csv', 'bad_value', 'bad_reference', 'checksum', 'duplicate', 'unsupported_version']);
 
@@ -90,6 +95,48 @@ function explainError(e: unknown, phase: Phase): Notice {
   return { title: phase === 'restore' ? '복원 중 오류가 나서 취소되었습니다.' : '미리보기를 하지 못했습니다.', detail: server ?? err.message, hint };
 }
 
+const RESET_REPREVIEW = '이 확인은 사용이 끝났습니다. 다시 하려면 "삭제 대상 건수 확인"부터 새로 해 주세요.';
+const RESET_UNKNOWN: Notice = {
+  unknown: true,
+  title: '삭제 여부를 알 수 없습니다.',
+  detail: '삭제 요청의 결과를 확인하지 못했습니다. 삭제가 끝났을 수도, 되지 않았을 수도 있습니다.',
+  hint: '같은 요청을 자동으로 다시 보내지 않았고 보내지도 않습니다. 먼저 페이지를 새로 고침하거나 "삭제 대상 건수 확인"으로 장부 상태를 확인하세요.',
+};
+
+/** 전체 장부 삭제의 오류 안내. 실행에서 결과를 알 수 없는 경우(응답 유실·형식 오류·불명 코드)는 삭제/미삭제로 단정하지 않는다. */
+function explainResetError(e: unknown, phase: 'preview' | 'reset'): Notice {
+  const err = e instanceof BinaryApiError ? e : null;
+  const code = err?.code ?? null;
+  const status = err?.status ?? 0;
+  const server = err?.kind === 'http' && err.message ? err.message : undefined;
+  const hint = phase === 'reset' ? RESET_REPREVIEW : undefined;
+
+  if (phase === 'reset') {
+    const knownNoWrite = (code !== null && NOTHING_WRITTEN.has(code)) || status === 401 || status === 403 || status === 413;
+    const rolledBack = code === 'reset_failed' || code === 'verify_failed';
+    if (!err || !(knownNoWrite || rolledBack)) return RESET_UNKNOWN;
+  }
+  if (!err) return { title: '알 수 없는 오류가 났습니다.', hint };
+  if (err.kind === 'malformed') return { title: '서버 응답 형식이 올바르지 않아 결과를 사용하지 않았습니다.', detail: '삭제 미리보기는 아무것도 삭제하지 않습니다. 잠시 후 다시 시도해 주세요.' };
+  if (err.kind === 'network') return { title: '서버에 연결하지 못했습니다.', detail: '삭제 미리보기는 아무것도 삭제하지 않습니다.' };
+  if (code === 'owner_auth_required') return { title: '이메일 인증이 필요합니다. 삭제하지 않았습니다.', detail: server, hint: [OWNER_HINT, hint].filter(Boolean).join(' ') };
+  if (code === 'owner_auth_expired') return { title: '인증 시간이 지났습니다. 삭제하지 않았습니다.', detail: server, hint: [OWNER_HINT, hint].filter(Boolean).join(' ') };
+  if (code === 'owner_csrf_failed' || code === 'owner_origin_forbidden') return { title: '보안 확인에 실패해 삭제하지 않았습니다.', detail: server, hint: [SECURITY_HINT, hint].filter(Boolean).join(' ') };
+  if (status === 401 || code === 'invalid_api_key') return { title: '인증이 필요합니다. 삭제하지 않았습니다.', detail: server, hint: [AUTH_HINT, hint].filter(Boolean).join(' ') };
+  if (code === 'backup_disabled') return { title: '백업·삭제 기능이 꺼져 있습니다.', detail: server ?? '서버에 API 키나 이메일 인증이 설정되지 않았습니다.', hint };
+  if (status === 403) return { title: '이 작업을 할 권한이 없습니다. 삭제하지 않았습니다.', detail: server, hint };
+  if (code === 'state_changed') return { title: '미리보기 이후 장부 상태가 바뀌었습니다. 삭제하지 않았습니다.', detail: server, hint };
+  if (code === 'token_expired') return { title: '삭제 확인 시간이 지났습니다(만료). 삭제하지 않았습니다.', detail: server, hint };
+  if (code === 'bad_token' || code === 'phrase_required' || code === 'confirm_required') return { title: '삭제 확인 정보가 맞지 않아 삭제하지 않았습니다.', detail: server, hint };
+  if (code === 'already_empty') return { title: '삭제할 장부 데이터가 없습니다.', detail: server, hint };
+  if (code === 'busy') return { title: '다른 쓰기 또는 작업이 진행 중이라 시작하지 못했습니다. 삭제하지 않았습니다.', detail: server, hint };
+  if (code === 'unsupported_structure' || code === 'schema_mismatch' || code === 'unsupported_db') {
+    return { title: '이 서버는 안전하게 삭제할 수 없는 DB 구조입니다. 삭제하지 않았습니다.', detail: server, hint };
+  }
+  if (code === 'reset_failed' || code === 'verify_failed') return { title: '삭제 중 오류가 나서 모두 취소되었습니다.', detail: server, hint };
+  return { title: phase === 'reset' ? '삭제 요청이 거절되었습니다.' : '삭제 미리보기를 하지 못했습니다.', detail: server ?? err.message, hint };
+}
+
 function fmtUtc(s: string): string {
   const d = new Date(s);
   return Number.isNaN(d.getTime()) ? s : `${d.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
@@ -100,11 +147,17 @@ type Outcome =
   | { kind: 'no_change'; result: BackupRestoreResult };
 
 interface Armed { token: string; file: File; gen: number }
+interface ResetArmed { token: string; gen: number }
+type ResetOutcome = { result: LedgerResetResult; refreshFailed: boolean };
 
-export function BackupsManager({ onRestored }: { onRestored?: () => void | Promise<unknown> }) {
+export function BackupsManager({ onRestored, onLedgerReset }: {
+  onRestored?: () => void | Promise<unknown>;
+  /** 전체 장부 삭제가 확정되면 1회 알린다(상위 대시보드·이미 열린 관리 화면 다시 조회). */
+  onLedgerReset?: () => void | Promise<unknown>;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [inputKey, setInputKey] = useState(0);
-  const [busy, setBusy] = useState<'preview' | 'restore' | null>(null);
+  const [busy, setBusy] = useState<BusyKind | null>(null);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const [armed, setArmed] = useState(false);
   const [agreed, setAgreed] = useState(false);
@@ -117,9 +170,16 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   const [sessionChangedDuringRestore, setSessionChangedDuringRestore] = useState(false);
   // 인증 상태를 알 수 없음(상태 GET 실패): 성공한 재확인 전에는 새 미리보기·복원을 시작하지 않는다.
   const [authUnknown, setAuthUnknown] = useState(false);
+  // 전체 장부 삭제(위험 영역) 상태. 미리보기·입력 문구·확인 체크는 어떤 결과/인증 변화 뒤에도 되살리지 않는다.
+  const [resetPreview, setResetPreview] = useState<LedgerResetPreview | null>(null);
+  const [resetPhrase, setResetPhrase] = useState('');
+  const [resetAck, setResetAck] = useState(false);
+  const [resetNotice, setResetNotice] = useState<Notice | null>(null);
+  const [resetOutcome, setResetOutcome] = useState<ResetOutcome | null>(null);
+  const [sessionChangedDuringReset, setSessionChangedDuringReset] = useState(false);
 
   // 동기 guard: state 갱신 전의 연속 클릭도 막는다.
-  const busyRef = useRef<'preview' | 'restore' | null>(null);
+  const busyRef = useRef<BusyKind | null>(null);
   const authUnknownRef = useRef(false);
   // 인증 패널과 공유하는 동기 guard: 먼저 눌린 쪽(복원 또는 로그아웃/인증 작업)이 렌더 전에도 상대를 막는다.
   const authGuardRef = useRef<OwnerAuthGuard>({ restoring: false, authBusy: null, checking: 0 });
@@ -128,13 +188,17 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   const genRef = useRef(0);
   // 복원에 쓸 토큰·원본 File. 복원 요청을 보내는 순간 비워서 한 번만 쓰이게 한다.
   const armedRef = useRef<Armed | null>(null);
+  // 삭제 전용 세대 번호·토큰(복원 것과 섞이지 않는다). 삭제 요청을 보내는 순간 토큰을 비워 한 번만 쓰이게 한다.
+  const resetGenRef = useRef(0);
+  const resetArmedRef = useRef<ResetArmed | null>(null);
   const mountedRef = useRef(true);
   const onRestoredRef = useRef(onRestored);
-  useEffect(() => { onRestoredRef.current = onRestored; });
+  const onLedgerResetRef = useRef(onLedgerReset);
+  useEffect(() => { onRestoredRef.current = onRestored; onLedgerResetRef.current = onLedgerReset; });
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; genRef.current += 1; armedRef.current = null; };
+    return () => { mountedRef.current = false; genRef.current += 1; armedRef.current = null; resetGenRef.current += 1; resetArmedRef.current = null; };
   }, []);
 
   function invalidate() {
@@ -145,6 +209,16 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
     setAgreed(false);
     setNotice(null);
     setOutcome(null);
+  }
+
+  /** 삭제 미리보기·입력·확인·토큰을 버린다(늦게 온 응답도 세대 번호로 버려진다). clearResult 면 이전 안내·영수증도 지운다. */
+  function invalidateReset(clearResult = false) {
+    resetGenRef.current += 1;
+    resetArmedRef.current = null;
+    setResetPreview(null);
+    setResetPhrase('');
+    setResetAck(false);
+    if (clearResult) { setResetNotice(null); setResetOutcome(null); }
   }
 
   /** 인증 코드 오류를 받으면 패널이 서버 상태를 GET 으로 다시 읽게 한다. 백업 요청은 재전송하지 않는다. */
@@ -161,6 +235,22 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
       return;
     }
     if (e.reason === 'unknown') { authUnknownRef.current = true; setAuthUnknown(true); }
+    // 전체 장부 삭제: 이미 보낸 삭제 요청은 건드리지 않고 알림만 둔다. 미리보기(진행 중 포함)·입력·확인은 폐기한다.
+    if (busyRef.current === 'reset') { setSessionChangedDuringReset(true); return; }
+    if (resetArmedRef.current !== null || busyRef.current === 'reset_preview') {
+      const wasPreviewing = busyRef.current === 'reset_preview';
+      invalidateReset();
+      if (wasPreviewing) { busyRef.current = null; setBusy(null); }
+      setResetNotice(e.reason === 'unknown' ? {
+        title: '인증 상태를 확인하지 못해 삭제 미리보기와 최종 확인을 폐기했습니다.',
+        detail: '삭제 요청은 보내지 않았습니다.',
+        hint: '위 "다시 확인"으로 인증 상태를 확인한 뒤 "삭제 대상 건수 확인"부터 새로 해 주세요.',
+      } : {
+        title: '인증 상태가 바뀌어 삭제 미리보기와 최종 확인을 폐기했습니다.',
+        detail: '삭제 요청은 보내지 않았습니다.',
+        hint: '인증을 마친 뒤 "삭제 대상 건수 확인"부터 새로 해 주세요.',
+      });
+    }
     if (busyRef.current === 'restore') { setSessionChangedDuringRestore(true); return; }
     if (armedRef.current === null && busyRef.current !== 'preview') return; // 버릴 미리보기/확인이 없으면 기존 화면(오류·결과)을 그대로 둔다.
     invalidate();
@@ -178,7 +268,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   }
 
   async function handleDownload() {
-    if (downloadingRef.current) return;
+    if (downloadingRef.current || busyRef.current === 'reset') return; // 삭제 요청이 처리 중이면 시작하지 않는다
     downloadingRef.current = true;
     setDownloading(true);
     setDownloadNotice(null);
@@ -213,7 +303,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   }
 
   function handleCancel() {
-    if (busyRef.current === 'restore') return; // 복원 요청 중에는 취소할 수 없다.
+    if (busyRef.current === 'restore' || busyRef.current === 'reset' || busyRef.current === 'reset_preview') return; // 복원·삭제 요청 중에는 취소할 수 없다.
     invalidate();
     busyRef.current = null;
     setBusy(null);
@@ -260,6 +350,7 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
       return;
     }
     armedRef.current = null; // 토큰은 한 번만: 어떤 결과든 이 토큰으로 다시 보내지 않는다.
+    invalidateReset(true); // 복원이 시작되면 이미 받아 둔 삭제 미리보기·이전 삭제 안내는 더 이상 유효하지 않다.
     busyRef.current = 'restore';
     authGuardRef.current.restoring = true;       // 렌더 전에도 인증 패널의 로그아웃·번호 요청·확인을 막는다.
     setBusy('restore');
@@ -307,11 +398,92 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
   }
 
   const restoring = busy === 'restore';
+  const resetting = busy === 'reset';
   const canRestore = armed && agreed && busy === null && preview !== null && !authUnknown;
+  const canReset = resetPreview !== null && !resetPreview.no_change && resetPhrase === RESET_PHRASE && resetAck && busy === null && !authUnknown && !downloading;
+
+  async function handleResetPreview() {
+    if (busyRef.current || downloadingRef.current || authUnknownRef.current) return;
+    invalidateReset(true);
+    const gen = resetGenRef.current;
+    busyRef.current = 'reset_preview';
+    setBusy('reset_preview');
+    try {
+      const p = await previewLedgerReset();
+      if (gen !== resetGenRef.current) return; // 인증 변화·복원 시작·언마운트 이후의 늦은 응답은 버린다
+      resetArmedRef.current = { token: p.confirm_token, gen };
+      setResetPreview(p);
+    } catch (e) {
+      if (gen !== resetGenRef.current) return;
+      setResetNotice(explainResetError(e, 'preview'));
+      askAuthRefresh(e);
+    } finally {
+      if (gen === resetGenRef.current) {
+        busyRef.current = null;
+        if (mountedRef.current) setBusy(null);
+      }
+    }
+  }
+
+  async function handleReset() {
+    const a = resetArmedRef.current;
+    if (busyRef.current || downloadingRef.current || !a || a.gen !== resetGenRef.current || authUnknownRef.current) return;
+    if (resetPreview === null || resetPreview.no_change || resetPhrase !== RESET_PHRASE || !resetAck) return;
+    // 인증 작업(로그아웃·번호 확인 등)이나 상태 재확인(GET)이 이미 진행 중이면 삭제를 시작하지 않는다(미리보기·입력은 그대로).
+    if (authGuardRef.current.authBusy !== null || authGuardRef.current.checking > 0) {
+      setResetNotice({
+        title: '인증 작업 또는 상태 확인이 진행 중이라 삭제를 시작하지 않았습니다.',
+        detail: '삭제 요청은 보내지 않았습니다.',
+        hint: '진행 중인 인증 작업이 끝난 뒤 다시 눌러 주세요. 인증 상태가 바뀌면 삭제 미리보기는 자동으로 폐기됩니다.',
+      });
+      return;
+    }
+    const phrase = resetPhrase;
+    resetArmedRef.current = null; // 토큰은 한 번만: 어떤 결과든 이 토큰으로 다시 보내지 않는다.
+    invalidate();                 // 장부가 바뀔 예정이므로 복원 미리보기·최종 확인도 폐기한다.
+    busyRef.current = 'reset';
+    authGuardRef.current.restoring = true;       // 렌더 전에도 인증 패널의 로그아웃·번호 요청·확인을 막는다.
+    setBusy('reset');
+    setResetNotice(null);
+    setResetOutcome(null);
+    let next: ResetOutcome | null = null;
+    let failure: Notice | null = null;
+    let pendingRefresh: Promise<boolean> | null = null;
+    try {
+      const result = await resetLedger(a.token, phrase, true);
+      // 확정된 삭제만 상위에 1회 알린다. 알림 쪽 오류는 삭제 성공을 바꾸지 않는다(영수증 유지, 재삭제 안내 없음).
+      let refreshFailed = false;
+      try {
+        const r = onLedgerResetRef.current?.();
+        if (r && typeof (r as Promise<unknown>).then === 'function') pendingRefresh = Promise.resolve(r).then(() => false, () => true);
+      } catch { refreshFailed = true; }
+      next = { result, refreshFailed };
+    } catch (e) {
+      failure = explainResetError(e, 'reset');
+      askAuthRefresh(e);
+    } finally {
+      busyRef.current = null;
+      authGuardRef.current.restoring = false;
+    }
+    if (!mountedRef.current) return;
+    setBusy(null);
+    setSessionChangedDuringReset(false);
+    setResetPreview(null);
+    setResetPhrase('');
+    setResetAck(false);
+    setResetOutcome(next);
+    setResetNotice(failure);
+    if (pendingRefresh && next) {
+      const shown = next;
+      void pendingRefresh.then(failed => {
+        if (failed && mountedRef.current) setResetOutcome(o => (o === shown ? { ...shown, refreshFailed: true } : o));
+      });
+    }
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 720 }}>
-      <OwnerAuthPanel locked={restoring} guard={authGuardRef} refreshSignal={authRefresh} onSessionChange={handleSessionChange} />
+      <OwnerAuthPanel locked={restoring || resetting} guard={authGuardRef} refreshSignal={authRefresh} onSessionChange={handleSessionChange} />
 
       <section>
         <Text strong>1. 백업 내려받기</Text>
@@ -408,6 +580,116 @@ export function BackupsManager({ onRestored }: { onRestored?: () => void | Promi
           </div>
         )}
       </section>
+
+      <section data-testid="ledger-reset-section" style={{ border: '1px solid #ff4d4f', borderRadius: 6, padding: 12 }}>
+        <Text strong type="danger">3. 전체 장부 삭제 (위험)</Text>
+        <div style={{ margin: '6px 0 8px' }}>
+          <Text type="secondary">
+            계좌·카드·카테고리·거래·예산·목표·구독·알림 수신 기록 등 장부 20종을 모두 삭제합니다. 되돌릴 수 없습니다.
+            이메일 인증·설정·백업 설정·DB 구조는 그대로 남습니다.
+            삭제 전에 위 "1. 백업 내려받기"로 내려받은 백업을 따로 안전하게 보관해 두세요.
+            삭제하는 동안에는 알림 전달(휴대폰 알림 수신)을 잠시 멈춰 두는 것을 권장합니다.
+          </Text>
+        </div>
+        <Button danger onClick={handleResetPreview} disabled={busy !== null || downloading || authUnknown} loading={busy === 'reset_preview'}>
+          삭제 대상 건수 확인
+        </Button>
+
+        {resetting && sessionChangedDuringReset && (
+          <div data-testid="ledger-reset-session-note" style={{ marginTop: 10 }}>
+            <Alert
+              type="warning"
+              showIcon
+              title="삭제 요청을 처리하는 동안 인증 상태가 바뀌었거나 확인되지 않았습니다."
+              description="이미 보낸 삭제 요청은 취소된 것이 아닙니다. 서버의 응답을 기다리는 중이며, 결과가 나오기 전에는 삭제됐다고도 안 됐다고도 판단하지 마세요. 요청을 다시 보내지 않습니다."
+            />
+          </div>
+        )}
+
+        {resetNotice && (
+          <div data-testid="ledger-reset-error" style={{ marginTop: 10 }}>
+            <NoticeView notice={resetNotice} />
+          </div>
+        )}
+
+        {resetOutcome && (
+          <div data-testid="ledger-reset-result" style={{ marginTop: 10 }}>
+            <Alert
+              type="success"
+              showIcon
+              title="전체 장부를 삭제했습니다."
+              description={
+                <>
+                  <div>총 {resetOutcome.result.total_rows}건이 삭제되었습니다. 이미 열어 둔 화면은 다시 조회됩니다.</div>
+                  {(resetOutcome.result.cleanup_error || !resetOutcome.result.post_commit_verified) && (
+                    <div style={{ marginTop: 4 }}>
+                      삭제 뒤 확인 단계에서 오류가 있었습니다. 삭제 자체는 끝났으니 다시 삭제하지 마세요. 장부 상태는 "삭제 대상 건수 확인"으로 볼 수 있습니다.
+                    </div>
+                  )}
+                  {resetOutcome.refreshFailed && (
+                    <div style={{ marginTop: 4 }}>
+                      다른 화면을 새로 고치는 중 오류가 있었습니다. 삭제는 이미 끝났으니 페이지를 새로고침하면 반영됩니다.
+                    </div>
+                  )}
+                </>
+              }
+            />
+          </div>
+        )}
+
+        {resetPreview && (
+          <div data-testid="ledger-reset-preview" style={{ marginTop: 10 }}>
+            <ResetPreviewView preview={resetPreview} />
+            {!resetPreview.no_change && (
+              <>
+                <div style={{ marginTop: 10 }}>
+                  <div><Text>계속하려면 아래 칸에 <Text strong code>{RESET_PHRASE}</Text> 를 그대로 입력하세요.</Text></div>
+                  <Input
+                    aria-label="삭제 확인 문구 입력"
+                    value={resetPhrase}
+                    onChange={e => setResetPhrase(e.target.value)}
+                    disabled={busy !== null}
+                    autoComplete="off"
+                    style={{ maxWidth: 280, marginTop: 4 }}
+                  />
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <Checkbox checked={resetAck} onChange={e => setResetAck(e.target.checked)} disabled={busy !== null}>
+                    위 건수를 확인했고 되돌릴 수 없는 전체 장부 삭제에 동의합니다
+                  </Checkbox>
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <Button type="primary" danger onClick={handleReset} disabled={!canReset} loading={resetting}>전체 장부 삭제 실행</Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function ResetPreviewView({ preview }: { preview: LedgerResetPreview }) {
+  const minutes = Math.max(1, Math.ceil(preview.expires_in_seconds / 60));
+  return (
+    <div>
+      <div>총 <Text strong>{preview.total_rows}건</Text> · 아직 아무것도 삭제되지 않았습니다. 약 {minutes}분 안에 진행해야 합니다.</div>
+      {preview.no_change && (
+        <div style={{ marginTop: 6 }}>
+          <Alert type="info" showIcon title="삭제할 장부 데이터가 없습니다." description="20종 항목이 모두 0건이라 삭제 단계는 열리지 않습니다." />
+        </div>
+      )}
+      <table style={{ marginTop: 8, borderCollapse: 'collapse', fontSize: 13 }}>
+        <tbody>
+          {Object.entries(TABLE_LABELS).filter(([name]) => hasOwn(preview.tables, name) && typeof preview.tables[name] === 'number').map(([name, label]) => (
+            <tr key={name} data-testid="ledger-reset-table-row">
+              <td style={{ padding: '2px 16px 2px 0' }}>{label}</td>
+              <td style={{ padding: '2px 0', textAlign: 'right' }}>{preview.tables[name]}건</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
