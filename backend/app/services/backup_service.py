@@ -54,9 +54,15 @@ async def _snapshot_conn(db: AsyncSession, *, read_only_snapshot: bool):
     return await db.connection()
 
 
-async def _check_schema(conn) -> None:
-    """DB 리비전은 정확히 하나이며 0013 또는 0014(명시 허용)여야 한다. 장부 20개 테이블의 열 검사는 그대로 하고,
-    0014 이면 인증 3개 테이블(ZIP 대상 아님)의 존재·열도 확인한다. 그 밖(0012·알 수 없는 리비전·복수 head)은 거절."""
+def _legacy_rev(rev: str) -> bool:
+    """0013/0014 DB: card_statements 에 명세서 기준 3열이 없다(0013 열 계약)."""
+    return rev in bf.LEGACY_DB_REVISIONS
+
+
+async def _check_schema(conn) -> str:
+    """DB 리비전은 정확히 하나이며 0013/0014/0015(명시 허용)여야 한다. 리비전별 실제 열 구성을 정확히 검사한다:
+    0013/0014 는 card_statements 에 기준 3열이 없어야 하고 0015 는 있어야 한다. 인증 3개 테이블(ZIP 대상 아님)은
+    0014 이상에서 존재·열을 확인한다(0013 은 인증 없음). 그 밖(알 수 없는 리비전·복수 head)은 거절. 검사한 리비전을 돌려준다."""
     def inspect_all(sync_conn):
         insp = sa.inspect(sync_conn)
         if not insp.has_table("alembic_version"):
@@ -68,14 +74,16 @@ async def _check_schema(conn) -> None:
 
     rev, cols, auth = await conn.run_sync(inspect_all)
     if not rev or len(rev) != 1 or rev[0] not in bf.ACCEPTED_DB_REVISIONS:
-        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0013/0014 와 다릅니다. 변경된 내용은 없습니다.", 409)
+        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0013/0014/0015 와 다릅니다. 변경된 내용은 없습니다.", 409)
+    legacy = _legacy_rev(rev[0])
     for t in TABLE_ORDER:
-        if cols[t] != set(TABLES[t].names):
+        if cols[t] != set(bf._spec_for(t, legacy).names):
             raise BackupError("schema_mismatch", "DB 테이블/열 구성이 백업 형식과 다릅니다. 변경된 내용은 없습니다.", 409)
-    if rev[0] == bf.AUTH_DB_REVISION:
+    if rev[0] != "0013":
         for t, expected in bf.AUTH_TABLE_COLUMNS.items():
             if auth[t] != set(expected):
                 raise BackupError("schema_mismatch", "DB 인증 테이블 구성이 0014 와 다릅니다. 변경된 내용은 없습니다.", 409)
+    return rev[0]
 
 
 async def _identity(conn) -> str:
@@ -165,10 +173,11 @@ def verify_token(token: str, file_sha256: str, now: float | None = None) -> dict
 
 # ── 읽기 ──────────────────────────────────────────────────────────────────────────────────────
 
-async def _read_tables(conn, hook: bool = False) -> dict[str, list[tuple]]:
+async def _read_tables(conn, hook: bool = False, legacy: bool = False) -> dict[str, list[tuple]]:
+    """legacy=True(0013/0014 DB)는 없는 명세서 기준 3열을 질의하지 않고 0013 열 구성으로만 읽는다."""
     out: dict[str, list[tuple]] = {}
     for t in TABLE_ORDER:
-        cols = ", ".join(_q(c) for c in TABLES[t].names)
+        cols = ", ".join(_q(c) for c in bf._spec_for(t, legacy).names)
         res = await conn.execute(sa.text(f"SELECT {cols} FROM {_q(t)} ORDER BY {_q('id')}"))
         out[t] = [tuple(r) for r in res.all()]
         if hook and t == TABLE_ORDER[0]:
@@ -205,9 +214,9 @@ async def export_backup(db: AsyncSession) -> tuple[bytes, dict[str, int]]:
     try:
         conn = await _snapshot_conn(db, read_only_snapshot=True)
         _require_pg(conn, "백업 내려받기")
-        await _check_schema(conn)
-        rows = await _read_tables(conn, hook=True)
-        data = bf.build_backup_zip(rows)
+        legacy = _legacy_rev(await _check_schema(conn))
+        rows = await _read_tables(conn, hook=True, legacy=legacy)
+        data = bf.build_backup_zip(rows, legacy_contract=legacy)     # 0013/0014 DB 는 0013 계약 ZIP, 0015 DB 는 새 계약 ZIP
         return data, {t: len(rows[t]) for t in TABLE_ORDER}
     except BackupError:
         raise
@@ -228,11 +237,18 @@ def _not_empty_error(counts: dict[str, int]) -> BackupError:
     )
 
 
+def _check_contract(parsed: bf.ParsedBackup, db_rev: str) -> None:
+    """0015 계약 파일(명세서 계좌 기준 포함)은 그 열이 없는 0013/0014 DB 에 넣을 수 없다(기준을 조용히 버리지 않는다).
+    0013 계약 파일은 0013/0014/0015 어느 DB 에도 읽어 넣을 수 있다(0015 는 이관 표시와 함께)."""
+    if _legacy_rev(db_rev) and parsed.source_revision != bf.LEGACY_SCHEMA_REVISION:
+        raise BackupError("schema_mismatch", "이 백업 파일은 명세서 계좌 기준(0015)을 담고 있어, 그 열이 없는 이 DB(0013/0014)에는 복원할 수 없습니다. 변경된 내용은 없습니다.", 409)
+
+
 async def preview_backup(db: AsyncSession, data: bytes) -> dict:
     parsed = bf.read_backup(data)  # DB 접근 전에 파일 검증 — 실패하면 DB 를 건드리지 않는다
     try:
         conn = await _snapshot_conn(db, read_only_snapshot=True)
-        await _check_schema(conn)
+        _check_contract(parsed, await _check_schema(conn))
         existing = await _counts(conn)
         if any(existing.values()):
             raise _not_empty_error(existing)
@@ -249,6 +265,7 @@ async def preview_backup(db: AsyncSession, data: bytes) -> dict:
         "status": "ok",
         "format_version": bf.FORMAT_VERSION,
         "schema_revision": bf.SCHEMA_REVISION,
+        "source_revision": parsed.source_revision,
         "created_at": parsed.created_at,
         "tables": counts,
         "total_rows": total,
@@ -261,8 +278,8 @@ async def preview_backup(db: AsyncSession, data: bytes) -> dict:
 
 # ── 복원 ──────────────────────────────────────────────────────────────────────────────────────
 
-def _json_rows(name: str, rows: list[tuple]) -> str:
-    spec = TABLES[name]
+def _json_rows(name: str, rows: list[tuple], legacy: bool = False) -> str:
+    spec = bf._spec_for(name, legacy)
     out = []
     for r in rows:
         d = {}
@@ -325,7 +342,9 @@ async def restore_backup(db: AsyncSession, data: bytes, token: str) -> dict:
                 raise BackupError("busy", "다른 쓰기 또는 복원이 진행 중이라 시작하지 못했습니다. 잠시 후 다시 시도하세요. 변경된 내용은 없습니다.", 409) from None
             raise
         await _checkpoint("restore_locked")
-        await _check_schema(conn)
+        db_rev = await _check_schema(conn)
+        _check_contract(parsed, db_rev)
+        legacy = _legacy_rev(db_rev)
         existing = await _counts(conn)
         if any(existing.values()):
             raise _not_empty_error(existing)
@@ -335,17 +354,18 @@ async def restore_backup(db: AsyncSession, data: bytes, token: str) -> dict:
         counts = parsed.counts
         total = sum(counts.values())
         if total:
+            target_rows = parsed.rows_for(legacy)                 # 0013/0014 DB 에는 없는 기준 열을 넣지 않는다
             for t in TABLE_ORDER:
-                if not parsed.rows[t]:
+                if not target_rows[t]:
                     continue
-                cols = ", ".join(_q(c) for c in TABLES[t].names)
+                cols = ", ".join(_q(c) for c in bf._spec_for(t, legacy).names)
                 await conn.execute(
                     sa.text(f"INSERT INTO {_q(t)} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{_q(t)}, CAST(:rows AS jsonb))"),
-                    {"rows": _json_rows(t, parsed.rows[t])},
+                    {"rows": _json_rows(t, target_rows[t], legacy)},
                 )
             await _checkpoint("restore_inserted")
             await _restart_sequences(conn, parsed)
-            await _verify_restored(conn, parsed)
+            await _verify_restored(conn, parsed, legacy)
         committing = True  # 이 시점부터의 실패는 '저장됐는지 아닌지' 알 수 없다
         await db.commit()
         committed = True
@@ -379,9 +399,10 @@ async def restore_backup(db: AsyncSession, data: bytes, token: str) -> dict:
     }
 
 
-async def _verify_restored(conn, parsed: bf.ParsedBackup) -> None:
-    """커밋 전: DB 에 들어간 행을 다시 읽어 파일에서 읽은 행과 정규화 비교한다."""
-    actual = await _read_tables(conn)
+async def _verify_restored(conn, parsed: bf.ParsedBackup, legacy: bool = False) -> None:
+    """커밋 전: DB 에 들어간 행을 다시 읽어 파일에서 읽은 행과 정규화 비교한다(DB 의 열 구성 기준)."""
+    actual = await _read_tables(conn, legacy=legacy)
+    expected = parsed.rows_for(legacy)
     for t in TABLE_ORDER:
-        if len(actual[t]) != len(parsed.rows[t]) or bf.table_digest(t, actual[t]) != bf.table_digest(t, parsed.rows[t]):
+        if len(actual[t]) != len(expected[t]) or bf.table_digest(t, actual[t], legacy) != bf.table_digest(t, expected[t], legacy):
             raise BackupError("verify_failed", "복원 결과 검증에 실패해 취소했습니다.", 500)

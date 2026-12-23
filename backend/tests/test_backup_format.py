@@ -34,7 +34,7 @@ def sample_rows() -> dict[str, list[tuple]]:
     ]
     t["ledger_entries"] = [(2, 5, 1, -30_000), (7, 9, 1, 10_000)]
     t["cards"] = [(1, "삼성", 3, 1, 13, True, created)]
-    t["card_statements"] = [(1, 1, date(2026, 11, 1), date(2026, 11, 30), date(2026, 12, 13), 30_000, 0, "billed", created)]
+    t["card_statements"] = [(1, 1, date(2026, 11, 1), date(2026, 11, 30), date(2026, 12, 13), 30_000, 0, "billed", created, 3, 1, False)]
     t["card_statement_items"] = [(1, 1, 5, 30_000, "lump_sum", None), (3, 1, 9, -10_000, None, 5)]
     t["budget_periods"] = [(1, date(2026, 11, 1), date(2026, 11, 30), "closed", created, None),
                            (2, date(2026, 12, 1), date(2026, 12, 31), "open", created, 1)]
@@ -142,7 +142,7 @@ async def test_cells_use_null_and_string_prefixes_and_fixed_formats(good):
     assert ",s:s:," in tx and ",s:," in tx                      # 문자열 "s:" 는 s:s:, 빈 문자열은 s:, NULL 은 n:
     row = bf.encode_cell(bf.TABLES["categories"].cols[1], "=1+1")
     assert row == "s:=1+1"                                      # 수식처럼 보이는 문자열은 항상 s: 로 시작
-    assert json.loads(f["manifest.json"])["format_version"] == 1 and json.loads(f["manifest.json"])["schema_revision"] == "0013"
+    assert json.loads(f["manifest.json"])["format_version"] == 1 and json.loads(f["manifest.json"])["schema_revision"] == "0015"
     # naive 열은 시간대를 붙이지 않는다
     assert ",2026-12-04T01:02:03.000004\r\n" in f["purpose_funds.csv"].decode()
 
@@ -436,11 +436,12 @@ async def test_token_is_bound_to_file_signature_and_expiry(good, api_key):
         config_module.settings.API_KEY = api_key
 
 
-# ── 소유자 인증 도입 후 호환 계약(CSV FORMAT 1 / 장부 schema 0013 유지, DB 0013·0014 명시 허용) ─────────────
+# ── 호환 계약(CSV FORMAT 1 / 새 장부 schema 0015, 0013 ZIP 읽기 호환, DB 0015 명시 허용) ─────────────
 
 async def test_format_and_ledger_schema_contract_unchanged_and_db_revisions_explicit():
-    assert bf.FORMAT_VERSION == 1 and bf.SCHEMA_REVISION == "0013"
-    assert bf.ACCEPTED_DB_REVISIONS == ("0013", "0014")
+    assert bf.FORMAT_VERSION == 1 and bf.SCHEMA_REVISION == "0015" and bf.LEGACY_SCHEMA_REVISION == "0013"
+    assert bf.ACCEPTED_DB_REVISIONS == ("0013", "0014", "0015")          # 구형 DB(명세서 기준 열 없음)도 0013 계약으로 지원
+    assert bf.LEGACY_DB_REVISIONS == ("0013", "0014") and bf.RESET_DB_REVISIONS == ("0014", "0015")   # 인증 없는 0013 은 reset 제외
     assert len(bf.TABLE_ORDER) == 20
 
 
@@ -454,7 +455,7 @@ async def test_auth_state_is_outside_ledger_metadata_table_order_and_zip():
     names = set(_files(z))
     assert len(names) == 21 and not any(a in n for a in auth for n in names)
     m = json.loads(_files(z)["manifest.json"])
-    assert m["format_version"] == 1 and m["schema_revision"] == "0013" and {e["name"] for e in m["tables"]} == set(bf.TABLE_ORDER)
+    assert m["format_version"] == 1 and m["schema_revision"] == "0015" and {e["name"] for e in m["tables"]} == set(bf.TABLE_ORDER)
 
 
 async def test_zip_with_auth_table_entry_or_db_revision_label_is_rejected(good):
@@ -463,6 +464,51 @@ async def test_zip_with_auth_table_entry_or_db_revision_label_is_rejected(good):
     _expect(_zip(files), "bad_zip")
     files = _files(good)
     m = json.loads(files["manifest.json"])
-    m["schema_revision"] = "0014"                       # 장부 계약 버전은 0013 만 허용(DB 리비전과 분리)
+    m["schema_revision"] = "0014"                       # 장부 계약 버전은 0013(구형 읽기)·0015 만 허용(DB 리비전과 분리)
     files["manifest.json"] = json.dumps(m).encode()
     _expect(_zip(files), "unsupported_version")
+
+
+# ── 0013 계약 ZIP 읽기 호환: 명세서 계좌 기준은 같은 파일의 Card 값으로 채우고 이관 표시 ───────────────
+
+def test_legacy_0013_zip_is_read_and_statement_basis_filled_from_card():
+    rows = sample_rows()
+    z = bf.build_backup_zip(rows, NOW, legacy_contract=True)
+    m = json.loads(_files(z)["manifest.json"])
+    assert m["schema_revision"] == "0013"
+    assert next(e for e in m["tables"] if e["name"] == "card_statements")["columns"] == list(bf.LEGACY_STATEMENT_SPEC.names)
+    parsed = bf.read_backup(z)
+    assert parsed.source_revision == "0013"
+    stmt = parsed.rows["card_statements"][0]
+    card = parsed.rows["cards"][0]
+    assert stmt[-3:] == (card[2], card[3], True)                       # 채무·출금 계좌는 백업 Card 값, 이관 표시 True
+    assert parsed.rows["card_statements"][0][:-3] == rows["card_statements"][0][:-3]   # 나머지 값 보존
+    assert parsed.counts == bf.read_backup(bf.build_backup_zip(rows, NOW)).counts
+
+
+def test_new_0015_zip_roundtrips_statement_basis_exactly():
+    rows = sample_rows()
+    rows["card_statements"] = [rows["card_statements"][0][:-3] + (1, 3, False)]    # 카드 현재 설정과 다른 저장 기준
+    parsed = bf.read_backup(bf.build_backup_zip(rows, NOW))
+    assert parsed.source_revision == "0015" and parsed.rows["card_statements"] == rows["card_statements"]
+
+
+def test_legacy_zip_with_new_columns_or_new_zip_with_legacy_columns_is_rejected():
+    rows = sample_rows()
+    files = _files(bf.build_backup_zip(rows, NOW))
+    m = json.loads(files["manifest.json"])
+    m["schema_revision"] = "0013"                     # 0015 열을 가진 파일이 0013 이라고 주장
+    files["manifest.json"] = json.dumps(m).encode()
+    _expect(_zip(files), "bad_manifest")
+    files = _files(bf.build_backup_zip(rows, NOW, legacy_contract=True))
+    m = json.loads(files["manifest.json"])
+    m["schema_revision"] = "0015"                     # 0013 열을 가진 파일이 0015 라고 주장
+    files["manifest.json"] = json.dumps(m).encode()
+    _expect(_zip(files), "bad_manifest")
+
+
+def test_legacy_zip_statement_with_unknown_card_is_rejected_without_guessing():
+    rows = sample_rows()
+    rows["card_statements"] = [(1, 99) + rows["card_statements"][0][2:]]
+    z = bf.build_backup_zip(rows, NOW, legacy_contract=True)
+    _expect(z, "bad_reference")

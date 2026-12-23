@@ -25,12 +25,20 @@ import app.models  # noqa: F401  (모든 모델을 metadata 에 등록)
 from app.models.owner_auth import OwnerAuthBase
 
 FORMAT_VERSION = 1
-# 장부 데이터 계약 버전(ZIP manifest 에 기록, 20개 장부 테이블 구조). DB alembic 리비전과는 별개다: 0014 는 인증 전용
-# 리비전이라 장부 구조가 같으므로 계약 값을 0013 으로 유지한다. DB 리비전을 0013 으로 위장하지 않는다.
-SCHEMA_REVISION = "0013"
-# 이 계약이 읽고 쓸 수 있는 실제 DB 리비전(명시 목록). 0012/알 수 없는 향후 리비전/복수 head 는 거절한다.
-ACCEPTED_DB_REVISIONS: tuple[str, ...] = ("0013", "0014")
+# 장부 데이터 계약 버전(ZIP manifest 에 기록, 20개 장부 테이블 구조). 새 백업은 0015(card_statements 에 계좌 기준 3열 추가).
+# 0013 계약 ZIP(0014 는 인증 전용이라 장부 구조가 같다)은 읽기만 한다: 명세서 기준은 백업 안의 Card 값으로 채우고 이관 표시한다.
+SCHEMA_REVISION = "0015"
+LEGACY_SCHEMA_REVISION = "0013"
+# 이 계약이 읽고 쓸 수 있는 실제 DB 리비전(명시 목록). 알 수 없는 향후 리비전/복수 head 는 거절한다.
+# 0013/0014 DB 는 card_statements 에 명세서 기준 열이 없으므로 0013 계약(옛 열 구성)으로만 읽고 쓴다. 0015 DB 는 새 계약이다.
+ACCEPTED_DB_REVISIONS: tuple[str, ...] = ("0013", "0014", "0015")
+LEGACY_DB_REVISIONS: tuple[str, ...] = ("0013", "0014")
 AUTH_DB_REVISION = "0014"          # 이 리비전부터 인증 3개 테이블이 있어야 한다(ZIP 대상 아님)
+HEAD_DB_REVISION = "0015"
+# 민감한 전체 삭제(reset)는 인증 3개 테이블이 있는 리비전만 지원한다(인증 없는 0013 은 제외).
+RESET_DB_REVISIONS: tuple[str, ...] = ("0014", "0015")
+# 0013 계약의 card_statements 에는 없는 마지막 3개 열
+STATEMENT_BASIS_COLUMNS = ("liability_account_id", "settlement_account_id", "account_basis_legacy")
 MANIFEST_NAME = "manifest.json"
 
 MAX_ZIP_BYTES = 16 * 1024 * 1024
@@ -125,6 +133,19 @@ def _build_specs() -> dict[str, Table]:
 
 
 TABLES: dict[str, Table] = _build_specs()
+
+
+def _legacy_statement_spec() -> Table:
+    spec = TABLES["card_statements"]
+    assert tuple(c.name for c in spec.cols[-3:]) == STATEMENT_BASIS_COLUMNS
+    return Table(spec.name, spec.cols[:-3], tuple(f for f in spec.fks if f[0] not in STATEMENT_BASIS_COLUMNS), spec.uniques)
+
+
+LEGACY_STATEMENT_SPEC = _legacy_statement_spec()
+
+
+def _spec_for(name: str, legacy: bool) -> Table:
+    return LEGACY_STATEMENT_SPEC if legacy and name == "card_statements" else TABLES[name]
 
 # 인증 테이블(migration 0014): TABLE_ORDER·ZIP·빈 장부 판정·복원 대상에 포함하지 않는다. DB 검사(0014 일 때 존재 확인)에만 쓴다.
 AUTH_TABLE_COLUMNS: dict[str, frozenset[str]] = {
@@ -226,9 +247,9 @@ def decode_cell(table: str, col: Col, cell: str, row: int) -> Any:
 
 # ── CSV 직렬화 ────────────────────────────────────────────────────────────────────────────────
 
-def encode_table(name: str, rows: list[tuple]) -> bytes:
+def encode_table(name: str, rows: list[tuple], legacy: bool = False) -> bytes:
     """rows: 열 순서의 값 튜플(기본키 순서). 반환: UTF-8 CSV 바이트."""
-    spec = TABLES[name]
+    spec = _spec_for(name, legacy)
     buf = io.StringIO(newline="")
     w = csv.writer(buf, lineterminator="\r\n", quoting=csv.QUOTE_MINIMAL)
     w.writerow(spec.names)
@@ -237,12 +258,13 @@ def encode_table(name: str, rows: list[tuple]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def table_digest(name: str, rows: list[tuple]) -> str:
-    return hashlib.sha256(encode_table(name, rows)).hexdigest()
+def table_digest(name: str, rows: list[tuple], legacy: bool = False) -> str:
+    return hashlib.sha256(encode_table(name, rows, legacy)).hexdigest()
 
 
-def build_backup_zip(tables: dict[str, list[tuple]], created_at: datetime | None = None) -> bytes:
-    """20개 테이블의 원시 행으로 ZIP 바이트를 만든다. 복원 불가능한 한도 초과는 거부한다."""
+def build_backup_zip(tables: dict[str, list[tuple]], created_at: datetime | None = None, *, legacy_contract: bool = False) -> bytes:
+    """20개 테이블의 원시 행(현재 계약 열)으로 ZIP 바이트를 만든다. 복원 불가능한 한도 초과는 거부한다.
+    legacy_contract=True 는 0013 계약 ZIP(명세서 기준 열 없음)을 만든다(구형 파일 호환 시험용)."""
     if set(tables) != set(TABLE_ORDER):
         raise BackupError("bad_tables", "백업 대상 테이블 목록이 계약과 다릅니다.", 500)
     created_at = created_at or datetime.now(timezone.utc)
@@ -250,18 +272,22 @@ def build_backup_zip(tables: dict[str, list[tuple]], created_at: datetime | None
     entries = []
     total = 0
     for name in TABLE_ORDER:
-        data = encode_table(name, tables[name])
+        spec = _spec_for(name, legacy_contract)
+        rows_out = tables[name]
+        if legacy_contract and name == "card_statements":
+            rows_out = [r[:len(spec.cols)] for r in rows_out]      # 이미 0013 열 구성이면 그대로, 현재 열 구성이면 기준 3열 제외
+        data = encode_table(name, rows_out, legacy_contract)
         if len(data) > MAX_CSV_BYTES:
             raise BackupError("too_large", "백업 테이블이 복원 가능한 크기 한도를 넘어 내려받을 수 없습니다.", 413)
         total += len(data)
         blobs[f"{name}.csv"] = data
         entries.append({
-            "name": name, "file": f"{name}.csv", "columns": list(TABLES[name].names),
+            "name": name, "file": f"{name}.csv", "columns": list(spec.names),
             "row_count": len(tables[name]), "sha256": hashlib.sha256(data).hexdigest(),
         })
     manifest = json.dumps({
         "format_version": FORMAT_VERSION,
-        "schema_revision": SCHEMA_REVISION,
+        "schema_revision": LEGACY_SCHEMA_REVISION if legacy_contract else SCHEMA_REVISION,
         "created_at": created_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "tables": entries,
     }, ensure_ascii=False, indent=1).encode("utf-8")
@@ -289,6 +315,14 @@ class ParsedBackup:
     file_sha256: str
     created_at: str
     rows: dict[str, list[tuple]]      # 테이블 -> 타입 변환된 행(열 순서), 기본키 순서로 정렬됨
+    source_revision: str = SCHEMA_REVISION   # 파일의 장부 계약 버전(0013 파일은 읽을 때 현재 열 구성으로 이관됨)
+
+    def rows_for(self, legacy: bool) -> dict[str, list[tuple]]:
+        """대상 DB 의 열 구성에 맞춘 행. legacy=True(0013/0014 DB)는 명세서 기준 3열을 뺀다(0013 계약 파일에서만 호출한다)."""
+        if not legacy:
+            return self.rows
+        n = len(LEGACY_STATEMENT_SPEC.cols)
+        return {**self.rows, "card_statements": [r[:n] for r in self.rows["card_statements"]]}
 
     @property
     def counts(self) -> dict[str, int]:
@@ -354,6 +388,7 @@ def read_backup(data: bytes) -> ParsedBackup:
         budget = [MAX_TOTAL_BYTES]
         manifest_raw = _read_limited(zf, by_name[MANIFEST_NAME], MAX_MANIFEST_BYTES, budget)
         manifest = _parse_manifest(manifest_raw)
+        legacy = manifest["schema_revision"] == LEGACY_SCHEMA_REVISION
         raws = {n: _read_limited(zf, by_name[f"{n}.csv"], MAX_CSV_BYTES, budget) for n in TABLE_ORDER}
     entries = {e["name"]: e for e in manifest["tables"]}
     rows: dict[str, list[tuple]] = {}
@@ -361,12 +396,28 @@ def read_backup(data: bytes) -> ParsedBackup:
         e = entries[name]
         if hashlib.sha256(raws[name]).hexdigest() != e["sha256"]:
             raise BackupError("checksum", f"{name}.csv 가 manifest 체크섬과 다릅니다(손상 의심).")
-        rows[name] = _parse_csv(name, raws[name])
+        rows[name] = _parse_csv(name, raws[name], legacy)
         if len(rows[name]) != e["row_count"]:
             raise BackupError("bad_manifest", f"{name}.csv 행 수가 manifest 와 다릅니다.")
-    parsed = ParsedBackup(hashlib.sha256(data).hexdigest(), manifest["created_at"], rows)
+    if legacy:
+        _upgrade_legacy_statements(rows)
+    parsed = ParsedBackup(hashlib.sha256(data).hexdigest(), manifest["created_at"], rows, manifest["schema_revision"])
     check_integrity(parsed)
     return parsed
+
+
+def _upgrade_legacy_statements(rows: dict[str, list[tuple]]) -> None:
+    """0013 계약 파일: 명세서의 채무/출금 계좌 기준을 같은 파일의 Card 현재 값으로 채우고 이관 표시(account_basis_legacy)를 남긴다.
+    과거 실제 계좌를 추정 복원하는 것이 아니다."""
+    cards = {r[0]: r for r in rows["cards"]}
+    ci = {c.name: i for i, c in enumerate(TABLES["cards"].cols)}
+    out = []
+    for r in rows["card_statements"]:
+        card = cards.get(r[1])
+        if card is None:
+            raise BackupError("bad_reference", "card_statements.card_id 가 존재하지 않는 cards 행을 가리킵니다.")
+        out.append(r + (card[ci["liability_account_id"]], card[ci["settlement_account_id"]], True))
+    rows["card_statements"] = out
 
 
 def _parse_manifest(raw: bytes) -> dict:
@@ -377,7 +428,7 @@ def _parse_manifest(raw: bytes) -> dict:
     if not isinstance(m, dict) or set(m) != {"format_version", "schema_revision", "created_at", "tables"}:
         raise BackupError("bad_manifest", "manifest.json 구조가 계약과 다릅니다.")
     ver, rev = m["format_version"], m["schema_revision"]
-    if not (type(ver) is int and ver == FORMAT_VERSION and isinstance(rev, str) and rev == SCHEMA_REVISION):
+    if not (type(ver) is int and ver == FORMAT_VERSION and isinstance(rev, str) and rev in (SCHEMA_REVISION, LEGACY_SCHEMA_REVISION)):
         raise BackupError("unsupported_version", "지원하지 않는 백업 형식 버전 또는 DB 스키마 리비전입니다.")
     ca = m["created_at"]
     try:
@@ -397,7 +448,7 @@ def _parse_manifest(raw: bytes) -> dict:
         if not isinstance(n, str) or n not in TABLES or n in seen:
             raise BackupError("bad_manifest", "manifest 에 허용되지 않았거나 중복된 테이블이 있습니다.")
         seen.add(n)
-        if e["file"] != f"{n}.csv" or e["columns"] != list(TABLES[n].names):
+        if e["file"] != f"{n}.csv" or e["columns"] != list(_spec_for(n, rev == LEGACY_SCHEMA_REVISION).names):
             raise BackupError("bad_manifest", f"manifest 의 {n} 파일명/열 목록이 계약과 다릅니다.")
         if not (type(e["row_count"]) is int and e["row_count"] >= 0):
             raise BackupError("bad_manifest", f"manifest 의 {n} 행 수가 올바르지 않습니다.")
@@ -406,8 +457,8 @@ def _parse_manifest(raw: bytes) -> dict:
     return m
 
 
-def _parse_csv(name: str, raw: bytes) -> list[tuple]:
-    spec = TABLES[name]
+def _parse_csv(name: str, raw: bytes, legacy: bool = False) -> list[tuple]:
+    spec = _spec_for(name, legacy)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:

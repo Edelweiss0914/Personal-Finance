@@ -1,12 +1,12 @@
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
-from app.models.account import Account
+from app.models.account import Account, AccountKind
 from app.models.card import Card, CardStatement, CardStatementItem, StatementStatus
 from app.models.transaction import Transaction, TransactionKind, TransactionStatus
 from app.schemas.card import (
-    ApprovalCandidate, CardCreate, CardStatementCreate, CardStatementItemRead, CardStatementRead,
+    ApprovalCandidate, CardCreate, CardStatementCreate, CardStatementItemRead, CardStatementRead, CardUpdate,
     InstallmentCandidate, InstallmentOriginRead, PaymentCandidate, RefundCandidate, RefundEventRead,
     StatementCandidates, StatementItemInput, StatementPaymentCreate,
 )
@@ -34,29 +34,130 @@ def _won(n: int) -> str:
     return f"{n:,}원"
 
 
+def _clean_name(name: str) -> str:
+    name = name.strip()
+    if not name or len(name) > 100:
+        raise CardError(422, "카드 이름은 1~100자로 입력하세요.")
+    return name
+
+
+def _check_day(day: int) -> int:
+    if not 1 <= day <= 31:
+        raise CardError(422, "정기결제일은 1~31일 사이여야 합니다.")
+    return day
+
+
+async def _validate_accounts(db: AsyncSession, liability_id: int, settlement_id: int,
+                             exclude_card_id: int | None, check_conflict: bool = True) -> None:
+    """카드 채무 계좌(kind=card)와 출금 계좌(kind!=card)의 존재·활성·역할·서로 다름, 활성 카드와의 채무 계좌 충돌."""
+    if liability_id == settlement_id:
+        raise CardError(422, "채무 계좌와 출금 계좌는 서로 달라야 합니다.")
+    liab = await db.get(Account, liability_id)
+    sett = await db.get(Account, settlement_id)
+    if liab is None or not liab.active:
+        raise CardError(422, "채무 계좌가 없거나 비활성입니다.")
+    if sett is None or not sett.active:
+        raise CardError(422, "출금 계좌가 없거나 비활성입니다.")
+    if liab.kind != AccountKind.card:
+        raise CardError(422, "채무 계좌는 종류가 '카드'인 계좌여야 합니다.")
+    if sett.kind == AccountKind.card:
+        raise CardError(422, "출금 계좌는 카드 채무 계좌가 아니어야 합니다.")
+    if check_conflict:
+        q = select(Card.id).where(Card.active == True, Card.liability_account_id == liability_id)
+        if exclude_card_id is not None:
+            q = q.where(Card.id != exclude_card_id)
+        if (await db.execute(q)).first() is not None:
+            raise CardError(409, "이 채무 계좌는 이미 다른 활성 카드가 쓰고 있습니다. 다른 계좌를 고르거나 그 카드를 먼저 정리하세요.")
+
+
 async def create_card(db: AsyncSession, data: CardCreate) -> Card:
-    card = Card(
-        name=data.name,
-        liability_account_id=data.liability_account_id,
-        settlement_account_id=data.settlement_account_id,
-        payment_day=data.payment_day,
-        active=True,
-        created_at=_now(),
-    )
-    db.add(card)
-    await db.commit()
+    try:
+        name, day = _clean_name(data.name), _check_day(data.payment_day)
+        await _validate_accounts(db, data.liability_account_id, data.settlement_account_id, None)
+        card = Card(
+            name=name,
+            liability_account_id=data.liability_account_id,
+            settlement_account_id=data.settlement_account_id,
+            payment_day=day,
+            active=True,
+            created_at=_now(),
+        )
+        db.add(card)
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
     await db.refresh(card)
     return card
 
 
-async def list_cards(db: AsyncSession) -> list[Card]:
-    result = await db.execute(select(Card).where(Card.active == True))
+async def list_cards(db: AsyncSession, include_inactive: bool = False) -> list[Card]:
+    q = select(Card).order_by(Card.id)
+    if not include_inactive:
+        q = q.where(Card.active == True)
+    result = await db.execute(q)
     return list(result.scalars().all())
+
+
+async def _locked_card(db: AsyncSession, card_id: int) -> Card:
+    card = (await db.execute(
+        select(Card).where(Card.id == card_id).with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if card is None:
+        raise CardError(404, "카드를 찾을 수 없습니다.")
+    return card
+
+
+async def update_card(db: AsyncSession, card_id: int, data: CardUpdate) -> Card:
+    try:
+        card = await _update_card(db, card_id, data)
+    except BaseException:
+        await db.rollback()
+        raise
+    await db.refresh(card)
+    return card
+
+
+async def _update_card(db: AsyncSession, card_id: int, data: CardUpdate) -> Card:
+    given = {k for k in data.model_fields_set if getattr(data, k) is not None}
+    if not given:
+        raise CardError(422, "바꿀 항목이 없습니다.")
+    card = await _locked_card(db, card_id)
+    liability = data.liability_account_id if data.liability_account_id is not None else card.liability_account_id
+    settlement = data.settlement_account_id if data.settlement_account_id is not None else card.settlement_account_id
+    final_active = card.active if data.active is None else data.active
+    accounts_changed = (liability, settlement) != (card.liability_account_id, card.settlement_account_id)
+    reactivating = final_active and not card.active
+    if accounts_changed or reactivating:
+        # 이름·일자만 바꾸는 요청은 기존 계좌 문제로 막지 않는다. 비활성 카드의 계좌 변경은 충돌 검사를 재활성화 때로 미룬다.
+        await _validate_accounts(db, liability, settlement, card.id, check_conflict=final_active)
+    if data.name is not None:
+        card.name = _clean_name(data.name)
+    if data.payment_day is not None:
+        card.payment_day = _check_day(data.payment_day)
+    card.liability_account_id = liability
+    card.settlement_account_id = settlement
+    card.active = final_active
+    await db.commit()
+    return card
+
+
+async def delete_card(db: AsyncSession, card_id: int) -> None:
+    try:
+        card = await _locked_card(db, card_id)
+        has = (await db.execute(select(CardStatement.id).where(CardStatement.card_id == card.id).limit(1))).first()
+        if has is not None:
+            raise CardError(409, "이 카드에는 명세서 이력이 있어 삭제할 수 없습니다. 대신 비활성화하면 과거 명세서는 그대로 보존됩니다.")
+        await db.execute(delete(Card).where(Card.id == card.id))
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-async def _get_card(db: AsyncSession, card_id: int, lock: bool = False) -> Card:
+async def _get_card(db: AsyncSession, card_id: int, lock: bool = False, require_active: bool = True) -> Card:
     if lock:
         # 같은 카드의 대조를 직렬화한다 (PostgreSQL 행 잠금. SQLite에서는 무시됨)
         card = (await db.execute(
@@ -64,18 +165,36 @@ async def _get_card(db: AsyncSession, card_id: int, lock: bool = False) -> Card:
         )).scalar_one_or_none()
     else:
         card = await db.get(Card, card_id)
-    if card is None or not card.active:
+    if card is None:
         raise CardError(404, "카드를 찾을 수 없습니다.")
+    if require_active and not card.active:
+        raise CardError(409, "비활성 카드입니다. 새 명세서·승인 후보를 쓰려면 카드 관리에서 재활성화하세요. 과거 명세서 조회와 기존 명세서 납부는 계속 가능합니다.")
     return card
 
 
-async def _mapping_error(db: AsyncSession, card: Card) -> str | None:
+async def _mapping_error(db: AsyncSession, card: Card, liability_account_id: int | None = None) -> str | None:
     """Same liability account on several active cards: never pick one arbitrarily."""
+    liability_account_id = card.liability_account_id if liability_account_id is None else liability_account_id
     result = await db.execute(
-        select(Card.id).where(Card.active == True, Card.liability_account_id == card.liability_account_id, Card.id != card.id)
+        select(Card.id).where(Card.active == True, Card.liability_account_id == liability_account_id, Card.id != card.id)
     )
     if result.first() is not None:
         return "같은 채무 계좌를 쓰는 카드가 둘 이상이라 어느 카드의 승인인지 판단할 수 없습니다. 카드 설정을 먼저 확인하세요."
+    return None
+
+
+async def _basis_error(db: AsyncSession, stmt: CardStatement) -> str | None:
+    """명세서에 연결된 승인·납부의 원장이 명세서가 저장한 계좌와 모순이면 추가 납부를 막는다(합계로 거래를 추정하지 않는다)."""
+    txs = await _load_txs(db, [i.transaction_id for i in stmt.items])
+    for i in stmt.items:
+        tx = txs.get(i.transaction_id)
+        if tx is None:
+            continue
+        if tx.kind == TransactionKind.card_payment:
+            if tx.status == TransactionStatus.normal and not _payment_ledger_ok(tx, stmt.settlement_account_id, stmt.liability_account_id):
+                return f"연결된 납부 #{tx.id}의 원장 계좌가 명세서에 저장된 계좌와 달라 추가 납부를 막았습니다. 기록을 확인하세요."
+        elif tx.original_id is None and not _approval_ledger_ok(tx, stmt.liability_account_id):
+            return f"연결된 승인 #{tx.id}의 원장 계좌가 명세서에 저장된 채무 계좌와 달라 추가 납부를 막았습니다. 기록을 확인하세요."
     return None
 
 
@@ -215,8 +334,9 @@ async def _to_read(db: AsyncSession, stmts: list[CardStatement]) -> list[CardSta
             billed_amount=s.billed_amount, paid_amount=s.paid_amount, remaining_amount=s.remaining_amount,
             status=s.status, created_at=s.created_at,
             items=approvals + payments, approval_items=approvals, payment_items=payments,
-            liability_account_id=card.liability_account_id if card else None,
-            settlement_account_id=card.settlement_account_id if card else None,
+            liability_account_id=s.liability_account_id,
+            settlement_account_id=s.settlement_account_id,
+            account_basis_legacy=bool(s.account_basis_legacy),
             approval_total=approval_total, payment_link_total=payment_total,
             difference=s.billed_amount - approval_total,
             reconciled=s.status != StatementStatus.pending and bool(approvals) and s.billed_amount == approval_total,
@@ -298,6 +418,29 @@ async def statement_candidates(db: AsyncSession, card_id: int, cycle_start=None,
         unlinked_approval_total=sum(a.amount for a in approvals), payments=payments, notes=notes,
         installments=installments, refund_candidates=refund_candidates,
     )
+
+
+async def statement_payment_candidates(db: AsyncSession, statement_id: int) -> list[PaymentCandidate]:
+    """선택한 명세서가 저장한 계좌 기준으로 연결할 수 있는 기존 납부 거래. 카드가 비활성이어도 조회한다."""
+    from app.models.transaction import LedgerEntry
+    stmt = (await db.execute(select(CardStatement).where(CardStatement.id == statement_id))).scalar_one_or_none()
+    if stmt is None:
+        raise CardError(404, "명세서를 찾을 수 없습니다.")
+    on_liability = select(LedgerEntry.transaction_id).where(LedgerEntry.account_id == stmt.liability_account_id)
+    rows = (await db.execute(
+        select(Transaction).where(
+            Transaction.id.in_(on_liability), Transaction.id.not_in(select(CardStatementItem.transaction_id)),
+            Transaction.original_id.is_(None), Transaction.kind == TransactionKind.card_payment,
+            Transaction.status == TransactionStatus.normal,
+        ).options(selectinload(Transaction.ledger_entries))
+    )).scalars().all()
+    out = [
+        PaymentCandidate(transaction_id=t.id, occurred_on=t.occurred_on, amount=t.amount,
+                         from_account_id=stmt.settlement_account_id, memo=t.memo)
+        for t in rows if _payment_ledger_ok(t, stmt.settlement_account_id, stmt.liability_account_id)
+    ]
+    out.sort(key=lambda p: (p.occurred_on, p.transaction_id), reverse=True)
+    return out
 
 
 async def _composition_candidates(db, card: Card, cycle_start, cycle_end, on_liability):
@@ -440,6 +583,8 @@ async def _create_statement(db: AsyncSession, data: CardStatementCreate) -> Card
     stmt = CardStatement(
         card_id=card.id, cycle_start=data.cycle_start, cycle_end=data.cycle_end, due_date=data.due_date,
         billed_amount=data.billed_amount, paid_amount=0, status=StatementStatus.billed, created_at=_now(),
+        liability_account_id=card.liability_account_id, settlement_account_id=card.settlement_account_id,
+        account_basis_legacy=False,
     )
     db.add(stmt)
     await db.flush()
@@ -543,6 +688,8 @@ async def _create_composed_statement(db: AsyncSession, card: Card, data: CardSta
     stmt = CardStatement(
         card_id=card.id, cycle_start=data.cycle_start, cycle_end=data.cycle_end, due_date=data.due_date,
         billed_amount=data.billed_amount, paid_amount=0, status=StatementStatus.billed, created_at=_now(),
+        liability_account_id=card.liability_account_id, settlement_account_id=card.settlement_account_id,
+        account_basis_legacy=False,
     )
     db.add(stmt)
     await db.flush()
@@ -575,13 +722,15 @@ async def _record_payment(db: AsyncSession, statement_id: int, data: StatementPa
     if found.first() is None:
         raise CardError(404, "명세서를 찾을 수 없습니다.")
     stmt = await _load_statement(db, statement_id)
-    card = await _get_card(db, stmt.card_id)
+    card = await _get_card(db, stmt.card_id, require_active=False)   # 비활성 카드의 기존 명세서 납부는 허용
     view = (await _to_read(db, [stmt]))[0]
     if stmt.status == StatementStatus.pending or not view.reconciled:
         raise CardError(409, "승인 거래와 대조되지 않은 명세서라 납부를 기록하거나 연결할 수 없습니다.")
     if view.payment_unconfirmed:
         raise CardError(409, "납부 연결 미확인 명세서입니다. 이미 합계로 반영된 납부에 같은 납부를 다시 더하거나 추정해 복원하지 않습니다.")
-    if err := await _mapping_error(db, card):
+    # 현재 Card 의 중복 채무 계좌 검사(_mapping_error)는 신규 후보·새 명세서에만 쓴다. 이미 확정된 명세서의 납부는
+    # 명세서가 저장한 계좌 기준과 연결된 승인·납부 원장의 일치(_basis_error)로 검증한다.
+    if err := await _basis_error(db, stmt):
         raise CardError(409, err)
 
     mode = data.mode or ("link" if data.payment_transaction_id is not None else None)
@@ -610,7 +759,7 @@ async def _link_payment(db, stmt: CardStatement, card: Card, view: CardStatement
         raise CardError(409, "카드대금 납부 거래가 아닙니다.")
     if tx.status != TransactionStatus.normal:
         raise CardError(409, "취소·환불된 납부 거래는 연결할 수 없습니다.")
-    if not _payment_ledger_ok(tx, card.settlement_account_id, card.liability_account_id):
+    if not _payment_ledger_ok(tx, stmt.settlement_account_id, stmt.liability_account_id):
         raise CardError(409, "납부 거래의 출금 계좌·카드 채무 계좌나 원장 부호·금액이 이 카드와 일치하지 않습니다.")
     if data.amount is not None and data.amount != tx.amount:
         raise CardError(422, f"납부 금액이 거래 금액({_won(tx.amount)})과 다릅니다.")
@@ -628,8 +777,8 @@ async def _create_payment(db, stmt: CardStatement, card: Card, view: CardStateme
         raise CardError(422, "실제 납부일을 입력하세요.")
     if data.amount is None or data.amount <= 0:
         raise CardError(422, "납부 금액은 1원 이상의 정수여야 합니다.")
-    if data.from_account_id != card.settlement_account_id:
-        raise CardError(422, "출금 계좌가 카드에 지정된 출금 계좌와 다릅니다.")
+    if data.from_account_id != stmt.settlement_account_id:
+        raise CardError(422, "출금 계좌가 이 명세서에 저장된 출금 계좌와 다릅니다.")
     if data.expected_remaining is None or data.expected_payment_version is None:
         raise CardError(422, "화면에서 확인한 미납액과 납부 이력 버전이 필요합니다. 새로 조회한 뒤 다시 시도하세요.")
     if data.expected_remaining != stmt.remaining_amount or data.expected_payment_version != view.payment_link_version:
@@ -640,7 +789,7 @@ async def _create_payment(db, stmt: CardStatement, card: Card, view: CardStateme
         db,
         TransactionCreate(
             kind=TransactionKind.card_payment, amount=data.amount, occurred_on=data.paid_on,
-            from_account_id=card.settlement_account_id, card_account_id=card.liability_account_id,
+            from_account_id=stmt.settlement_account_id, card_account_id=stmt.liability_account_id,
             memo=f"카드대금 납부 — {card.name}",
         ),
         commit=False,

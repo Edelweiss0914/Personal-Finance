@@ -6,6 +6,7 @@ import type {
   ObligationCreate, CategoryCreate, ApiIngestionEvent,
   ApiCard, ApiSubscription, ApiPurchaseGoal,
   CardCreate, SubscriptionCreate, PurchaseGoalCreate,
+  CardUpdate, ApiPaymentCandidate,
   ApiCardStatement, ApiStatementCandidates, StatementCreate, StatementPaymentBody,
   RolloverBody, RolloverResult,
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
@@ -137,8 +138,13 @@ export const deleteAllocation = (allocId: number) =>
   api.delete(`/budget-periods/allocations/${allocId}`);
 
 // Cards
-export const getCards = () => api.get<ApiCard[]>('/cards');
+export const getCards = (opts?: { includeInactive?: boolean }) =>
+  api.get<ApiCard[]>(opts?.includeInactive ? '/cards?include_inactive=true' : '/cards');
 export const createCard = (body: CardCreate) => api.post<ApiCard>('/cards', body);
+export const updateCard = (id: number, body: CardUpdate) => api.patch<ApiCard>(`/cards/${id}`, body);
+export const deleteCard = (id: number) => api.delete(`/cards/${id}`);
+export const getStatementPaymentCandidates = (statementId: number) =>
+  api.get<ApiPaymentCandidate[]>(`/card-statements/${statementId}/payment-candidates`);
 export const getCardStatements = (cardId?: number) =>
   api.get<ApiCardStatement[]>(cardId !== undefined ? `/card-statements?card_id=${cardId}` : '/card-statements');
 export const getCardCandidates = (cardId: number, range?: { cycle_start: string; cycle_end: string }) =>

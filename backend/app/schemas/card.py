@@ -11,6 +11,14 @@ class CardCreate(BaseModel):
     payment_day: int
 
 
+class CardUpdate(BaseModel):
+    name: str | None = None
+    liability_account_id: int | None = None
+    settlement_account_id: int | None = None
+    payment_day: int | None = None
+    active: bool | None = None
+
+
 class CardRead(BaseModel):
     id: int
     name: str
@@ -73,8 +81,9 @@ class CardStatementRead(BaseModel):
     # 승인/납부 연결을 구분한 읽기 응답
     approval_items: list[CardStatementItemRead] = []
     payment_items: list[CardStatementItemRead] = []
-    liability_account_id: int | None = None
+    liability_account_id: int | None = None   # 명세서가 저장한 계좌 기준(카드 설정이 바뀌어도 유지)
     settlement_account_id: int | None = None
+    account_basis_legacy: bool = False        # 0015 이관 행: 당시 카드가 참조하던 현재 값을 복사한 것(과거 실제 계좌 아님)
     approval_total: int = 0            # 연결된 승인 원금 합계
     payment_link_total: int = 0        # 취소되지 않은 연결 납부 합계
     difference: int = 0                # 청구액 - 승인 합계

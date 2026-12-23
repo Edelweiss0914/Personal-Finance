@@ -19,7 +19,7 @@ from app.services import backup_format as bf
 from app.services import mail_service
 from app.services import owner_auth_service as svc
 from tests.test_backup_postgresql import (  # noqa: F401  (dbs 는 pytest fixture 로 재사용)
-    AUTH_TABLES, KEY, MIGRATIONS, PG_URL, _alembic_upgrade, _engine, _open_dbs, auth_rows, dbs, raw_tables, seed, seed_auth, seed_rows,
+    AUTH_TABLES, KEY, MIGRATIONS, PG_URL, legacy_tables, _alembic_upgrade, _engine, _open_dbs, auth_rows, dbs, raw_tables, seed, seed_auth, seed_rows,
 )
 from tests.test_owner_auth import CODE, ORIGIN, SMTP_PASSWORD, Clock, FakeTransport, owner_settings
 
@@ -434,8 +434,8 @@ async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guard
     async with _open_dbs("0013", "0013") as d:
         e = d.engines["src"]
         assert await tables_of(e) == set(bf.TABLE_ORDER) | {"alembic_version"}           # 0013 에는 인증 테이블이 없다
-        await seed(e, seed_rows(bulk=50))
-        before = await raw_tables(e)
+        await seed(e, seed_rows(bulk=50), legacy_statements=True)   # 0013 DB 에는 명세서 기준 열이 없다
+        before = await legacy_tables(e)
         before_counts = {t: len(v) for t, v in before.items()}
         assert sum(before_counts.values()) > 100
         async with e.begin() as c:
@@ -443,7 +443,7 @@ async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guard
         async with e.connect() as c:
             assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0014"]
         assert await tables_of(e) == set(bf.TABLE_ORDER) | AUTH_TABLES | {"alembic_version"}
-        assert await raw_tables(e) == before                                             # 장부 자료 열·행·ID 그대로
+        assert await legacy_tables(e) == before                                             # 장부 자료 열·행·ID 그대로
         for t in AUTH_TABLES:
             assert await scalar(e, f'SELECT count(*) FROM "{t}"') == 0
         # 제약: 중복 token_hash / key 거절, 챌린지 FK
@@ -472,17 +472,18 @@ async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guard
             await c.execute(sa.text("DELETE FROM owner_auth_contexts"))
         async with e.begin() as c:
             await c.run_sync(lambda sc: _alembic_downgrade(sc, "0013"))
-        assert await tables_of(e) == set(bf.TABLE_ORDER) | {"alembic_version"} and await raw_tables(e) == before
+        assert await tables_of(e) == set(bf.TABLE_ORDER) | {"alembic_version"} and await legacy_tables(e) == before
         async with e.begin() as c:
             await c.run_sync(lambda sc: _alembic_upgrade(sc, "head"))
-        assert await tables_of(e) >= AUTH_TABLES and await raw_tables(e) == before
+        assert await tables_of(e) >= AUTH_TABLES and await legacy_tables(e) == before
 
 
-async def test_head_is_0014_with_single_head_and_down_revision_0013():
+async def test_head_is_0015_with_single_head_and_chain_0013_0014_0015():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0014"]
+    assert script.get_heads() == ["0015"]
+    assert script.get_revision("0015").down_revision == "0014"
     assert script.get_revision("0014").down_revision == "0013"

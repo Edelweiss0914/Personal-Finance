@@ -30,7 +30,8 @@ logger = logging.getLogger("app.ledger_reset")
 
 PURPOSE = "ledger_reset"
 TOKEN_TTL_SECONDS = bs.TOKEN_TTL_SECONDS
-RESET_DB_REVISION = bf.AUTH_DB_REVISION           # 0014 만 지원(인증 3개 테이블이 있어야 보존을 검증할 수 있다)
+RESET_DB_REVISION = bf.HEAD_DB_REVISION           # 기본(현재 head) 리비전
+RESET_DB_REVISIONS = bf.RESET_DB_REVISIONS        # 0014/0015 지원. 인증 3개 테이블이 없는 0013 에는 이 민감 기능을 열지 않는다
 AUTH_TABLES: tuple[str, ...] = tuple(bf.AUTH_TABLE_COLUMNS)
 PRESERVED_TABLES: tuple[str, ...] = AUTH_TABLES + ("alembic_version",)
 ALLOWED_TABLES = frozenset(TABLE_ORDER) | frozenset(PRESERVED_TABLES)
@@ -52,10 +53,10 @@ def _sign(body: str) -> str:
     return bs._b64(mac)
 
 
-def make_token(identity: str, marker: str, now: float | None = None) -> str:
+def make_token(identity: str, marker: str, now: float | None = None, rev: str = RESET_DB_REVISION) -> str:
     now = time.time() if now is None else now
     body = bs._b64(json.dumps({
-        "v": 1, "pu": PURPOSE, "db": identity, "rev": RESET_DB_REVISION, "mk": marker, "exp": int(now) + TOKEN_TTL_SECONDS,
+        "v": 1, "pu": PURPOSE, "db": identity, "rev": rev, "mk": marker, "exp": int(now) + TOKEN_TTL_SECONDS,
     }, sort_keys=True).encode())
     return f"{body}.{_sign(body)}"
 
@@ -72,7 +73,7 @@ def verify_token(token: str, now: float | None = None) -> dict:
         raise
     except Exception:
         raise bad from None
-    if not isinstance(claims, dict) or claims.get("v") != 1 or claims.get("pu") != PURPOSE or claims.get("rev") != RESET_DB_REVISION:
+    if not isinstance(claims, dict) or claims.get("v") != 1 or claims.get("pu") != PURPOSE or claims.get("rev") not in RESET_DB_REVISIONS:
         raise bad
     try:
         expired = int(claims.get("exp", 0)) < now
@@ -190,17 +191,18 @@ async def _sequences(conn) -> dict[str, list]:
 
 async def _snapshot(conn, schema: str, identity: str) -> dict:
     """한 연결에서 리비전·구조·20표 전체 행 digest·시퀀스 상태를 읽어 표식을 만든다(쓰지 않는다)."""
-    await bs._check_schema(conn)
+    db_rev = await bs._check_schema(conn)
     revs = (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all()
-    if revs != [RESET_DB_REVISION]:
-        raise BackupError("schema_mismatch", "DB 스키마 리비전이 0014 가 아니라 전체 삭제를 지원하지 않습니다. 변경된 내용은 없습니다.", 409)
+    if revs != [db_rev] or db_rev not in RESET_DB_REVISIONS:
+        raise BackupError("schema_mismatch", "DB 스키마 리비전이 0014/0015 가 아니라 전체 삭제를 지원하지 않습니다. 변경된 내용은 없습니다.", 409)
+    legacy = bs._legacy_rev(db_rev)                  # 0014 에는 명세서 기준 열이 없다: 있는 열로만 읽는다
     fingerprint = await _structure(conn, schema)
-    rows = await bs._read_tables(conn)
+    rows = await bs._read_tables(conn, legacy=legacy)
     counts = {t: len(rows[t]) for t in TABLE_ORDER}
-    digests = {t: bf.table_digest(t, rows[t]) for t in TABLE_ORDER}
+    digests = {t: bf.table_digest(t, rows[t], legacy) for t in TABLE_ORDER}
     seqs = await _sequences(conn)
-    marker = _sha({"id": identity, "f": fingerprint, "c": counts, "d": digests, "s": seqs})
-    return {"identity": identity, "schema": schema, "counts": counts, "seqs": seqs, "structure": fingerprint, "marker": marker}
+    marker = _sha({"id": identity, "f": fingerprint, "c": counts, "d": digests, "s": seqs, "r": db_rev})
+    return {"identity": identity, "schema": schema, "counts": counts, "seqs": seqs, "structure": fingerprint, "marker": marker, "rev": db_rev}
 
 
 async def _preserved_digests(conn, schema: str) -> dict[str, str]:
@@ -221,7 +223,7 @@ async def preview_reset(db) -> dict:
         await conn.execute(sa.text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
         identity, schema = await _identity(conn)
         snap = await _snapshot(conn, schema, identity)
-        token = make_token(snap["identity"], snap["marker"])
+        token = make_token(snap["identity"], snap["marker"], rev=snap["rev"])
     except BackupError:
         raise
     except Exception:
@@ -292,7 +294,7 @@ async def reset_ledger(db, token: str) -> dict:
             raise
         await _checkpoint("reset_locked", conn)
         snap = await _snapshot(conn, schema, identity)            # 잠금 아래에서 구조·상태를 미리보기와 다시 대조
-        if claims.get("db") != snap["identity"] or claims.get("mk") != snap["marker"]:
+        if claims.get("db") != snap["identity"] or claims.get("mk") != snap["marker"] or claims.get("rev") != snap["rev"]:
             raise BackupError("state_changed", "미리보기 이후 장부 상태가 바뀌었습니다. 새로 미리보기를 해 주세요. 변경된 내용은 없습니다.", 409)
         total = sum(snap["counts"].values())
         if total == 0:

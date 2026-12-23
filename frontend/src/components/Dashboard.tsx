@@ -674,8 +674,12 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
                     render: (v: string | null) => v ?? <Text type="secondary">-</Text>,
                   },
                   {
-                    title: '출금 계좌', dataIndex: 'settlementAccountId', key: 'settlementAccountId',
-                    render: (v: string) => state.accounts.find(a => a.id === v)?.name ?? v,
+                    title: '출금 계좌', key: 'settlementAccountId',
+                    render: (_: unknown, c: { unverifiedCount: number; recheckCount: number; settlementAccountId: string; settlementAccountIds?: string[] }) => {
+                      const ids = c.settlementAccountIds ?? [c.settlementAccountId];
+                      if (ids.length > 1) return <Text type="secondary">명세서별로 다름({ids.map(i => state.accounts.find(a => a.id === i)?.name ?? i).join(', ')})</Text>;
+                      return state.accounts.find(a => a.id === ids[0])?.name ?? ids[0];
+                    },
                   },
                   {
                     title: '확인', key: 'check',

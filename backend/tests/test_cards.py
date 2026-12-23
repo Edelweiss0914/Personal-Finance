@@ -267,8 +267,14 @@ async def test_M2_1_unclassified_and_ambiguous_card(client: AsyncClient, db_sess
     tx_after = (await client.get(f"{BASE}/transactions")).json()
     assert next(t for t in tx_after if t["id"] == tx2["id"])["category_id"] is None
     # 같은 채무계좌를 쓰는 카드가 둘이면 임의 선택하지 않는다
-    await client.post(f"{BASE}/cards", json={"name": "복제카드", "liability_account_id": s["liab"],
-                                             "settlement_account_id": s["cash"], "payment_day": 5})
+    dup = await client.post(f"{BASE}/cards", json={"name": "복제카드", "liability_account_id": s["liab"],
+                                                   "settlement_account_id": s["cash"], "payment_day": 5})
+    assert dup.status_code == 409                    # 생성 단계에서 활성 채무 계좌 충돌을 막는다
+    from datetime import datetime, timezone
+    from app.models.card import Card                 # 과거에 이미 저장된 중복 설정은 직접 넣어 사용 단계의 방어를 확인한다
+    db_session.add(Card(name="복제카드", liability_account_id=s["liab"], settlement_account_id=s["cash"],
+                        payment_day=5, active=True, created_at=datetime.now(timezone.utc)))
+    await db_session.commit()
     assert (await client.post(f"{BASE}/card-statements", json=_stmt_body(s))).status_code == 409
 
 
@@ -408,7 +414,7 @@ async def test_M2_3_invalid_links_rollback_cancel_legacy(client: AsyncClient, db
     assert (await link(good)).status_code == 409                                         # 취소된 납부 재연결 불가
 
     # 과거 API가 합계만 남긴 명세서: 미확인으로 분리, 추가 연결 거절
-    legacy = CardStatement(card_id=s["card"], cycle_start=date(2026, 9, 14), cycle_end=date(2026, 10, 13),
+    legacy = CardStatement(card_id=s["card"], liability_account_id=s["liab"], settlement_account_id=s["cash"], cycle_start=date(2026, 9, 14), cycle_end=date(2026, 10, 13),
                            due_date=date(2026, 11, 13), billed_amount=30_000, paid_amount=30_000,
                            status=StatementStatus.paid, created_at=datetime.now(timezone.utc))
     db_session.add(legacy)
@@ -702,3 +708,172 @@ async def test_MF_4_fee_origin_delete_protection_and_downgrade_guard(client: Asy
             mod.downgrade()
         assert {r[1] for r in c.execute(text("PRAGMA table_info(card_statement_items)"))} == {"id", "statement_id", "transaction_id", "amount"}
         assert c.execute(text("SELECT amount FROM card_statement_items")).scalar() == 500
+
+
+# ── 카드 관리: 편집·삭제·비활성·명세서 계좌 기준 ──────────────────────────────
+
+async def _card_state(client):
+    return {c["id"]: c for c in (await client.get(f"{BASE}/cards", params={"include_inactive": "true"})).json()}
+
+
+async def test_card_patch_name_and_day_only(client: AsyncClient, db_session):
+    s = await _m2_setup(client, db_session)
+    r = await client.patch(f"{BASE}/cards/{s['card']}", json={"name": "삼성 iD", "payment_day": 25})
+    assert r.status_code == 200, r.text
+    assert (r.json()["name"], r.json()["payment_day"]) == ("삼성 iD", 25)
+    assert (r.json()["liability_account_id"], r.json()["settlement_account_id"]) == (s["liab"], s["cash"])
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={})).status_code == 422
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"name": "  "})).status_code == 422
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"payment_day": 0})).status_code == 422
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"payment_day": 32})).status_code == 422
+    assert (await client.patch(f"{BASE}/cards/9999", json={"name": "x"})).status_code == 404
+
+
+async def test_card_account_change_keeps_statement_basis(client: AsyncClient, db_session):
+    s = await _m2_setup(client, db_session)
+    st = await _confirm(client, s)
+    assert (st["liability_account_id"], st["settlement_account_id"]) == (s["liab"], s["cash"])
+    assert st["account_basis_legacy"] is False
+    before = {k: st[k] for k in ("due_date", "billed_amount", "paid_amount", "status", "cycle_start", "cycle_end")}
+    liab2 = await _card_acc(client, "새 카드 채무")
+    cash2 = await _acc(client, "신한", 300_000)
+    # 잘못된 계좌 변경은 저장하지 않는다
+    for bad in ({"settlement_account_id": s["liab"]}, {"liability_account_id": s["cash"]},
+                {"liability_account_id": liab2, "settlement_account_id": liab2}, {"liability_account_id": 9999}):
+        assert (await client.patch(f"{BASE}/cards/{s['card']}", json=bad)).status_code in (404, 409, 422), bad
+    assert (await _card_state(client))[s["card"]]["liability_account_id"] == s["liab"]
+    r = await client.patch(f"{BASE}/cards/{s['card']}", json={"liability_account_id": liab2, "settlement_account_id": cash2})
+    assert r.status_code == 200, r.text
+    old = (await client.get(f"{BASE}/card-statements")).json()[0]
+    assert (old["liability_account_id"], old["settlement_account_id"]) == (s["liab"], s["cash"])
+    assert {k: old[k] for k in before} == before
+    # 이전 계좌의 미연결 거래는 새 계좌 후보로 넘어오지 않는다
+    leftover = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 7_000, "occurred_on": "2026-12-20", "account_id": s["liab"]})).json()["id"]
+    cand = (await client.get(f"{BASE}/cards/{s['card']}/statement-candidates")).json()
+    assert cand["liability_account_id"] == liab2 and leftover not in [a["transaction_id"] for a in cand["approvals"]]
+    # 기존 명세서 납부 후보·납부는 저장된 기준 계좌를 쓴다
+    old_pay = (await client.post(f"{BASE}/transactions", json={
+        "kind": "card_payment", "amount": 10_000, "occurred_on": "2027-01-13",
+        "from_account_id": s["cash"], "card_account_id": s["liab"]})).json()["id"]
+    new_pay = (await client.post(f"{BASE}/transactions", json={
+        "kind": "card_payment", "amount": 3_000, "occurred_on": "2027-01-13",
+        "from_account_id": cash2, "card_account_id": liab2})).json()["id"]
+    pc = (await client.get(f"{BASE}/card-statements/{old['id']}/payment-candidates")).json()
+    assert [p["transaction_id"] for p in pc] == [old_pay] and pc[0]["from_account_id"] == s["cash"]
+    assert (await client.post(f"{BASE}/card-statements/{old['id']}/payments",
+                              json={"mode": "link", "payment_transaction_id": new_pay})).status_code == 409
+    assert (await client.post(f"{BASE}/card-statements/{old['id']}/payments",
+                              json=_new_pay(old, 5_000, from_account_id=cash2))).status_code == 422
+    r = await client.post(f"{BASE}/card-statements/{old['id']}/payments", json=_new_pay(old, 5_000, from_account_id=s["cash"]))
+    assert r.status_code == 200, r.text
+    assert (r.json()["paid_amount"], r.json()["liability_account_id"]) == (5_000, s["liab"])
+    # 새 명세서는 새 계좌 기준
+    tx2 = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 9_000, "occurred_on": "2027-01-20", "account_id": liab2})).json()["id"]
+    r = await client.post(f"{BASE}/card-statements", json={
+        "card_id": s["card"], "cycle_start": "2027-01-14", "cycle_end": "2027-02-13",
+        "due_date": "2027-02-13", "billed_amount": 9_000, "transaction_ids": [tx2]})
+    assert r.status_code == 201, r.text
+    assert (r.json()["liability_account_id"], r.json()["settlement_account_id"]) == (liab2, cash2)
+
+
+async def test_card_delete_blocked_by_statement_and_keeps_ledger(client: AsyncClient, db_session):
+    s = await _m2_setup(client, db_session)
+    await _confirm(client, s)
+    r = await client.delete(f"{BASE}/cards/{s['card']}")
+    assert r.status_code == 409 and "비활성" in r.json()["detail"]
+    assert s["card"] in await _card_state(client)
+    # 명세서 이력이 없는 카드 설정은 삭제되고 계좌·원장은 남는다
+    liab2 = await _card_acc(client, "임시 채무")
+    cash2 = await _acc(client, "임시 출금", 1_000)
+    tmp = (await client.post(f"{BASE}/cards", json={"name": "임시", "liability_account_id": liab2,
+                                                    "settlement_account_id": cash2, "payment_day": 5})).json()["id"]
+    await client.post(f"{BASE}/transactions", json={"kind": "expense", "amount": 1_000, "occurred_on": "2026-12-20", "account_id": liab2})
+    txs_before = len((await client.get(f"{BASE}/transactions")).json())
+    assert (await client.delete(f"{BASE}/cards/{tmp}")).status_code == 204
+    assert tmp not in await _card_state(client)
+    assert (await client.delete(f"{BASE}/cards/{tmp}")).status_code == 404
+    ids = {a["id"] for a in (await client.get(f"{BASE}/accounts")).json()}
+    assert {liab2, cash2} <= ids and len((await client.get(f"{BASE}/transactions")).json()) == txs_before
+    assert await _bal(client, liab2) == -1_000
+
+
+async def test_card_deactivate_keeps_history_and_existing_payment(client: AsyncClient, db_session):
+    s = await _m2_setup(client, db_session)
+    st = await _confirm(client, s)
+    r = await client.patch(f"{BASE}/cards/{s['card']}", json={"active": False})
+    assert r.status_code == 200 and r.json()["active"] is False
+    assert s["card"] not in [c["id"] for c in (await client.get(f"{BASE}/cards")).json()]
+    assert (await _card_state(client))[s["card"]]["active"] is False
+    assert [x["id"] for x in (await client.get(f"{BASE}/card-statements", params={"card_id": s["card"]})).json()] == [st["id"]]
+    # 신규 명세서·후보는 막고, 기존 명세서 납부는 허용
+    assert (await client.get(f"{BASE}/cards/{s['card']}/statement-candidates")).status_code == 409
+    tx2 = (await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 1_000, "occurred_on": "2027-01-20", "account_id": s["liab"]})).json()["id"]
+    assert (await client.post(f"{BASE}/card-statements", json={
+        "card_id": s["card"], "cycle_start": "2027-01-14", "cycle_end": "2027-02-13",
+        "due_date": "2027-02-13", "billed_amount": 1_000, "transaction_ids": [tx2]})).status_code == 409
+    r = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(st, 45_000, from_account_id=s["cash"]))
+    assert r.status_code == 200, r.text
+    assert (r.json()["status"], r.json()["remaining_amount"]) == ("paid", 0)
+    # 재활성화
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"active": True})).json()["active"] is True
+    assert (await client.get(f"{BASE}/cards/{s['card']}/statement-candidates")).status_code == 200
+
+
+async def test_card_reactivate_conflict_and_edit_ignores_unrelated_bad_account(client: AsyncClient, db_session):
+    s = await _m2_setup(client, db_session)
+    cash2 = await _acc(client, "다른 출금", 1_000)
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"active": False})).status_code == 200
+    other = (await client.post(f"{BASE}/cards", json={"name": "다른 카드", "liability_account_id": s["liab"],
+                                                      "settlement_account_id": cash2, "payment_day": 1}))
+    assert other.status_code == 201                       # 비활성 카드와는 채무 계좌를 나눠 써도 충돌이 아니다
+    r = await client.patch(f"{BASE}/cards/{s['card']}", json={"active": True})
+    assert r.status_code == 409 and "채무" in r.json()["detail"]
+    assert (await _card_state(client))[s["card"]]["active"] is False
+    # 계좌가 이상한 임시 카드라도 이름·일자만 바꾸는 요청은 거부하지 않는다
+    from app.models.card import Card
+    c = await db_session.get(Card, other.json()["id"])
+    c.settlement_account_id = c.liability_account_id
+    await db_session.commit()
+    r = await client.patch(f"{BASE}/cards/{c.id}", json={"name": "이름만", "payment_day": 9})
+    assert r.status_code == 200 and r.json()["name"] == "이름만"
+    assert (await client.patch(f"{BASE}/cards/{c.id}", json={"settlement_account_id": cash2, "liability_account_id": cash2})).status_code == 422
+
+
+async def test_past_statement_payment_not_blocked_by_other_active_card_using_its_stored_accounts(client: AsyncClient, db_session):
+    """과거 명세서가 저장한 채무 계좌를 지금은 다른 활성 카드가 쓰더라도, 명세서 기준으로 납부 후보·새 납부·기존 납부 연결이 된다.
+    (현재 Card 의 중복 매핑 검사는 신규 후보/새 명세서에만 적용된다.)"""
+    s = await _m2_setup(client, db_session)
+    st = await _confirm(client, s)
+    liab2 = await _card_acc(client, "옮긴 채무")
+    cash2 = await _acc(client, "옮긴 출금", 100_000)
+    assert (await client.patch(f"{BASE}/cards/{s['card']}", json={"liability_account_id": liab2, "settlement_account_id": cash2})).status_code == 200
+    other = await client.post(f"{BASE}/cards", json={"name": "새 카드", "liability_account_id": s["liab"],
+                                                     "settlement_account_id": s["cash"], "payment_day": 3})
+    assert other.status_code == 201, other.text                      # 옛 채무 계좌를 이제 다른 활성 카드가 쓴다
+    pre = (await client.post(f"{BASE}/transactions", json={
+        "kind": "card_payment", "amount": 10_000, "occurred_on": "2027-01-13",
+        "from_account_id": s["cash"], "card_account_id": s["liab"]})).json()["id"]
+    pc = (await client.get(f"{BASE}/card-statements/{st['id']}/payment-candidates")).json()
+    assert [p["transaction_id"] for p in pc] == [pre]
+    r = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(st, 5_000, from_account_id=s["cash"]))
+    assert r.status_code == 200, r.text                              # 새 납부 기록
+    assert (r.json()["paid_amount"], r.json()["status"]) == (5_000, "partial")
+    r = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json={"mode": "link", "payment_transaction_id": pre})
+    assert r.status_code == 200, r.text                              # 기존 납부 연결
+    assert (r.json()["paid_amount"], r.json()["remaining_amount"]) == (15_000, 30_000)
+    # 금융 검증은 그대로: 저장 기준과 다른 계좌, 미납 초과, 오래된 확인값은 계속 거절
+    bad_acc = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(r.json(), 1_000, from_account_id=cash2))
+    assert bad_acc.status_code == 422
+    over = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(r.json(), 30_001, from_account_id=s["cash"]))
+    assert over.status_code == 409
+    stale = await client.post(f"{BASE}/card-statements/{st['id']}/payments", json=_new_pay(st, 1_000, from_account_id=s["cash"]))
+    assert stale.status_code == 409
+    # 새 명세서·후보에는 현재 Card 의 중복 매핑 검사가 유지된다
+    from datetime import datetime, timezone
+    from app.models.card import Card
+    db_session.add(Card(name="중복", liability_account_id=liab2, settlement_account_id=cash2, payment_day=5, active=True, created_at=datetime.now(timezone.utc)))
+    await db_session.commit()
+    assert (await client.get(f"{BASE}/cards/{s['card']}/statement-candidates")).json()["mapping_error"]

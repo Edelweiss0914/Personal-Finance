@@ -386,6 +386,8 @@ export interface ApiCardStatement {
   payment_items: ApiStatementItem[];
   liability_account_id: number | null;
   settlement_account_id: number | null;
+  /** true = 0015 이관 행: 당시 카드가 참조하던 현재 값을 복사한 기준(과거 실제 계좌 복원이 아님) */
+  account_basis_legacy?: boolean;
   approval_total: number;
   payment_link_total: number;
   difference: number;
@@ -510,6 +512,14 @@ export interface CardCreate {
   liability_account_id: number;
   settlement_account_id: number;
   payment_day: number;
+}
+
+export interface CardUpdate {
+  name?: string;
+  liability_account_id?: number;
+  settlement_account_id?: number;
+  payment_day?: number;
+  active?: boolean;
 }
 
 /** 서버가 정한 납부 예정 상태. overdue는 실제 은행 미납이 아니라 '기한이 지난 미연결' 표시다. */

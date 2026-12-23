@@ -4,6 +4,9 @@ import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-li
 vi.mock('../api', () => ({
   getCards: vi.fn(),
   createCard: vi.fn(),
+  updateCard: vi.fn(),
+  deleteCard: vi.fn(),
+  getStatementPaymentCandidates: vi.fn(),
   getAccounts: vi.fn(),
   getCardStatements: vi.fn(),
   getCardCandidates: vi.fn(),
@@ -65,6 +68,7 @@ beforeEach(() => {
   m.getAccounts.mockResolvedValue(ACCOUNTS);
   m.getCardStatements.mockResolvedValue([]);
   m.getCardCandidates.mockResolvedValue(CANDS);
+  m.getStatementPaymentCandidates.mockResolvedValue([]);
 });
 afterEach(cleanup);
 
@@ -138,9 +142,10 @@ describe('CardsManager 명세서 대조·납부', () => {
 
   it('새 납부 기록: 확인한 미납·연결 버전과 함께 보내고, 같은 금액 후보는 자동 연결 없이 보여준다', async () => {
     m.getCardStatements.mockResolvedValue([STMT]);
-    m.getCardCandidates.mockResolvedValue({ ...CANDS, approvals: [], payments: [
+    m.getCardCandidates.mockResolvedValue({ ...CANDS, approvals: [], payments: [] });
+    m.getStatementPaymentCandidates.mockResolvedValue([
       { transaction_id: 21, occurred_on: '2027-01-13', amount: 15_000, from_account_id: 1, memo: null },
-    ] });
+    ]);
     m.payCardStatement.mockResolvedValue({ ...STMT, paid_amount: 15_000, remaining_amount: 30_000, status: 'partial' });
     await openStatements();
     fireEvent.click(await screen.findByRole('button', { name: '납부 기록·연결' }));
@@ -159,9 +164,10 @@ describe('CardsManager 명세서 대조·납부', () => {
 
   it('기존 납부 연결: 고른 거래 ID만 보내고 성공 후 다시 읽는다', async () => {
     m.getCardStatements.mockResolvedValue([STMT]);
-    m.getCardCandidates.mockResolvedValue({ ...CANDS, approvals: [], payments: [
+    m.getCardCandidates.mockResolvedValue({ ...CANDS, approvals: [], payments: [] });
+    m.getStatementPaymentCandidates.mockResolvedValue([
       { transaction_id: 21, occurred_on: '2027-01-13', amount: 30_000, from_account_id: 1, memo: null },
-    ] });
+    ]);
     m.payCardStatement.mockResolvedValue({ ...STMT, paid_amount: 30_000, remaining_amount: 15_000, status: 'partial' });
     await openStatements();
     fireEvent.click(await screen.findByRole('button', { name: '납부 기록·연결' }));
@@ -307,5 +313,108 @@ describe('대시보드 카드 청구·납부', () => {
   it('대조·납부 연결이 미확인인 명세서는 미납 합계에서 빼고 개수로 알린다', () => {
     const s = buildCardSummaries([CARD], [{ ...STMT, payment_unconfirmed: true } as never]);
     expect(s[0]).toMatchObject({ outstanding: 0, unverifiedCount: 1 });
+  });
+});
+
+// ── 카드 편집·삭제·비활성·명세서 기준 (가상 고정 자료) ─────────────────────────────
+const ACCOUNTS2 = [...ACCOUNTS, { id: 3, name: '신한', kind: 'checking', active: true }, { id: 4, name: '새 카드 채무', kind: 'card', active: true }];
+
+describe('CardsManager 편집·삭제·비활성', () => {
+  beforeEach(() => { m.getAccounts.mockResolvedValue(ACCOUNTS2); });
+
+  it('편집: 바뀐 항목만 보내고 저장 뒤 목록을 다시 읽는다. 오류면 입력을 유지하고 이유를 보인다', async () => {
+    m.updateCard.mockRejectedValueOnce(new ApiError(409, JSON.stringify({ detail: '이 채무 계좌는 이미 다른 활성 카드가 쓰고 있습니다.' })));
+    m.updateCard.mockResolvedValueOnce({ ...CARD, name: '삼성 iD', settlement_account_id: 3 });
+    render(<CardsManager onChanged={onChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: '삼성카드 편집' }));
+    expect(await screen.findByText(/이미 확정한 명세서는 확정 당시의 계좌 기준/)).toBeTruthy();
+    const name = screen.getByLabelText('카드명') as HTMLInputElement;
+    fireEvent.change(name, { target: { value: '삼성 iD' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(m.updateCard).toHaveBeenCalledWith(7, { name: '삼성 iD' }));
+    expect(await screen.findByText(/저장하지 못했습니다: 이 채무 계좌는 이미 다른 활성 카드/)).toBeTruthy();
+    expect((screen.getByLabelText('카드명') as HTMLInputElement).value).toBe('삼성 iD');   // 입력 유지
+    expect(onChanged).not.toHaveBeenCalled();
+    const loads = m.getCards.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(m.getCards.mock.calls.length).toBeGreaterThan(loads);
+    expect(m.getCards).toHaveBeenLastCalledWith({ includeInactive: true });
+  });
+
+  it('삭제: 확인창에서 설정만 지운다고 알리고, 명세서 이력 충돌은 비활성화로 자동 처리하지 않는다', async () => {
+    m.deleteCard.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '이 카드에는 명세서 이력이 있어 삭제할 수 없습니다. 대신 비활성화하면 과거 명세서는 그대로 보존됩니다.' })));
+    render(<CardsManager onChanged={onChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: '삼성카드 삭제' }));
+    expect(await screen.findByText(/설정만/)).toBeTruthy();
+    expect(screen.getByText(/계좌, 거래, 초기 잔액, 미연결 거래는 삭제하거나 옮기지 않습니다/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '삭제' }));
+    await waitFor(() => expect(m.deleteCard).toHaveBeenCalledWith(7));
+    expect(await screen.findByText(/삭제하지 못했습니다: 이 카드에는 명세서 이력이 있어/)).toBeTruthy();
+    expect(m.updateCard).not.toHaveBeenCalled();                       // 비활성화로 바꿔치지 않는다
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('삭제 성공: 목록을 다시 읽고 대시보드를 갱신한다', async () => {
+    m.deleteCard.mockResolvedValue(undefined);
+    render(<CardsManager onChanged={onChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: '삼성카드 삭제' }));
+    fireEvent.click(await screen.findByRole('button', { name: '삭제' }));
+    expect(await screen.findByText(/카드 설정을 삭제했습니다. 계좌와 거래 기록은 그대로입니다/)).toBeTruthy();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('비활성 카드: 과거 명세서는 후보 요청 없이 보이고 새 명세서는 막히며, 기존 명세서 납부 창은 열린다', async () => {
+    const inactive = { ...CARD, active: false };
+    m.getCards.mockResolvedValue([inactive]);
+    m.getCardStatements.mockResolvedValue([STMT]);
+    m.getStatementPaymentCandidates.mockResolvedValue([{ transaction_id: 21, occurred_on: '2027-01-13', amount: 30_000, from_account_id: 1, memo: null }]);
+    render(<CardsManager onChanged={onChanged} />);
+    expect(await screen.findByText('비활성')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '과거 명세서 보기' }));
+    expect(await screen.findByText(/비활성 카드입니다. 과거 명세서 조회와 기존 명세서 납부는 가능/)).toBeTruthy();
+    expect(await screen.findByText('2027-01-13')).toBeTruthy();
+    expect(m.getCardCandidates).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '명세서 확정' })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: '납부 기록·연결' }));
+    await waitFor(() => expect(m.getStatementPaymentCandidates).toHaveBeenCalledWith(5));
+  });
+
+  it('후보 조회가 실패해도 과거 명세서 이력은 숨기지 않는다', async () => {
+    m.getCardStatements.mockResolvedValue([STMT]);
+    m.getCardCandidates.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '같은 채무 계좌를 쓰는 카드가 둘 이상' })));
+    await openStatementsWithoutWait();
+    expect(await screen.findByText(/승인 후보를 불러오지 못했습니다/)).toBeTruthy();
+    expect(await screen.findByText('2027-01-13')).toBeTruthy();
+  });
+
+  it('납부 창은 카드 현재 설정이 아니라 명세서에 저장된 출금 계좌로 보내고, 오류는 창 안에서 입력과 함께 보인다', async () => {
+    m.getCards.mockResolvedValue([{ ...CARD, settlement_account_id: 3 }]);          // 카드는 신한으로 바뀜
+    m.getCardStatements.mockResolvedValue([{ ...STMT, settlement_account_id: 1, account_basis_legacy: true }]);   // 명세서는 KB국민 기준
+    m.payCardStatement.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '확인한 미납액 또는 납부 이력이 현재와 달라 저장하지 않았습니다.' })));
+    await openStatementsWithoutWait();
+    expect(await screen.findByText('이관 기준')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: '납부 기록·연결' }));
+    expect(await screen.findByText(/출금 계좌\(이 명세서 기준\)/)).toBeTruthy();
+    type('납부일 YYYY-MM-DD', '2027-01-13');
+    type('납부 금액', '15000');
+    fireEvent.click(screen.getByRole('button', { name: '납부 기록' }));
+    await waitFor(() => expect(m.payCardStatement).toHaveBeenCalledWith(5, expect.objectContaining({ mode: 'create', from_account_id: 1 })));
+    const alerts = await screen.findAllByText(/납부 기록 실패: 확인한 미납액 또는 납부 이력이 현재와 달라/);
+    expect(alerts.some(a => a.closest('.ant-modal') !== null)).toBe(true);            // 납부 창 안에서도 이유가 보인다
+    expect((screen.getByPlaceholderText('납부 금액') as HTMLInputElement).value).toBe('15000');   // 입력 유지
+  });
+
+  it('대시보드 출금 계좌: 편집으로 카드 설정이 바뀌어도 과거 미납은 명세서가 저장한 계좌로, 기준이 여럿이면 단정하지 않는다', () => {
+    const edited = { ...CARD, settlement_account_id: 3 };
+    const one = buildCardSummaries([edited], [{ ...STMT, settlement_account_id: 1 } as never]);
+    expect(one[0].settlementAccountIds).toEqual(['1']);
+    const many = buildCardSummaries([edited], [
+      { ...STMT, settlement_account_id: 1 } as never, { ...STMT, id: 6, settlement_account_id: 3 } as never,
+    ]);
+    expect(many[0].settlementAccountIds).toEqual(['1', '3']);
+    expect(many[0].settlementAccountId).toBe('');
+    const none = buildCardSummaries([edited], [{ ...STMT, remaining_amount: 0, paid_amount: 45_000, status: 'paid' } as never]);
+    expect(none[0].settlementAccountIds).toEqual(['3']);                   // 미납이 없으면 현재 카드 설정
   });
 });

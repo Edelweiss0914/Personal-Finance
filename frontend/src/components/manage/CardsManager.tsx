@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Form, Input, InputNumber, Modal, Radio, Select, Table, Tag, Typography } from 'antd';
 import { PlusCircle } from 'lucide-react';
 import {
-  getCards, createCard, getAccounts,
-  getCardStatements, getCardCandidates, createCardStatement, payCardStatement,
+  getCards, createCard, updateCard, deleteCard, getAccounts,
+  getCardStatements, getCardCandidates, createCardStatement, payCardStatement, getStatementPaymentCandidates,
 } from '../../api';
 import type {
-  ApiCard, ApiAccount, CardCreate, ApiCardStatement, ApiStatementCandidates,
+  ApiCard, ApiAccount, CardCreate, CardUpdate, ApiCardStatement, ApiStatementCandidates,
   ApiApprovalCandidate, ApiPaymentCandidate, ApiInstallmentCandidate, ApiRefundCandidate,
   ChargeKind, StatementItemInput,
 } from '../../api/types';
@@ -49,12 +49,18 @@ const STATUS_LABEL: Record<ApiCardStatement['status'], { text: string; color: st
   paid: { text: '완납', color: 'green' },
 };
 
-type PayTarget = { statementId: number; remaining: number; version: string; due: string | null };
+type PayTarget = {
+  statementId: number; remaining: number; version: string; due: string | null;
+  settlementAccountId: number | null; // 명세서가 저장한 출금 계좌(카드의 현재 설정이 아님)
+};
 
 function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; accounts: ApiAccount[]; onChanged?: () => void }) {
   const [statements, setStatements] = useState<ApiCardStatement[] | null>(null);
   const [cands, setCands] = useState<ApiStatementCandidates | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [candError, setCandError] = useState<string | null>(null);
+  const [payCands, setPayCands] = useState<ApiPaymentCandidate[] | null>(null);
+  const [payCandError, setPayCandError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const busy = useRef(false);
@@ -83,23 +89,33 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
 
   const accountName = (id: number | null) => accounts.find(a => a.id === id)?.name ?? (id === null ? '-' : String(id));
 
-  const applyLoaded = (r: { s: ApiCardStatement[]; c: ApiStatementCandidates } | { error: string }) => {
-    if ('error' in r) {
-      // 못 읽은 자료를 '없음/0원'으로 보이지 않게 한다.
+  type Loaded = { s: ApiCardStatement[] | { error: string }; c: ApiStatementCandidates | { error: string } | null };
+  const applyLoaded = (r: Loaded) => {
+    // 명세서 이력은 후보 조회와 분리한다: 후보가 실패하거나 카드가 비활성이어도 과거 이력은 보인다.
+    // 못 읽은 자료를 '없음/0원'으로 보이지 않게 한다.
+    if ('error' in r.s) {
       setStatements(null);
-      setCands(null);
-      setLoadError(r.error);
+      setLoadError(r.s.error);
     } else {
       setStatements(r.s);
-      setCands(r.c);
       setLoadError(null);
+    }
+    if (r.c !== null && 'error' in r.c) {
+      setCands(null);
+      setCandError(r.c.error);
+    } else {
+      setCands(r.c);
+      setCandError(null);
     }
   };
 
-  const fetchLoaded = () =>
-    Promise.all([getCardStatements(card.id), getCardCandidates(card.id)])
-      .then(([s, c]) => ({ s, c }))
-      .catch((e: unknown) => ({ error: errText(e) }));
+  const fetchLoaded = async (): Promise<Loaded> => {
+    const [s, c] = await Promise.all([
+      getCardStatements(card.id).catch((e: unknown) => ({ error: errText(e) })),
+      card.active ? getCardCandidates(card.id).catch((e: unknown) => ({ error: errText(e) })) : Promise.resolve(null),
+    ]);
+    return { s, c };
+  };
 
   async function refresh() {
     applyLoaded(await fetchLoaded());
@@ -107,12 +123,9 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
 
   useEffect(() => {
     let alive = true;
-    Promise.all([getCardStatements(card.id), getCardCandidates(card.id)])
-      .then(([s, c]) => ({ s, c }))
-      .catch((e: unknown) => ({ error: errText(e) }))
-      .then(r => { if (alive) applyLoaded(r); });
+    void fetchLoaded().then(r => { if (alive) applyLoaded(r); });
     return () => { alive = false; };
-  }, [card.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [card.id, card.active, card.liability_account_id, card.settlement_account_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function run(label: string, fn: () => Promise<unknown>): Promise<boolean> {
     if (busy.current) return false;
@@ -207,16 +220,25 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
   }
 
   function openPay(s: ApiCardStatement) {
-    setPay({ statementId: s.id, remaining: s.remaining_amount, version: s.payment_link_version, due: s.due_date });
+    setPay({
+      statementId: s.id, remaining: s.remaining_amount, version: s.payment_link_version, due: s.due_date,
+      settlementAccountId: s.settlement_account_id,
+    });
     setPayMode('create');
     setPaidOn('');
     setPayAmount(null);
     setLinkId(null);
     setActionError(null);
+    // 납부 후보는 카드 후보가 아니라 선택한 명세서의 저장 계좌 기준으로 따로 조회한다.
+    setPayCands(null);
+    setPayCandError(null);
+    getStatementPaymentCandidates(s.id)
+      .then(list => setPayCands(list))
+      .catch((e: unknown) => setPayCandError(errText(e)));
   }
 
   const payValid = payAmount !== null && Number.isInteger(payAmount) && payAmount > 0 && pay !== null && payAmount <= pay.remaining && isIsoDate(paidOn);
-  const sameCandidates: ApiPaymentCandidate[] = (cands?.payments ?? []).filter(p =>
+  const sameCandidates: ApiPaymentCandidate[] = (payCands ?? []).filter(p =>
     (payAmount !== null && p.amount === payAmount) || (isIsoDate(paidOn) && p.occurred_on === paidOn));
 
   async function submitPay() {
@@ -224,9 +246,9 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
     const target = pay;
     let ok = false;
     if (payMode === 'create') {
-      if (!payValid || payAmount === null) return;
+      if (!payValid || payAmount === null || target.settlementAccountId === null) return;
       ok = await run('새 납부 기록', () => payCardStatement(target.statementId, {
-        mode: 'create', amount: payAmount, paid_on: paidOn, from_account_id: card.settlement_account_id,
+        mode: 'create', amount: payAmount, paid_on: paidOn, from_account_id: target.settlementAccountId as number,
         expected_remaining: target.remaining, expected_payment_version: target.version,
       }));
     } else {
@@ -305,7 +327,15 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
     { title: '확정 청구액', dataIndex: 'billed_amount', key: 'b', align: 'right' as const, render: (v: number) => won(v) },
     { title: '납부', dataIndex: 'paid_amount', key: 'pd', align: 'right' as const, render: (v: number) => won(v) },
     { title: '미납', dataIndex: 'remaining_amount', key: 'rem', align: 'right' as const, render: (v: number) => won(v) },
-    { title: '출금 계좌', key: 'acc', render: (_: unknown, s: ApiCardStatement) => accountName(s.settlement_account_id) },
+    {
+      title: '출금 계좌(명세서 기준)', key: 'acc',
+      render: (_: unknown, s: ApiCardStatement) => (
+        <span>
+          {accountName(s.settlement_account_id)}
+          {s.account_basis_legacy && <Tag style={{ marginLeft: 4 }}>이관 기준</Tag>}
+        </span>
+      ),
+    },
     {
       title: '상태', key: 'st',
       render: (_: unknown, s: ApiCardStatement) => (
@@ -333,6 +363,11 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
           message={`카드 명세서 자료를 불러오지 못했습니다 (미납 0원이 아님): ${loadError}`}
           action={<Button size="small" onClick={() => void refresh()}>다시 조회</Button>} />
       )}
+      {!card.active && (
+        <Alert type="info" showIcon style={{ marginBottom: 12 }}
+          message="비활성 카드입니다. 과거 명세서 조회와 기존 명세서 납부는 가능하지만 새 명세서는 만들 수 없습니다. 새로 쓰려면 재활성화하세요." />
+      )}
+      {candError && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={`승인 후보를 불러오지 못했습니다(명세서 이력은 아래에 그대로 표시됩니다): ${candError}`} />}
       {actionError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={actionError} />}
       {notice && <Alert type="success" showIcon style={{ marginBottom: 12 }} message={notice} />}
 
@@ -395,7 +430,7 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
         }}
       />
 
-      <div style={{ marginTop: 16, padding: 12, border: '1px solid #e5e7eb', borderRadius: 8 }}>
+      {card.active && <div style={{ marginTop: 16, padding: 12, border: '1px solid #e5e7eb', borderRadius: 8 }}>
         <div style={{ fontWeight: 600, marginBottom: 8 }}>새 명세서 확정</div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
           <Input aria-label="명세서 시작일" placeholder="시작일 YYYY-MM-DD" style={{ width: 160 }} value={start} onChange={e => setStart(e.target.value)} />
@@ -449,7 +484,7 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
         {rangeApprovals !== null && due !== '' && end !== '' && !(isIsoDate(due) && due >= end) && (
           <Text type="danger" style={{ marginLeft: 8, fontSize: 12 }}>결제일은 마감일 이후의 올바른 날짜여야 합니다.</Text>
         )}
-      </div>
+      </div>}
 
       <Modal
         open={pay !== null} title="납부 기록·연결" onCancel={() => setPay(null)}
@@ -460,8 +495,9 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
       >
         {pay && (
           <div>
+            {actionError && <Alert type="error" showIcon style={{ marginBottom: 8 }} message={actionError} />}
             <div style={{ marginBottom: 8 }}>
-              미납 <b>{won(pay.remaining)}</b> · 결제일(입력) {pay.due ?? '-'} · 출금 계좌 <b>{accountName(card.settlement_account_id)}</b>
+              미납 <b>{won(pay.remaining)}</b> · 결제일(입력) {pay.due ?? '-'} · 출금 계좌(이 명세서 기준) <b>{accountName(pay.settlementAccountId)}</b>
             </div>
             <Radio.Group value={payMode} onChange={e => setPayMode(e.target.value as 'create' | 'link')} style={{ marginBottom: 12 }}>
               <Radio.Button value="create">새 납부 기록</Radio.Button>
@@ -487,7 +523,7 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
               <Table
                 size="small" rowKey="transaction_id" pagination={false}
                 locale={{ emptyText: '연결할 수 있는 기존 납부가 없습니다' }}
-                dataSource={(cands?.payments ?? []).filter(p => p.amount <= pay.remaining)}
+                dataSource={(payCands ?? []).filter(p => p.amount <= pay.remaining)}
                 columns={[
                   { title: '날짜', dataIndex: 'occurred_on', key: 'd' },
                   { title: '금액', dataIndex: 'amount', key: 'a', align: 'right' as const, render: (v: number) => won(v) },
@@ -495,6 +531,9 @@ function StatementsPanel({ card, accounts, onChanged }: { card: ApiCard; account
                 ]}
                 rowSelection={{ type: 'radio', selectedRowKeys: linkId === null ? [] : [linkId], onChange: keys => setLinkId(keys.length ? Number(keys[0]) : null) }}
               />
+            )}
+            {payMode === 'link' && payCandError && (
+              <Alert type="error" showIcon style={{ marginTop: 8 }} message={`납부 후보를 불러오지 못했습니다: ${payCandError}`} />
             )}
           </div>
         )}
@@ -509,13 +548,20 @@ export function CardsManager({ onChanged }: { onChanged?: () => void }) {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [stmtCard, setStmtCard] = useState<ApiCard | null>(null);
+  const [editCard, setEditCard] = useState<ApiCard | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+  const [rowNotice, setRowNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ApiCard | null>(null);
+  const [rowBusy, setRowBusy] = useState(false);
   const [form] = Form.useForm<CardCreate>();
+  const [editForm] = Form.useForm<CardCreate>();
   const [submitting, setSubmitting] = useState(false);
 
   async function load() {
     setLoading(true);
     try {
-      const [c, a] = await Promise.all([getCards(), getAccounts()]);
+      const [c, a] = await Promise.all([getCards({ includeInactive: true }), getAccounts()]);
       setCards(c);
       setAccounts(a);
     } finally { setLoading(false); }
@@ -534,6 +580,73 @@ export function CardsManager({ onChanged }: { onChanged?: () => void }) {
     } finally { setSubmitting(false); }
   }
 
+  function openEdit(c: ApiCard) {
+    setEditError(null);
+    setEditCard(c);
+    editForm.setFieldsValue({
+      name: c.name, liability_account_id: c.liability_account_id,
+      settlement_account_id: c.settlement_account_id, payment_day: c.payment_day,
+    });
+  }
+
+  async function submitEdit(values: CardCreate) {
+    if (!editCard) return;
+    const body: CardUpdate = {};
+    if (values.name !== editCard.name) body.name = values.name;
+    if (values.liability_account_id !== editCard.liability_account_id) body.liability_account_id = values.liability_account_id;
+    if (values.settlement_account_id !== editCard.settlement_account_id) body.settlement_account_id = values.settlement_account_id;
+    if (values.payment_day !== editCard.payment_day) body.payment_day = values.payment_day;
+    if (Object.keys(body).length === 0) { setEditCard(null); return; }
+    setSubmitting(true);
+    setEditError(null);
+    try {
+      const saved = await updateCard(editCard.id, body);
+      setEditCard(null);
+      // 설정이 바뀌면 열려 있던 명세서 후보·선택은 버리고 새로 조회한다.
+      if (stmtCard && stmtCard.id === saved.id) setStmtCard(saved);
+      setRowNotice(`${saved.name} 카드 설정을 저장했습니다.`);
+      setRowError(null);
+      await load();
+      onChanged?.();
+    } catch (e) {
+      setEditError(`저장하지 못했습니다: ${errText(e)}`);   // 입력값은 그대로 둔다
+    } finally { setSubmitting(false); }
+  }
+
+  async function setActive(c: ApiCard, active: boolean) {
+    if (rowBusy) return;
+    setRowBusy(true);
+    setRowError(null);
+    setRowNotice(null);
+    try {
+      await updateCard(c.id, { active });
+      setRowNotice(active ? `${c.name} 카드를 재활성화했습니다.` : `${c.name} 카드를 비활성화했습니다. 과거 명세서 조회와 기존 명세서 납부는 계속 가능합니다.`);
+      await load();
+      onChanged?.();
+    } catch (e) {
+      setRowError(`${active ? '재활성화' : '비활성화'}하지 못했습니다: ${errText(e)}`);
+    } finally { setRowBusy(false); }
+  }
+
+  async function confirmDelete() {
+    const c = deleteTarget;
+    if (!c || rowBusy) return;
+    setRowBusy(true);
+    setRowError(null);
+    setRowNotice(null);
+    try {
+      await deleteCard(c.id);
+      setDeleteTarget(null);
+      setRowNotice(`${c.name} 카드 설정을 삭제했습니다. 계좌와 거래 기록은 그대로입니다.`);
+      await load();
+      onChanged?.();
+    } catch (e) {
+      // 이력 충돌(409)을 비활성화 성공으로 바꾸지 않는다. 이유를 보여 주고 사용자가 직접 선택하게 한다.
+      setDeleteTarget(null);
+      setRowError(`삭제하지 못했습니다: ${errText(e)}`);
+    } finally { setRowBusy(false); }
+  }
+
   const accountName = (id: number) => accounts.find(a => a.id === id)?.name ?? String(id);
 
   const columns = [
@@ -542,7 +655,18 @@ export function CardsManager({ onChanged }: { onChanged?: () => void }) {
     { title: '출금 계좌', dataIndex: 'settlement_account_id', key: 'settlement', render: (v: number) => accountName(v) },
     { title: '결제일', dataIndex: 'payment_day', key: 'payment_day', render: (v: number) => `매월 ${v}일` },
     { title: '상태', dataIndex: 'active', key: 'active', render: (v: boolean) => <Tag color={v ? 'green' : 'default'}>{v ? '활성' : '비활성'}</Tag> },
-    { title: '', key: 'stmt', render: (_: unknown, c: ApiCard) => <Button size="small" onClick={() => setStmtCard(c)}>명세서 관리</Button> },
+    {
+      title: '', key: 'stmt',
+      render: (_: unknown, c: ApiCard) => (
+        <span style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>
+          <Button size="small" onClick={() => setStmtCard(c)}>{c.active ? '명세서 관리' : '과거 명세서 보기'}</Button>
+          <Button size="small" aria-label={`${c.name} 편집`} onClick={() => openEdit(c)}>편집</Button>
+          <Button size="small" aria-label={`${c.name} ${c.active ? '비활성화' : '재활성화'}`} disabled={rowBusy}
+            onClick={() => void setActive(c, !c.active)}>{c.active ? '비활성화' : '재활성화'}</Button>
+          <Button size="small" danger aria-label={`${c.name} 삭제`} disabled={rowBusy} onClick={() => { setRowError(null); setDeleteTarget(c); }}>삭제</Button>
+        </span>
+      ),
+    },
   ];
 
   return (
@@ -550,6 +674,8 @@ export function CardsManager({ onChanged }: { onChanged?: () => void }) {
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
         <Button type="primary" icon={<PlusCircle size={14} />} onClick={() => { form.resetFields(); setModalOpen(true); }}>카드 추가</Button>
       </div>
+      {rowError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={rowError} />}
+      {rowNotice && <Alert type="success" showIcon style={{ marginBottom: 12 }} message={rowNotice} />}
       <Table size="small" loading={loading} dataSource={cards.map(c => ({ ...c, key: c.id }))} columns={columns} pagination={false} />
 
       <Modal
@@ -560,7 +686,55 @@ export function CardsManager({ onChanged }: { onChanged?: () => void }) {
         width={900}
         destroyOnHidden
       >
-        {stmtCard && <StatementsPanel card={stmtCard} accounts={accounts} onChanged={onChanged} />}
+        {stmtCard && <StatementsPanel key={`${stmtCard.id}:${stmtCard.liability_account_id}:${stmtCard.settlement_account_id}:${stmtCard.active}`}
+          card={stmtCard} accounts={accounts} onChanged={onChanged} />}
+      </Modal>
+
+      <Modal
+        open={editCard !== null}
+        title={editCard ? `${editCard.name} 편집` : '카드 편집'}
+        onCancel={() => setEditCard(null)}
+        onOk={() => editForm.submit()}
+        okText="저장"
+        cancelText="취소"
+        confirmLoading={submitting}
+        destroyOnHidden
+        forceRender
+      >
+        <Alert type="info" showIcon style={{ marginBottom: 12 }}
+          message="계좌를 바꿔도 이미 확정한 명세서는 확정 당시의 계좌 기준으로 남습니다. 이전 계좌의 미연결 거래는 새 설정으로 자동으로 넘어오지 않습니다." />
+        {editError && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={editError} />}
+        <Form form={editForm} layout="vertical" onFinish={submitEdit}>
+          <Form.Item name="name" label="카드명" rules={[{ required: true }]}>
+            <Input aria-label="카드명" />
+          </Form.Item>
+          <Form.Item name="liability_account_id" label="채무 계좌 (카드 계좌)" rules={[{ required: true }]}>
+            <Select aria-label="채무 계좌">
+              {accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
+            </Select>
+          </Form.Item>
+          <Form.Item name="settlement_account_id" label="출금 계좌 (대금 출금)" rules={[{ required: true }]}>
+            <Select aria-label="출금 계좌">
+              {accounts.map(a => <Select.Option key={a.id} value={a.id}>{a.name}</Select.Option>)}
+            </Select>
+          </Form.Item>
+          <Form.Item name="payment_day" label="결제일 (일)" rules={[{ required: true }]}>
+            <InputNumber aria-label="결제일" min={1} max={31} style={{ width: '100%' }} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        open={deleteTarget !== null}
+        title={deleteTarget ? `${deleteTarget.name} 카드 설정 삭제` : '카드 설정 삭제'}
+        onCancel={() => setDeleteTarget(null)}
+        onOk={() => void confirmDelete()}
+        okText="삭제"
+        okButtonProps={{ danger: true, disabled: rowBusy }}
+        cancelText="취소"
+      >
+        <p>이 카드 <b>설정만</b> 삭제합니다. 계좌, 거래, 초기 잔액, 미연결 거래는 삭제하거나 옮기지 않습니다.</p>
+        <p>명세서 이력이 있는 카드는 삭제되지 않습니다. 그 경우에는 ‘비활성화’를 선택하세요(과거 명세서는 그대로 보존됩니다).</p>
       </Modal>
 
       <Modal

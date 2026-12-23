@@ -1,6 +1,6 @@
 import enum
 from datetime import date, datetime
-from sqlalchemy import BigInteger, Date, DateTime, String, Integer, ForeignKey, Enum as SAEnum, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, String, Integer, ForeignKey, Enum as SAEnum, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 
@@ -38,6 +38,12 @@ class CardStatement(Base):
     paid_amount: Mapped[int] = mapped_column(BigInteger, default=0)
     status: Mapped[StatementStatus] = mapped_column(SAEnum(StatementStatus), default=StatementStatus.pending)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    # 명세서 확정 시점의 계좌 기준(0015). 카드 설정을 나중에 바꿔도 이 값은 바뀌지 않는다.
+    liability_account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id"))
+    settlement_account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id"))
+    # True = 0015 이관 때 '당시 카드가 참조하던 현재 값'을 복사한 행. 과거 실제 계좌를 복원한 것이 아니다.
+    account_basis_legacy: Mapped[bool] = mapped_column(Boolean, default=False)
 
     card: Mapped["Card"] = relationship("Card", back_populates="statements")
     items: Mapped[list["CardStatementItem"]] = relationship("CardStatementItem", back_populates="statement")

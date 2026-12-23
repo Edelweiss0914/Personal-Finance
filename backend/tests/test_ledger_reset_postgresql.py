@@ -15,8 +15,8 @@ from app.core import config as config_module
 from app.services import backup_format as bf
 from app.services import backup_service as bs_service
 from tests.test_backup_postgresql import (  # noqa: F401  (dbs 는 pytest fixture 로 재사용)
-    H, KEY, PG_URL, StatementLog, _require_isolated_url, auth_rows, counts, dbs, download, preview, raw_tables, restore, seed,
-    seed_auth, seed_rows, seq_state,
+    H, KEY, PG_URL, StatementLog, _open_dbs, _require_isolated_url, _with_client, auth_rows, counts, dbs, download, legacy_tables,
+    preview, raw_tables, restore, seed, seed_auth, seed_rows, seq_state,
 )
 from tests.test_owner_auth import CODE, ORIGIN
 from tests.test_owner_auth_postgresql import boot, code_of, env, new_client, post  # noqa: F401
@@ -235,7 +235,7 @@ async def test_normal_reset_empties_all_twenty_and_preserves_auth_revision_and_s
     assert j["status"] == "cleared" and j["tables"] == n and j["total_rows"] == sum(n.values())
     assert all(v == 0 for v in (await counts(e)).values()) and len(await counts(e)) == 20
     after = await world(e)
-    assert after["auth"] == before["auth"] and after["rev"] == before["rev"] == ["0014"] and after["seq"] == before["seq"]
+    assert after["auth"] == before["auth"] and after["rev"] == before["rev"] == ["0015"] and after["seq"] == before["seq"]
     # 삭제 뒤 새 행은 이어진 번호를 받는다(번호 재사용 없음).
     async with e.connect() as c:
         nxt = (await c.execute(sa.text("SELECT nextval(pg_get_serial_sequence('\"categories\"', 'id'))"))).scalar_one()
@@ -671,3 +671,35 @@ async def test_reset_token_from_before_restore_cannot_clear_the_restored_ledger(
     r = await key_reset(client, old)                                                  # 같은 건수라도 시퀀스·행 digest 가 달라 거절
     assert r.status_code in (409,) and code_of(r) == "state_changed", r.text
     assert await world(dbs.engines["src"]) == before
+
+
+# ── 기존 0014 DB(명세서 기준 열 없음)의 reset 지원 / 인증 없는 0013 은 거절 ────────────────────────────
+
+async def test_reset_works_on_0014_db_using_its_real_columns_and_preserves_auth_and_revision(monkeypatch):
+    monkeypatch.setattr(config_module.settings, "OWNER_AUTH_ENABLED", False)
+    async with _open_dbs("0014", "0014") as d, _with_client(d, monkeypatch) as c:
+        e = d.engines["src"]
+        await seed(e, seed_rows(bulk=3), legacy_statements=True)
+        await seed_auth(e)
+        auth_before, rev_before, seq_before = await auth_rows(e), await revisions(e), await seq_values(e)
+        n = {t: len(v) for t, v in (await legacy_tables(e)).items()}
+        pv = await key_preview(c)
+        assert pv.status_code == 200 and pv.json()["tables"] == n and pv.json()["total_rows"] > 20, pv.text
+        r = await key_reset(c, pv.json()["confirm_token"])
+        assert r.status_code == 200 and r.json()["status"] == "cleared" and r.json()["tables"] == n, r.text
+        assert all(v == 0 for v in (await counts(e)).values())
+        assert await auth_rows(e) == auth_before and await revisions(e) == rev_before == ["0014"] and await seq_values(e) == seq_before
+
+
+async def test_reset_is_not_opened_for_0013_without_auth_tables(monkeypatch):
+    monkeypatch.setattr(config_module.settings, "OWNER_AUTH_ENABLED", False)
+    async with _open_dbs("0013", "0013") as d, _with_client(d, monkeypatch) as c:
+        e = d.engines["src"]
+        await seed(e, seed_rows(bulk=3), legacy_statements=True)
+        before = {"rows": await legacy_tables(e), "seq": await seq_values(e), "rev": await revisions(e)}
+        r = await key_preview(c)
+        assert r.status_code == 409 and code_of(r) in ("unsupported_structure", "schema_mismatch"), r.text
+        forged = rs().make_token("pg:finance_backup_test:x", "m", rev="0013")           # 0013 용 토큰을 만들어도 받아 주지 않는다
+        r = await key_reset(c, forged)
+        assert r.status_code == 400 and code_of(r) == "bad_token", r.text
+        assert {"rows": await legacy_tables(e), "seq": await seq_values(e), "rev": await revisions(e)} == before

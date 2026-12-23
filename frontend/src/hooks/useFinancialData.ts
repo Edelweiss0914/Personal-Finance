@@ -164,10 +164,15 @@ export function buildCardSummaries(cards: ApiCard[], statements: ApiCardStatemen
     const verified = mine.filter(s => s.status !== 'pending' && s.reconciled && !s.payment_unconfirmed);
     const open = verified.filter(s => s.remaining_amount > 0);
     const dues = open.map(s => s.due_date).filter((d): d is string => d !== null).sort();
+    // 출금 계좌는 미납이 남은 명세서가 저장한 기준으로만 보인다(카드 설정을 나중에 바꿔도 과거 미납을 새 계좌로 오표시하지 않는다)
+    const unpaid = mine.filter(s => s.status !== 'pending' && s.remaining_amount > 0 && s.settlement_account_id !== null);
+    const basis = Array.from(new Set(unpaid.map(s => String(s.settlement_account_id)))).sort();
+    const settlementAccountIds = basis.length > 0 ? basis : [String(c.settlement_account_id)];
     return {
       cardId: String(c.id),
       name: c.name,
-      settlementAccountId: String(c.settlement_account_id),
+      settlementAccountId: settlementAccountIds.length === 1 ? settlementAccountIds[0] : '',
+      settlementAccountIds,
       liabilityAccountId: String(c.liability_account_id),
       outstanding: open.reduce((sum, s) => sum + s.remaining_amount, 0),
       nextDueDate: dues[0] ?? null,

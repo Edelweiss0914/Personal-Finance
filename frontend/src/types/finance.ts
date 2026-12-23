@@ -115,6 +115,8 @@ export interface CardSummary {
   cardId: string;
   name: string;
   settlementAccountId: string;
+  /** 미납이 남은 명세서가 저장한 출금 계좌들(여러 기준이면 둘 이상). 없으면 카드 현재 설정. 단일 계좌로 단정하지 않는다. */
+  settlementAccountIds?: string[];
   /** 카드 채무가 쌓이는 계좌. 전체 채무는 이 계좌의 음수 장부 잔액으로 한 번만 공제한다. */
   liabilityAccountId: string;
   /** 대조·연결이 확인된 명세서의 미납 합계 */
