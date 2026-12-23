@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.orm import selectinload
 from sqlalchemy.exc import IntegrityError
 from app.models.ingestion import IngestionEvent, IngestionStatus
 from app.models.account import Account
@@ -14,8 +15,77 @@ from app.services import transaction_service
 INTERNAL_TRANSFER_REVIEW_CODE = "internal_transfer_candidate"
 
 
+# 같은 금액의 은행 출금·입금 알림이 이 시간 안에 서로 다른 내 계좌에서 오면 이체 후보 짝으로 본다.
+PAIR_WINDOW = timedelta(minutes=5)
+PAIR_SOURCES = {"kb_bank", "toss_bank"}
+PAIRED_EVENT_PREFIX = "paired_event="
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _pair_note(other_event_id: int) -> str:
+    return "; ".join([
+        INTERNAL_TRANSFER_REVIEW_CODE,
+        f"{PAIRED_EVENT_PREFIX}{other_event_id}",
+        "같은 금액의 출금·입금 알림이 짝으로 보입니다. 내 계좌 간 이체라면 출금·입금 계좌를 확인한 뒤 거래 관리에서 이체로 확정하세요",
+    ])
+
+
+def _paired_event_id(note: str | None) -> int | None:
+    for part in (note or "").split(";"):
+        part = part.strip()
+        if part.startswith(PAIRED_EVENT_PREFIX):
+            try:
+                return int(part[len(PAIRED_EVENT_PREFIX):])
+            except ValueError:
+                return None
+    return None
+
+
+async def _find_pair(db: AsyncSession, data: NotificationIngest) -> tuple[int, int] | None:
+    """반대 방향·같은 금액·다른 계좌의 최근 자동 기록 알림이 정확히 1건일 때 (event_id, transaction_id)."""
+    if (data.source not in PAIR_SOURCES or not data.amount or not data.account_id
+            or data.is_cancel or data.is_internal_transfer):
+        return None
+    want = TransactionKind.expense if data.is_income else TransactionKind.income
+    rows = (await db.execute(
+        select(IngestionEvent, Transaction)
+        .join(Transaction, Transaction.id == IngestionEvent.created_transaction_id)
+        .where(
+            IngestionEvent.status == IngestionStatus.processed,
+            IngestionEvent.source.in_(PAIR_SOURCES),
+            IngestionEvent.amount == data.amount,
+            IngestionEvent.is_cancel == False,  # noqa: E712
+            IngestionEvent.received_at >= _now() - PAIR_WINDOW,
+            Transaction.kind == want,
+            Transaction.status == TransactionStatus.normal,
+        )
+        .options(selectinload(Transaction.ledger_entries))
+    )).all()
+    found = [
+        (ev.id, tx.id) for ev, tx in rows
+        if len(tx.ledger_entries) == 1 and tx.ledger_entries[0].account_id != data.account_id
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+async def _release_pair(db: AsyncSession, pair: tuple[int, int], new_event_id: int) -> bool:
+    """짝 알림이 자동 기록한 거래를 되돌리고 두 알림을 이체 후보로 검토 대기에 둔다. 되돌릴 수 없으면 False."""
+    partner_id, tx_id = pair
+    try:
+        await transaction_service.delete_transaction(db, tx_id)
+    except transaction_service.RefundError:
+        return False
+    for eid, other in ((partner_id, new_event_id), (new_event_id, partner_id)):
+        await db.execute(
+            update(IngestionEvent).where(IngestionEvent.id == eid).values(
+                status=IngestionStatus.review, created_transaction_id=None, review_note=_pair_note(other),
+            )
+        )
+    await db.commit()
+    return True
 
 
 async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tuple[IngestionEvent, bool]:
@@ -35,6 +105,8 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
 
     # Build sanitized payload
     sanitized = f"title={data.raw_title!r} text={data.raw_text!r} source={data.source} merchant={data.merchant} amount={data.amount}"
+
+    pair = None if data.is_internal_transfer else await _find_pair(db, data)
 
     event = IngestionEvent(
         source=data.source,
@@ -58,6 +130,9 @@ async def ingest_notification(db: AsyncSession, data: NotificationIngest) -> tup
         if data.is_cancel:
             reason_parts.append("cancellation — manual matching required")
         event.review_note = "; ".join(reason_parts)
+    elif pair is not None and await _release_pair(db, pair, event.id):
+        # 짝 알림과 함께 이체 후보로 전환됨(자동 기록 없음). 최신 상태를 다시 읽는다.
+        await db.refresh(event)
     elif data.amount and data.account_id and not data.is_cancel:
         kind = (
             TransactionKind.internal_transfer if data.is_internal_transfer
@@ -206,6 +281,13 @@ async def confirm_transfer(db: AsyncSession, event_id: int, data: TransferConfir
     try:
         event.created_transaction_id = tx_id
         event.status = IngestionStatus.processed
+        pid = _paired_event_id(event.review_note)
+        if pid is not None:
+            partner = (await db.execute(select(IngestionEvent).where(IngestionEvent.id == pid))).scalar_one_or_none()
+            if (partner is not None and partner.status == IngestionStatus.review
+                    and partner.created_transaction_id is None and is_transfer_candidate_note(partner.review_note)):
+                partner.created_transaction_id = tx_id
+                partner.status = IngestionStatus.processed
         await db.commit()
     except Exception:
         await db.rollback()

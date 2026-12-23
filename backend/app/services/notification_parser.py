@@ -20,6 +20,11 @@ class ParseResult:
     approved_at: datetime | None
 
 
+def _minute_bucket() -> int:
+    """UTC 분 단위 구간. 시각 정보가 없는 알림의 중복 키에 섞어, 같은 금액의 다른 시각 알림이 지워지지 않게 한다."""
+    return int(datetime.now(timezone.utc).timestamp() // 60)
+
+
 def _md5_key(title: str, text: str) -> str:
     return hashlib.md5(f"{title}|{text}".encode()).hexdigest()
 
@@ -152,7 +157,8 @@ def _parse_toss(title: str, text: str) -> ParseResult:
     source = "toss_check" if is_check else "toss_bank"
     account_hint = "토스뱅크"
 
-    external_key = _md5_key(title, text)
+    # 토스 알림 본문에는 시각이 없다. 같은 분 안의 재전송만 중복으로 본다.
+    external_key = _md5_key(title, f"{text}|{_minute_bucket()}")
 
     return ParseResult(
         source=source,
