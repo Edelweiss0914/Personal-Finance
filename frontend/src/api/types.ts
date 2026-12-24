@@ -174,11 +174,12 @@ export interface UsageLinkResult {
 export interface TransactionUpdateBody {
   merchant?: string;
   memo?: string;
-  category_id?: number;
+  /** 생략 = 분류 변경 안 함, null = 분류 비우기(미분류), 숫자 = 그 분류로 변경. */
+  category_id?: number | null;
   /** 같은 쓰기 재시도에는 같은 키·같은 내용, 다른 수정에는 새 키(1~100자). */
   request_key?: string;
-  /** 화면이 마지막으로 본 분류. 현재 값과 다르면 서버가 409. */
-  expected_category_id?: number;
+  /** 화면이 마지막으로 본 분류. null = 원래 미분류. 현재 값과 다르면 서버가 409. */
+  expected_category_id?: number | null;
 }
 
 export interface ApiBudgetMovement {
@@ -651,4 +652,40 @@ export interface LedgerResetResult {
   post_commit_verified: boolean;
   /** 커밋 뒤 정리·확인 단계에서 오류가 있었는지(삭제 결과와 무관). */
   cleanup_error: boolean;
+}
+
+// 미연결 거래 확인 → 예산에 연결 (GET/POST /budget-periods/{id}/usage-recovery)
+export interface ApiUsageRecoveryItem {
+  transaction_id: number;
+  occurred_on: string;
+  amount: number;
+  category_id: number;
+  merchant: string | null;
+  allocation_id: number | null;
+  state: 'linkable' | 'linked' | 'held';
+  reason: string | null;
+  /** expense = 원지출(+), refund = 연결된 환불 행(환불일 쪽 음수 사용). 구버전 응답에는 없을 수 있다. */
+  kind?: 'expense' | 'refund';
+  original_id?: number | null;
+  /** 환불 행: 같은 요청에서 함께 연결해야 하는 원지출 ID. */
+  requires_transaction_id?: number | null;
+  /** 이 행과 반드시 한 요청에 보내야 하는 묶음(다른 페이지에 있어도). 비어 있으면 단독 연결. */
+  requires_items?: { transaction_id: number; amount: number }[];
+}
+export interface ApiUsageRecoveryList {
+  period_id: number;
+  period_note: string | null;
+  has_close_evidence: boolean;
+  limit: number;
+  offset: number;
+  next_offset: number | null;
+  items: ApiUsageRecoveryItem[];
+}
+export interface ApiUsageRecoveryResult {
+  period_id: number;
+  linked: number[];
+  already_linked: number[];
+  corrections: unknown[];
+  /** 같은 요청 키·같은 입력의 재전송이면 처음 영수증이다(다시 적용하지 않음). */
+  replayed?: boolean;
 }

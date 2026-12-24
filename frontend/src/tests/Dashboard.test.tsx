@@ -285,6 +285,21 @@ describe('조회 상태(useFinancialData)', () => {
     expect(s.paymentPlans).toEqual([expect.objectContaining({ id: '9', expectedAmount: 80_000, dueDate: '2027-01-25', transactionId: null, state: 'upcoming' })]);
   });
 
+  it('분류 이력: 이력 조회는 비활성 포함 opt-in이고, 비활성 분류의 ID·이름·필수 속성이 거래·예산에 남는다(미분류로 바뀌지 않는다)', async () => {
+    happy();
+    m.getCategories.mockResolvedValue([{ id: 3, name: '옛 필수 생활비', kind: 'expense', active: false, is_essential: true }]);
+    m.getAllTransactions.mockResolvedValue([{
+      id: 55, kind: 'expense', amount: 10_000, occurred_on: '2027-01-12', category_id: 3, merchant: '가상마트', memo: null,
+      status: 'normal', original_id: null, created_at: '', ledger_entries: [{ account_id: 1, signed_amount: -10_000 }],
+    }]);
+    const { result } = renderHook(() => useFinancialData());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(m.getCategories).toHaveBeenCalledWith(undefined, { includeInactive: true });
+    const s = result.current.state;
+    expect(s.transactions[0]).toMatchObject({ category: '옛 필수 생활비', categoryId: 3 });
+    expect(s.budgets[0]).toMatchObject({ category: '옛 필수 생활비', categoryId: 3, isEssential: true });
+  });
+
   it('D031: 계좌의 include_in_spendable과 카테고리의 is_essential(예산 배정은 카테고리 기준)을 화면 상태로 옮긴다', async () => {
     happy();
     const { result } = renderHook(() => useFinancialData());
@@ -729,5 +744,33 @@ describe('D028 조회 상태(useFinancialData): 정정 필드와 보류 조회',
     const s = await load();
     expect(s.budgets[0].correctionTotal).toBeUndefined();
     expect(s.budgets[0].balance).toBeUndefined();
+  });
+});
+
+describe('대시보드 예산 미연결 안내: 이름이 아니라 분류 ID와 실제 사용 연결로 판단 (가상 예시)', () => {
+  const tx = (id: string, categoryId: number | null, category = '식비') => ({
+    id, date: new Date('2027-01-12'), type: 'expense' as const, amount: 12_000, periodAmount: 12_000,
+    category, categoryId, accountId: 'a1',
+  });
+  const bud = (usage: string[] | undefined, categoryId = 7, name = '식비'): Budget => ({
+    id: 'b7', category: name, categoryId, periodStart: new Date('2027-01-10'), periodEnd: new Date('2027-02-09'),
+    targetAmount: 300_000, recognizedExpense: 0, remaining: 300_000, usageTransactionIds: usage,
+  });
+
+  it('같은 분류 배정이 있어도 그 거래가 사용에 연결되지 않았으면 안내하고, 연결됐으면 안내하지 않는다', () => {
+    renderDash(stateOf({ transactions: [tx('t1', 7), tx('t2', 7)], budgets: [bud(['t2'])] }));
+    expect(screen.getByText(/예산에 연결되지 않은 소비: 식비/)).toBeTruthy();
+    expect(screen.getAllByText(/예산에 연결되지 않은 소비/)).toHaveLength(1);
+  });
+
+  it('분류 이름이 같아도 분류 ID가 다르면 다른 분류로 본다(이름만 같은 배정은 연결 근거가 아님)', () => {
+    renderDash(stateOf({ transactions: [tx('t1', 8)], budgets: [bud(['t1'], 7)] }));
+    expect(screen.getByText(/예산 미연결 소비: 식비/)).toBeTruthy();
+  });
+
+  it('사용 근거를 읽지 못했으면 연결 없음이라 하지 않고 확인 불가로 한 번만 알린다', () => {
+    renderDash(stateOf({ transactions: [tx('t1', 7), tx('t2', 7)], budgets: [bud(undefined)] }));
+    expect(screen.queryByText(/예산에 연결되지 않은 소비/)).toBeNull();
+    expect(screen.getAllByText(/예산 사용 기록을 읽지 못한 분류/)).toHaveLength(1);
   });
 });

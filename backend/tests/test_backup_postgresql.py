@@ -594,7 +594,7 @@ async def test_ordinary_writes_are_blocked_until_restore_commits(dbs, client, mo
         tx_body = {"kind": "expense", "amount": 777, "occurred_on": "2026-12-10", "account_id": 1, "category_id": 1, "merchant": "경합"}
         ordinary = asyncio.create_task(client.post(f"{BASE}/transactions", headers=H("tgt"), json=tx_body))
         notif = asyncio.create_task(client.post(f"{BASE}/ingestion/notifications", headers=H("tgt"), json={
-            "source": "kakao", "external_key": "RACE-1", "merchant": "편의점", "amount": 1_000, "is_cancel": False, "account_id": 1}))
+            "source": "kakao", "external_key": "RACE-1", "merchant": "편의점", "amount": 1_000, "approved_at": "2026-12-12T09:00:00+09:00", "is_cancel": False, "account_id": 1}))
         done, _ = await asyncio.wait({ordinary, notif}, timeout=1.5)
         assert not done, "복원이 커밋하기 전에 일반 쓰기가 끼어들었다"
         release.set()

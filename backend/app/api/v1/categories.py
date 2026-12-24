@@ -15,8 +15,12 @@ class ReorderItem(BaseModel):
 
 
 @router.get("", response_model=list[CategoryRead])
-async def list_categories(kind: str | None = None, db: AsyncSession = Depends(get_db)):
-    q = select(Category).where(Category.active == True)
+async def list_categories(kind: str | None = None, include_inactive: bool = False,
+                          db: AsyncSession = Depends(get_db)):
+    """기본은 활성 분류만(새 선택용). include_inactive=true 는 과거 이력 표시용으로 비활성도 포함한다."""
+    q = select(Category)
+    if not include_inactive:
+        q = q.where(Category.active == True)
     if kind:
         q = q.where(Category.kind == kind)
     result = await db.execute(q.order_by(Category.sort_order, Category.name))

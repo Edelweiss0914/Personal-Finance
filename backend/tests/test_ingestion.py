@@ -185,10 +185,10 @@ async def test_I7_normal_expense_and_income_still_processed(client: AsyncClient)
     a, _ = await _two_accounts(client)
     e = await client.post(f"{BASE}/ingestion/notifications", json={
         "source": "kb_bank", "external_key": "N-exp", "merchant": "식당",
-        "amount": 10_000, "account_id": a})
+        "amount": 10_000, "approved_at": "2026-12-12T09:00:00+09:00", "account_id": a})
     i = await client.post(f"{BASE}/ingestion/notifications", json={
         "source": "kb_bank", "external_key": "N-inc", "merchant": "회사",
-        "amount": 20_000, "is_income": True, "account_id": a})
+        "amount": 20_000, "approved_at": "2026-12-12T09:00:00+09:00", "is_income": True, "account_id": a})
     assert e.json()["status"] == i.json()["status"] == "processed"
     txs = (await client.get(f"{BASE}/transactions")).json()
     by_kind = {t["kind"]: t for t in txs}
@@ -424,7 +424,7 @@ async def test_T9_non_candidates_cannot_be_confirmed(client: AsyncClient):
     a, b = await _two_accounts(client)
     # 일반 지출(처리 완료)
     exp = (await client.post(f"{BASE}/ingestion/notifications", json={
-        "source": "kb_bank", "external_key": "M2-9-exp", "merchant": "식당", "amount": 10_000, "account_id": a})).json()
+        "source": "kb_bank", "external_key": "M2-9-exp", "merchant": "식당", "amount": 10_000, "approved_at": "2026-12-12T09:00:00+09:00", "account_id": a})).json()
     assert exp["status"] == "processed"
     # 계좌 미확인 일반 검토 항목
     gen = (await client.post(f"{BASE}/ingestion/notifications", json={
@@ -515,9 +515,9 @@ async def test_T11_failed_save_leaves_no_partial_transfer(client: AsyncClient, m
 async def test_T13_normal_flow_and_lookalike_unchanged(client: AsyncClient):
     a, b = await _two_accounts(client)
     exp = await client.post(f"{BASE}/ingestion/notifications", json={
-        "source": "kb_bank", "external_key": "M2-13e", "amount": 7_000, "account_id": a})
+        "source": "kb_bank", "external_key": "M2-13e", "amount": 7_000, "approved_at": "2026-12-12T09:00:00+09:00", "account_id": a})
     inc = await client.post(f"{BASE}/ingestion/notifications", json={
-        "source": "kb_bank", "external_key": "M2-13i", "amount": 9_000, "is_income": True, "account_id": b})
+        "source": "kb_bank", "external_key": "M2-13i", "amount": 9_000, "approved_at": "2026-12-12T09:00:00+09:00", "is_income": True, "account_id": b})
     noacc = await client.post(f"{BASE}/ingestion/notifications", json={
         "source": "kb_bank", "external_key": "M2-13n", "amount": 9_000})
     assert exp.json()["status"] == inc.json()["status"] == "processed"
@@ -537,3 +537,178 @@ async def test_T14_manual_transfer_and_reingest_dedup_kept(client: AsyncClient):
     again = await _event(client, "M2-14", a)
     assert again["id"] == ev["id"] and again["status"] == "processed"
     assert len(await _txs(client)) == 1
+
+
+# ── 2단계: 알림 검토 수동 등록(confirm-manual) 및 날짜 없는 알림 (합성 데이터) ──────────────
+
+async def _review_event(client, key, acc, **kw):
+    p = {"source": "kakao", "external_key": key, "merchant": "합성편의점", "amount": 3_200,
+         "approved_at": "2026-12-12T09:00:00+09:00", "is_cancel": False}
+    p.update(kw)
+    r = await client.post(f"{BASE}/ingestion/notifications", json=p)
+    assert r.status_code == 200
+    return r.json()
+
+
+def _manual_body(acc, **kw):
+    body = {"kind": "expense", "occurred_on": "2026-12-12", "account_id": acc, "amount": 3_200}
+    body.update(kw)
+    return body
+
+
+async def _manual(client, event_id, body):
+    return await client.post(f"{BASE}/ingestion/notifications/{event_id}/confirm-manual", json=body)
+
+
+async def test_M2_manual_confirm_expense_closes_event_with_one_transaction(client: AsyncClient):
+    acc = await _acc(client)
+    ev = await _review_event(client, "MAN-1", None)
+    assert ev["status"] == "review"
+    before = (await _bal(client))[acc]
+    r = await _manual(client, ev["id"], _manual_body(acc))
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "processed"
+    txs = await _txs(client)
+    assert len(txs) == 1 and txs[0]["kind"] == "expense" and txs[0]["merchant"] == "합성편의점"
+    assert txs[0]["occurred_on"] == "2026-12-12"
+    assert r.json()["created_transaction_id"] == txs[0]["id"]
+    assert (await _bal(client))[acc] == before - 3_200
+    assert (await client.get(f"{BASE}/ingestion/notifications?status=review")).json() == []
+
+
+async def test_M2_manual_confirm_income_is_not_forced_to_expense(client: AsyncClient):
+    acc = await _acc(client)
+    ev = await _review_event(client, "MAN-2", None, amount=None)
+    before = (await _bal(client))[acc]
+    r = await _manual(client, ev["id"], _manual_body(acc, kind="income", amount=70_000))
+    assert r.status_code == 200, r.text
+    tx = (await _txs(client))[0]
+    assert tx["kind"] == "income" and tx["amount"] == 70_000
+    assert (await _bal(client))[acc] == before + 70_000
+
+
+async def test_M2_manual_confirm_repeat_creates_nothing_more(client: AsyncClient):
+    acc = await _acc(client)
+    ev = await _review_event(client, "MAN-3", None)
+    assert (await _manual(client, ev["id"], _manual_body(acc))).status_code == 200
+    bal = await _bal(client)
+    r2 = await _manual(client, ev["id"], _manual_body(acc))
+    assert r2.status_code == 409
+    assert len(await _txs(client)) == 1 and await _bal(client) == bal
+
+
+async def test_M2_manual_confirm_sends_category_and_validates_it(client: AsyncClient):
+    acc = await _acc(client)
+    cat = (await client.post(f"{BASE}/categories", json={"name": "간식", "kind": "expense"})).json()["id"]
+    ev = await _review_event(client, "MAN-4", None)
+    bad = await _manual(client, ev["id"], _manual_body(acc, category_id=99_999))
+    assert bad.status_code == 422 and await _txs(client) == []
+    ok = await _manual(client, ev["id"], _manual_body(acc, category_id=cat))
+    assert ok.status_code == 200
+    assert (await _txs(client))[0]["category_id"] == cat
+
+
+@pytest.mark.parametrize("bad", [
+    {"kind": "internal_transfer"}, {"kind": "card_payment"}, {"amount": 0},
+    {"account_id": 99_999}, {"occurred_on": None},
+])
+async def test_M2_manual_confirm_rejects_invalid_input(client: AsyncClient, bad):
+    acc = await _acc(client)
+    ev = await _review_event(client, "MAN-5", None)
+    body = _manual_body(acc)
+    body.update(bad)
+    r = await _manual(client, ev["id"], body)
+    assert r.status_code in (400, 422)
+    assert await _txs(client) == []
+    assert (await _state(client, ev["id"]))["status"] == "review"
+
+
+async def test_M2_manual_confirm_refuses_transfer_candidate_and_cancel(client: AsyncClient):
+    a, b = await _two_accounts(client)
+    cand = await _event(client, "MAN-6", a)
+    r = await _manual(client, cand["id"], _manual_body(a))
+    assert r.status_code == 422
+    cancel = await _review_event(client, "MAN-7", a, is_cancel=True)
+    assert cancel["status"] == "review"
+    r2 = await _manual(client, cancel["id"], _manual_body(a))
+    assert r2.status_code == 422
+    assert "환불" in r2.json()["detail"] or "원거래" in r2.json()["detail"]
+    assert await _txs(client) == []
+    assert (await _state(client, cancel["id"]))["status"] == "review"
+
+
+async def test_M2_manual_confirm_unknown_event_404(client: AsyncClient):
+    acc = await _acc(client)
+    assert (await _manual(client, 424242, _manual_body(acc))).status_code == 404
+
+
+async def test_M2_failed_save_leaves_event_and_ledger_untouched(client: AsyncClient, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    acc = await _acc(client)
+    ev = await _review_event(client, "MAN-8", None)
+    bal = await _bal(client)
+    real_commit = AsyncSession.commit
+
+    async def boom(self):
+        raise RuntimeError("synthetic save failure")
+
+    monkeypatch.setattr(AsyncSession, "commit", boom)
+    with pytest.raises(RuntimeError):
+        await _manual(client, ev["id"], _manual_body(acc))
+    monkeypatch.setattr(AsyncSession, "commit", real_commit)
+    assert await _txs(client) == [] and await _bal(client) == bal
+    assert (await _state(client, ev["id"]))["status"] == "review"
+    assert (await _manual(client, ev["id"], _manual_body(acc))).status_code == 200
+
+
+async def test_M2_notification_without_date_waits_for_review_not_today(client: AsyncClient):
+    acc = await _acc(client)
+    r = await client.post(f"{BASE}/ingestion/notifications", json={
+        "source": "kakao", "external_key": "NODATE-1", "merchant": "날짜없음", "amount": 4_000,
+        "is_cancel": False, "account_id": acc})
+    assert r.status_code == 200
+    assert r.json()["status"] == "review" and r.json()["created_transaction_id"] is None
+    assert "approved_at missing" in r.json()["review_note"]
+    assert await _txs(client) == []
+    # 사용자가 일자를 입력해 확정한다
+    done = await _manual(client, r.json()["id"], _manual_body(acc, occurred_on="2026-12-05", amount=4_000))
+    assert done.status_code == 200
+    assert (await _txs(client))[0]["occurred_on"] == "2026-12-05"
+
+
+# ── 검수 수정: 처리 완료된 수동확정 알림은 무시로 덮어쓰지 않고, 예산 충돌은 409로 알린다 ───────
+
+async def test_ignore_cannot_overwrite_a_manually_confirmed_event(client: AsyncClient):
+    acc = await _acc(client)
+    ev = await _review_event(client, "IGN-1", None)
+    r = await _manual(client, ev["id"], _manual_body(acc))
+    assert r.status_code == 200, r.text
+    tx_id = r.json()["created_transaction_id"]
+    ig = await client.patch(f"{BASE}/ingestion/notifications/{ev['id']}/ignore")
+    assert ig.status_code == 409, ig.text
+    now = await _state(client, ev["id"])
+    assert now["status"] == "processed" and now["created_transaction_id"] == tx_id
+    assert any(t["id"] == tx_id for t in await _txs(client))
+
+
+async def test_ignore_still_works_for_a_review_event(client: AsyncClient):
+    await _acc(client)
+    ev = await _review_event(client, "IGN-2", None)
+    ig = await client.patch(f"{BASE}/ingestion/notifications/{ev['id']}/ignore")
+    assert ig.status_code == 200 and ig.json()["status"] == "failed"
+
+
+async def test_confirm_manual_budget_conflict_is_a_409_and_leaves_event_in_review(client: AsyncClient, monkeypatch):
+    from app.services import ingestion_service, transaction_service
+    from app.services.budget_service import BudgetConflict
+    acc = await _acc(client)
+    ev = await _review_event(client, "BC-1", None)
+
+    async def boom(*a, **k):
+        raise BudgetConflict("같은 분류의 배정이 중복되어 있습니다")
+    monkeypatch.setattr(transaction_service, "create_transaction", boom)
+    r = await _manual(client, ev["id"], _manual_body(acc))
+    assert r.status_code == 409 and "검토 대기" in r.text
+    monkeypatch.undo()
+    assert (await _state(client, ev["id"]))["status"] == "review"
+    assert len(await _txs(client)) == 0

@@ -726,7 +726,7 @@ def _pre(cond, msg):
 
 
 async def _d026_world(client, db_session, clock, *, tx_before_period=False, tx_category="용돈",
-                      spend=True, confirm=True):
+                      spend=True, confirm=True, legacy_unlinked=False):
     """12/10~1/9 용돈 100,000(이월) 한 개 배정 + (선택) 20,000원 지출 한 건. confirm이면 1/10에 이월 확정."""
     from app.models.category import Category
     clock(date(2026, 12, 10))
@@ -755,6 +755,15 @@ async def _d026_world(client, db_session, clock, *, tx_before_period=False, tx_c
     source = r.json()
     if spend and not tx_before_period:
         tx_id = await make_spend()
+    if legacy_unlinked:
+        # 합성 레거시 상태: 자동 연결이 없던 시절 만들어져 사용 연결이 빠진 거래.
+        # 금액·마감·이월 보호 assertion은 그대로 둔다.
+        from sqlalchemy import delete
+        from app.models.budget import BudgetMovement, BudgetMovementKind
+        await db_session.execute(delete(BudgetMovement).where(
+            BudgetMovement.transaction_id == tx_id, BudgetMovement.kind == BudgetMovementKind.usage))
+        await db_session.commit()
+        source = (await client.get(f"{BASE}/budget-periods/{source['id']}")).json()
     out = None
     if confirm:
         clock(date(2027, 1, 10))
@@ -863,7 +872,7 @@ async def test_D026_control_resend_of_already_linked_usage_after_confirm_changes
 # --- B-1 확정 후 뒤늦은 /usage 연결 (API 직접 호출, 화면 호출처 없음) ---
 
 async def _obs_late_usage(client, db_session, clock):
-    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_before_period=True)
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_before_period=True, legacy_unlinked=True)
     nxt_id = out["next_period"]["id"]
     before = await _carry_view(client, source["id"], nxt_id, ids["용돈"])
     ledger_before = await _ledger_snapshot(client, db_session)
@@ -880,7 +889,7 @@ async def test_D026_B1_late_usage_after_confirm_ledger_untouched(client: AsyncCl
 
 
 async def test_D026_B1_late_usage_after_confirm_keeps_carry_consistent(client: AsyncClient, db_session, clock):
-    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_before_period=True)
+    ids, acc, source, tx, out = await _d026_world(client, db_session, clock, tx_before_period=True, legacy_unlinked=True)
     nxt_id, cat = out["next_period"]["id"], ids["용돈"]
     ledger_before = await _ledger_snapshot(client, db_session)
     r = await _post_usage(client, source["id"], _alloc(source, cat)["id"], tx, 20_000)
@@ -1503,3 +1512,63 @@ async def test_migration_0012_upgrade_preserves_rows_constraints_and_downgrade_g
         assert not names & {"budget_close_snapshots", "budget_correction_operations", "budget_correction_events", "budget_correction_entries"}
         assert "correction_total" not in {r[1] for r in c.execute(text("PRAGMA table_info(budget_allocations)"))}
         assert c.execute(text("SELECT id, allocated, carry_in FROM budget_allocations ORDER BY id")).all() == [(1, 100000, 0), (2, 100000, 80000)]
+
+
+# ── 검수 수정: 실제 마감 원본 보호·당시 정책·연속 이월 ─────────────────────────────────────────
+
+async def test_manual_close_snapshot_blocks_allocation_changes_and_period_delete(client: AsyncClient, db_session, clock):
+    from app.models.budget import BudgetCloseSnapshot
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    closed = await client.post(f"{BASE}/budget-periods/{source['id']}/close")
+    assert closed.status_code == 200, closed.text
+    n = (await db_session.execute(select(func.count()).select_from(BudgetCloseSnapshot))).scalar_one()
+    assert n == 4
+    alloc = _alloc(closed.json(), ids["식비"])
+    assert (await client.delete(f"{BASE}/budget-periods/{source['id']}")).status_code == 409
+    assert (await client.delete(f"{BASE}/budget-periods/allocations/{alloc['id']}")).status_code == 409
+    assert (await client.patch(f"{BASE}/budget-periods/allocations/{alloc['id']}", json={"allocated": 1})).status_code == 409
+    r = await client.post(f"{BASE}/budget-periods/{source['id']}/allocations",
+                          json={"category_id": ids["식비"], "allocated": 5})
+    assert r.status_code == 409
+    db_session.expire_all()
+    assert (await db_session.execute(select(func.count()).select_from(BudgetCloseSnapshot))).scalar_one() == n
+
+
+async def test_plain_past_period_without_close_record_is_still_editable_and_deletable(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock, spend=False)
+    clock(date(2027, 3, 1))                                 # 날짜상 지난 기간이지만 마감 기록은 없다
+    alloc = _alloc(source, ids["식비"])
+    assert (await client.patch(f"{BASE}/budget-periods/allocations/{alloc['id']}", json={"allocated": 90_000})).status_code == 200
+    assert (await client.delete(f"{BASE}/budget-periods/{source['id']}")).status_code == 204
+
+
+async def test_second_consecutive_rollover_is_offered_and_accepted(client: AsyncClient, db_session, clock):
+    ids, acc, source = await _m3_setup(client, db_session, clock)
+    clock(date(2027, 1, 10))
+    first = await _rollover(client, source["id"], _rollover_body(ids))
+    assert first.status_code == 201, first.text
+    nxt = first.json()["next_period"]
+    clock(date(2027, 2, 10))
+    listed = {p["id"]: p for p in (await client.get(f"{BASE}/budget-periods")).json()}
+    assert listed[nxt["id"]]["rollover_source_id"] == source["id"]
+    assert listed[nxt["id"]]["rollover_eligible"] is True, listed[nxt["id"]]["rollover_reason"]
+    second = await _rollover(client, nxt["id"], _rollover_body(ids, start="2027-02-10", end="2027-03-09"))
+    assert second.status_code == 201, second.text
+
+
+async def test_correction_uses_the_snapshot_policy_not_the_editable_current_one(client: AsyncClient, db_session, clock):
+    """마감 뒤 배정 정책이 (직접 DB 수정 등으로) 바뀌어도 정정 계산은 마감 당시 정책을 쓴다."""
+    from app.models.budget import BudgetAllocation, ProtectionPolicy
+    ids, acc, source = await _m3_setup(client, db_session, clock, spend=False)
+    clock(date(2027, 1, 10))
+    r = await _rollover(client, source["id"], _rollover_body(ids))
+    assert r.status_code == 201, r.text
+    src_alloc = _alloc((await client.get(f"{BASE}/budget-periods/{source['id']}")).json(), ids["용돈"])
+    row = (await db_session.execute(select(BudgetAllocation).where(BudgetAllocation.id == src_alloc["id"]))).scalar_one()
+    row.protection_policy = ProtectionPolicy.spendable        # 현재 값만 바꾼다(스냅샷은 carryover)
+    await db_session.commit()
+    tx = await client.post(f"{BASE}/transactions", json={
+        "kind": "expense", "amount": 50_000, "occurred_on": "2026-12-31", "account_id": acc, "category_id": ids["용돈"]})
+    assert tx.status_code == 201, tx.text
+    ev = tx.json()["budget_correction"]["events"][0]
+    assert ev["carry_out_at_close"] == 200_000 and ev["corrected_carry_out"] == 150_000   # carryover 규칙(당시 정책)

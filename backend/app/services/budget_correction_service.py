@@ -277,7 +277,9 @@ async def evaluate(db: AsyncSession, origin: BudgetAllocation, today, u_before: 
             await db.flush()
         s0, carry0 = snap.balance, snap.carry_out
         s_new = snap.allocated + eff - u_now
-        carry_new = max(s_new, 0) if a.protection_policy == ProtectionPolicy.carryover else 0
+        # 마감 당시 정책(스냅샷)으로 평가한다. 지금 편집 가능한 배정 정책은 과거 계산에 쓰지 않는다.
+        policy = ProtectionPolicy(snap.protection_policy)
+        carry_new = max(s_new, 0) if policy == ProtectionPolicy.carryover else 0
         if is_origin:
             out.balance_at_close, out.carry_out_at_close = s0, carry0
             out.corrected_balance, out.corrected_carry_out = s_new, carry_new
@@ -297,7 +299,9 @@ async def evaluate(db: AsyncSession, origin: BudgetAllocation, today, u_before: 
         if na.carry_in != carry0 or await _move_sum(db, na.id, BudgetMovementKind.carry_in) != na.carry_in:
             return _hold(out, "link_mismatch", f"보낸 이월 {carry0:,}원과 받은 이월 {na.carry_in:,}원이 맞지 않습니다.")
         if nxt.status == BudgetPeriodStatus.closed:
-            if na.protection_policy != ProtectionPolicy.carryover and carry_new > 0:
+            na_snap = await _snapshot(db, na.id)
+            na_policy = ProtectionPolicy(na_snap.protection_policy) if na_snap is not None else na.protection_policy
+            if na_policy != ProtectionPolicy.carryover and carry_new > 0:
                 return _hold(out, "policy_mismatch")
             p, a, eff = nxt, na, carry_new
             continue
@@ -414,6 +418,10 @@ async def finish(
 async def recheck(db: AsyncSession, event_ids: list[int] | None) -> dict:
     """Re-evaluate unresolved held events against the current data and reflect once in the current
     period when now possible. Safe to repeat: the sum is state based."""
+    # Same shared lock as every other financial writer, taken before the first state read, so two
+    # concurrent rechecks cannot both settle the same hold (PostgreSQL; no-op on SQLite).
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     q = select(BudgetCorrectionEvent).where(
         BudgetCorrectionEvent.status == "held", BudgetCorrectionEvent.resolved_at.is_(None))
     if event_ids is not None:

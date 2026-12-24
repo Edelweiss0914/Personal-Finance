@@ -11,6 +11,7 @@ from app.models.budget import BudgetPeriod, BudgetAllocation, BudgetMovement, Bu
 from app.schemas.transaction import TransactionCreate, TransactionUpdate, TransferCreate
 from app.services.budget_service import BudgetConflict, _compute_status
 from app.services import budget_correction_service as corr
+from app.services.financial_lock_service import acquire_financial_lock
 
 
 async def _replayed_tx(db: AsyncSession, op) -> Transaction:
@@ -44,10 +45,16 @@ async def _link_budget_movement(db: AsyncSession, tx: Transaction) -> None:
         select(BudgetPeriod).where(
             BudgetPeriod.start_date <= tx.occurred_on,
             BudgetPeriod.end_date >= tx.occurred_on,
-            BudgetPeriod.status.in_([BudgetPeriodStatus.open, BudgetPeriodStatus.closed]),
         )
     )
-    periods = list(result.scalars().all())
+    # Eligibility is re-evaluated from the REAL dates at write time: a period stored as pending
+    # whose start date has passed counts like an open one; a period that has not started yet does
+    # not. Overlapping periods are never resolved by picking one.
+    periods = [
+        p for p in result.scalars().all()
+        if _compute_status(p.start_date, p.end_date) != BudgetPeriodStatus.pending
+        or p.status in (BudgetPeriodStatus.open, BudgetPeriodStatus.closed)
+    ]
     if len(periods) != 1:
         # No period, or overlapping periods: do not pick one arbitrarily.
         return
@@ -267,6 +274,9 @@ async def create_transaction(db: AsyncSession, data: TransactionCreate, commit: 
     explicitly held). It is recorded in the same unit as the transaction and ledger rows."""
     key = data.request_key
     fp = corr.fingerprint(op="create", **data.model_dump(mode="json", exclude={"request_key"})) if key else ""
+    # Same lock as period/allocation creation and recovery: the budget link is decided from the
+    # state read AFTER the lock, so an entry racing a new period can never be missed (PostgreSQL).
+    await acquire_financial_lock(db)
     replay = await corr.find_replay(db, key, "create", fp)
     if replay is not None:
         return await _replayed_tx(db, replay)
@@ -411,26 +421,41 @@ async def update_transaction(db: AsyncSession, tx: Transaction, data: Transactio
     closed original stays untouched and the effect is reflected once or explicitly held, in the
     same commit. A resent request key returns the first result without applying anything again."""
     key = data.request_key
-    fields = data.model_dump(exclude_none=True, exclude={"request_key", "expected_category_id"})
+    tx_id = tx.id
+    # Shared lock BEFORE the first state read; the row is re-read after it (the caller's copy may
+    # be stale) so a concurrent delete/refund/recategorise is seen (PostgreSQL; no-op on SQLite).
+    await acquire_financial_lock(db)
+    # Omitted field = unchanged. merchant/memo: null is also "unchanged" (as before). category_id:
+    # an explicit null means "uncategorised"; an omitted key means "do not touch the category".
+    fields: dict = {f: getattr(data, f) for f in ("merchant", "memo") if getattr(data, f) is not None}
+    if "category_id" in data.model_fields_set:
+        fields["category_id"] = data.category_id
     expected_given = "expected_category_id" in data.model_fields_set
     fp = corr.fingerprint(
-        op="update", tx=tx.id, fields=fields, expected=data.expected_category_id if expected_given else "-"
+        op="update", tx=tx_id, fields=fields, expected=data.expected_category_id if expected_given else "-"
     ) if key else ""
     replay = await corr.find_replay(db, key, "update", fp)
     if replay is not None:
         return await _replayed_tx(db, replay)
+    db.expire_all()
+    tx = await _load_tx(db, tx_id)
+    if tx is None:
+        raise RefundError(404, "거래를 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.")
     await _assert_not_refund_linked(db, tx)
     if expected_given and data.expected_category_id != tx.category_id:
         raise BudgetConflict(
             "화면에서 확인한 분류가 현재 저장된 분류와 달라 변경하지 않았습니다. 목록을 새로 확인한 뒤 다시 시도하세요."
         )
-    tx_id = tx.id
+    # Only a REAL category change touches the usage record. A memo/merchant edit (or the same
+    # category sent again) leaves the usage row, its id, amount and any D027 correction untouched.
+    relink = "category_id" in fields and fields["category_id"] != tx.category_id
     try:
         before = await corr.capture(db, tx_id)
         for field, value in fields.items():
             setattr(tx, field, value)
-        await _unlink_budget_movement(db, tx_id)
-        await _link_budget_movement(db, tx)
+        if relink:
+            await _unlink_budget_movement(db, tx_id)
+            await _link_budget_movement(db, tx)
         result = await corr.finish(db, before, "update", tx_id, key, fp)
         await db.commit()
     except IntegrityError:
@@ -591,6 +616,10 @@ async def reverse_transaction(
 
 
 async def _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining) -> Transaction:
+    # Same shared lock as every budget-link writer, BEFORE the first read: two concurrent refunds
+    # of one original are serialised, so the second sees the first and cannot exceed the remaining
+    # amount (PostgreSQL; SQLite success is not concurrency evidence).
+    await acquire_financial_lock(db)
     orig = await _load_tx(db, tx_id)
     if not orig:
         raise RefundError(404, "거래를 찾을 수 없습니다.")
@@ -669,10 +698,12 @@ async def _reverse(db, tx_id, occurred_on, memo, amount, expected_remaining) -> 
     return row
 
 
-async def delete_transaction(db: AsyncSession, tx_id: int, request_key: str | None = None) -> None:
+async def delete_transaction(db: AsyncSession, tx_id: int, request_key: str | None = None,
+                             commit: bool = True) -> None:
     """Delete a transaction and its budget usage. D027: when that usage belonged to a closed budget
     period, the effect is reflected once or explicitly held in the same commit; the result of a
     delete is read from the correction history (GET /budget-periods/corrections)."""
+    await acquire_financial_lock(db)           # before the first state read
     fp = corr.fingerprint(op="delete", tx=tx_id) if request_key else ""
     if await corr.find_replay(db, request_key, "delete", fp) is not None:
         return                                  # already processed: nothing is applied again
@@ -705,7 +736,11 @@ async def delete_transaction(db: AsyncSession, tx_id: int, request_key: str | No
         for entry in tx.ledger_entries:
             await db.delete(entry)
         await db.delete(tx)
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()          # the caller owns the single transaction
     except BaseException:
-        await db.rollback()
+        if commit:
+            await db.rollback()
         raise

@@ -11,6 +11,7 @@ import type {
   RolloverBody, RolloverResult,
   ApiPaymentPlan, ApiPaymentPlanList, PaymentPlanCreate, PaymentPlanUpdate, PaymentPlanLinkBody,
   ApiCorrectionEvent, ApiCorrectionOperation, ApiRecheckResult, CorrectionQuery, UsageLinkParams, UsageLinkResult,
+  ApiUsageRecoveryList, ApiUsageRecoveryResult,
   TransactionUpdateBody, AccountUpdate, CategoryUpdate,
   BackupDownload, BackupPreview, BackupRestoreResult, LedgerResetPreview, LedgerResetResult,
 } from './types';
@@ -22,8 +23,14 @@ export const updateAccount = (id: number, body: AccountUpdate) =>
   api.patch<ApiAccount>(`/accounts/${id}`, body);
 
 // Categories
-export const getCategories = (kind?: string) =>
-  api.get<ApiCategory[]>(kind ? `/categories?kind=${kind}` : '/categories');
+// 기본은 활성 분류만(새 선택용). includeInactive=true 는 과거 거래·예산·대시보드 이력 표시용 opt-in.
+export const getCategories = (kind?: string, opts?: { includeInactive?: boolean }) => {
+  const q = new URLSearchParams();
+  if (kind) q.set('kind', kind);
+  if (opts?.includeInactive) q.set('include_inactive', 'true');
+  const qs = q.toString();
+  return api.get<ApiCategory[]>(`/categories${qs ? '?' + qs : ''}`);
+};
 export const createCategory = (body: CategoryCreate) => api.post<ApiCategory>('/categories', body);
 export const updateCategory = (id: number, body: CategoryUpdate) => api.patch<ApiCategory>(`/categories/${id}`, body);
 export const reorderCategories = (items: { id: number; sort_order: number }[]) =>
@@ -53,8 +60,14 @@ export const getTransactionRefunds = (id: number) =>
 // 화면 집계용: 기존 페이지 조회를 끝까지 이어 읽어 한 페이지 제한과 환불 행 누락의 영향을 없앤다.
 export const getAllTransactions = async (pageSize = 200, maxPages = 500): Promise<ApiTransaction[]> => {
   const all: ApiTransaction[] = [];
+  const seen = new Set<number>();
   for (let page = 0; page < maxPages; page++) {
     const rows = await getTransactions({ limit: pageSize, offset: page * pageSize });
+    // 읽는 사이 목록이 바뀌어 같은 거래가 두 페이지에 나타나면(offset 밀림) 합계가 이중으로 잡히므로 확정하지 않는다.
+    for (const r of rows) {
+      if (seen.has(r.id)) throw new Error('목록을 읽는 사이 거래가 바뀌어 같은 거래가 두 번 읽혔습니다. 합계를 확정하지 않았으니 다시 조회하세요.');
+      seen.add(r.id);
+    }
     all.push(...rows);
     if (rows.length < pageSize) return all;
   }
@@ -66,7 +79,8 @@ export const getBudgetPeriods = () => api.get<ApiBudgetPeriod[]>('/budget-period
 // 진행 중인 기간이 정확히 하나일 때만 현재 예산으로 쓴다. 없거나 겹쳐 하나로 정할 수 없으면
 // 예정 기간 등 다른 예산을 대신 보여주지 않는다 (예정은 예산 관리 화면에서 확인).
 function pickCurrent(periods: ApiBudgetPeriod[]): ApiBudgetPeriod | null {
-  const open = periods.filter(p => p.status === 'open');
+  // 날짜상 진행 중이어도 실제로 마감(저장 상태 closed)한 기간은 열린 현재 예산으로 쓰지 않는다.
+  const open = periods.filter(p => p.status === 'open' && p.stored_status !== 'closed');
   return open.length === 1 ? open[0] : null;
 }
 export const getCurrentBudgetPeriod = async (): Promise<ApiBudgetPeriod | null> => pickCurrent(await getBudgetPeriods());
@@ -202,6 +216,12 @@ export type TransferConfirmBody = {
 );
 export const confirmTransfer = (eventId: number, body: TransferConfirmBody) =>
   api.post<ApiIngestionEvent>(`/ingestion/notifications/${eventId}/confirm-transfer`, body);
+export interface ManualConfirmBody {
+  kind: 'expense' | 'income'; amount: number; occurred_on: string; account_id: number;
+  category_id?: number | null; memo?: string | null;
+}
+export const confirmManualIngestion = (eventId: number, body: ManualConfirmBody) =>
+  api.post<ApiIngestionEvent>(`/ingestion/notifications/${eventId}/confirm-manual`, body);
 export const ignoreIngestionEvent = (id: number) =>
   api.patch<ApiIngestionEvent>(`/ingestion/notifications/${id}/ignore`, {});
 
@@ -298,3 +318,9 @@ export const resetLedger = async (token: string, phrase: string, acknowledged: b
     post_commit_verified: r.post_commit_verified, cleanup_error: r.cleanup_error,
   };
 };
+
+// 미연결 거래 확인(읽기 전용)과 사용자가 확인한 거래만 예산에 연결(원장은 쓰지 않음).
+export const getUsageRecovery = (periodId: number, offset = 0, limit = 100) =>
+  api.get<ApiUsageRecoveryList>(`/budget-periods/${periodId}/usage-recovery?offset=${offset}&limit=${limit}`);
+export const applyUsageRecovery = (periodId: number, items: { transaction_id: number; amount: number }[], requestKey?: string) =>
+  api.post<ApiUsageRecoveryResult>(`/budget-periods/${periodId}/usage-recovery`, { items, request_key: requestKey });

@@ -55,6 +55,8 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
   const [transactions, setTransactions] = useState<ApiTransaction[]>([]);
   const [accounts, setAccounts] = useState<ApiAccount[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
+  // 이력 표시 전용: 비활성 분류도 ID·이름을 유지한다(새 선택 목록은 활성 categories만 쓴다).
+  const [historyCategories, setHistoryCategories] = useState<ApiCategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterStart, setFilterStart] = useState('');
   const [filterEnd, setFilterEnd] = useState('');
@@ -129,15 +131,17 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const [txs, accs, cats] = await Promise.all([
+      const [txs, accs, cats, hist] = await Promise.all([
         getAllTransactions(200), // 모든 페이지를 읽는다. 일부 페이지 실패는 오류로 전파된다.
         getAccounts(),
         getCategories(),
+        getCategories(undefined, { includeInactive: true }),
       ]);
       if (!mounted.current || seq !== loadSeq.current) return true;
       setTransactions(txs);
       setAccounts(accs.filter((a: ApiAccount) => a.active));
       setCategories(cats);
+      setHistoryCategories(hist);
       setLoadedOnce(true);
       setLoadError(null);
       return true;
@@ -187,7 +191,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     let type: CorrectionNotice['type'] = 'info';
     if (op.replayed) lines.push('이미 처리된 같은 요청이라 이전 결과를 보여줍니다. 다시 반영하지 않았습니다.');
     for (const ev of op.events) {
-      const cat = categoryMap.get(ev.category_id) ?? `분류 #${ev.category_id}`;
+      const cat = historyNames.get(ev.category_id) ?? `분류 #${ev.category_id}`;
       const usage = `${cat}의 마감 기간 순사용이 ${fmt(ev.usage_before)} → ${fmt(ev.usage_after)}로 바뀌었습니다`;
       if (ev.status === 'held') {
         type = 'warning';
@@ -221,17 +225,20 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     } finally { submittingRef.current = false; if (mounted.current) setSubmitting(false); }
   }
 
-  async function handleEdit(values: { merchant: string; memo: string; category_id: number }) {
+  async function handleEdit(values: { merchant: string; memo: string; category_id?: number | null }) {
     if (!editTarget || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     try {
+      // 분류 세 가지를 구분한다: 변경 안 함(키 생략) / 비우기(명시 null) / 다른 분류로 변경(값).
+      const shown = editTarget.category_id ?? null;
+      const chosen = values.category_id ?? null;
       const patch = {
         merchant: values.merchant || undefined,
         memo: values.memo || undefined,
-        category_id: values.category_id || undefined,
-        // 화면이 본 분류. 다른 곳에서 바뀌었으면 서버가 409로 막는다(분류가 없던 거래는 확인값이 없다).
-        expected_category_id: editTarget.category_id ?? undefined,
+        ...(chosen !== shown ? { category_id: chosen } : {}),
+        // 화면이 본 분류. 원래 미분류였으면 명시 null — 그사이 다른 곳에서 분류가 붙었다면 서버가 409로 막는다.
+        expected_category_id: shown,
       };
       const scope = `edit:${editTarget.id}`;
       const body = { ...patch, request_key: keyFor(scope, fingerprint(patch)) };
@@ -344,7 +351,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     });
   }
 
-  const categoryMap = new Map(categories.map(c => [c.id, c.name]));
+  const historyNames = new Map([...categories, ...historyCategories].map(c => [c.id, c.active === false ? `${c.name} (비활성)` : c.name] as [number, string]));
   const accountMap = new Map(accounts.map(a => [a.id, a.name]));
 
   const filteredTransactions = useMemo(() => {
@@ -404,7 +411,7 @@ export function TransactionsManager({ onChanged }: { onChanged?: () => void }) {
     },
     {
       title: '카테고리', dataIndex: 'category_id', key: 'category_id',
-      render: (v: number | null) => v ? (categoryMap.get(v) ?? `#${v}`) : <Text type="secondary">-</Text>,
+      render: (v: number | null) => v ? (historyNames.get(v) ?? `#${v}`) : <Text type="secondary">-</Text>,
     },
     {
       title: '계좌', dataIndex: 'ledger_entries', key: 'account',

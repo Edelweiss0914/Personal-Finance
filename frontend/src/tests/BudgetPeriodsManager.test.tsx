@@ -13,6 +13,8 @@ vi.mock('../api', () => ({
   rolloverBudgetPeriod: vi.fn(),
   getBudgetCorrections: vi.fn(),
   recheckBudgetCorrections: vi.fn(),
+  getUsageRecovery: vi.fn(),
+  applyUsageRecovery: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -571,10 +573,205 @@ describe('D028 API 요청 계약 (실제 api 모듈, fetch 가짜)', () => {
     expect((await real.getBudgetPeriodContext()).period).toBeNull();
   });
 
+  it('날짜상 진행 중이어도 실제로 마감한 기간(stored_status closed)은 열린 현재 예산으로 쓰지 않는다', async () => {
+    const closedByUser = { id: 1, status: 'open', stored_status: 'closed', allocations: [] };
+    fetchMock.mockImplementation(async () => json([closedByUser]));
+    await expect(real.getCurrentBudgetPeriod()).resolves.toBeNull();
+    expect((await real.getBudgetPeriodContext()).period).toBeNull();
+    fetchMock.mockImplementation(async () => json([closedByUser, { id: 2, status: 'open', stored_status: 'open', allocations: [] }]));
+    await expect(real.getCurrentBudgetPeriod()).resolves.toMatchObject({ id: 2 });
+  });
+
   it('새 요청 키는 1~100자 문자열이고 매번 다르다', () => {
     const a = client.newRequestKey(); const b = client.newRequestKey();
     expect(typeof a).toBe('string');
     expect(a.length).toBeGreaterThan(0); expect(a.length).toBeLessThanOrEqual(100);
     expect(a).not.toBe(b);
+  });
+});
+
+// ── 미연결 거래 확인 → 예산에 연결 (합성 예시) ─────────────────────────────────────────────
+describe('미연결 거래 확인 → 예산에 연결', () => {
+  const CAND = {
+    period_id: 10, period_note: null, has_close_evidence: false, limit: 100, offset: 0, next_offset: null,
+    items: [
+      { transaction_id: 501, occurred_on: '2026-12-15', amount: 12_000, category_id: 2, merchant: '가상식당', allocation_id: 2, state: 'linkable', reason: null },
+      { transaction_id: 502, occurred_on: '2026-12-16', amount: 3_000, category_id: 2, merchant: null, allocation_id: 2, state: 'held', reason: '환불·취소가 연결된 거래라 환불 묶음을 확인하기 전에는 연결하지 않습니다.' },
+    ],
+  };
+
+  it('lists linkable and held candidates with the reason, then links only the checked one and refreshes', async () => {
+    m.getUsageRecovery.mockResolvedValue(CAND);
+    m.applyUsageRecovery.mockResolvedValue({ period_id: 10, linked: [501], already_linked: [], corrections: [] });
+    m.getBudgetPeriods.mockResolvedValueOnce([SOURCE]).mockResolvedValue([
+      { ...SOURCE, allocations: [SOURCE.allocations[0], alloc(2, 2, 100_000, 'spendable', 42_000), SOURCE.allocations[2]] }]);
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    expect(await within(dlg).findByText(/가상식당/)).toBeTruthy();
+    expect(within(dlg).getByText(/환불 묶음을 확인하기 전에는 연결하지 않습니다/)).toBeTruthy();
+    expect(m.getUsageRecovery).toHaveBeenCalledWith(10, 0, 100);
+    const boxes = within(dlg).getAllByRole('checkbox') as HTMLInputElement[];
+    expect(boxes).toHaveLength(2);
+    expect(boxes[1].disabled).toBe(true);               // 보류 거래는 선택 불가
+    fireEvent.click(boxes[0]);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    await waitFor(() => expect(m.applyUsageRecovery).toHaveBeenCalledTimes(1));
+    expect(m.applyUsageRecovery.mock.calls[0][0]).toBe(10);
+    expect(m.applyUsageRecovery.mock.calls[0][1]).toEqual([{ transaction_id: 501, amount: 12_000 }]);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(await within(dlg).findByText(/순사용 42,000원/)).toBeTruthy();   // 상세 화면 값 갱신
+  });
+
+  it('shows the server reason and does not refresh when the link is rejected', async () => {
+    m.getUsageRecovery.mockResolvedValue(CAND);
+    m.applyUsageRecovery.mockRejectedValue(new ApiError(409, JSON.stringify({ detail: '선택한 거래가 바뀌었거나 이 기간의 후보가 아닙니다. 목록을 새로 확인하세요.' })));
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    await within(dlg).findByText(/가상식당/);
+    fireEvent.click((within(dlg).getAllByRole('checkbox') as HTMLInputElement[])[0]);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    expect(await within(dlg).findByText(/목록을 새로 확인하세요/)).toBeTruthy();
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+});
+
+// ── 원지출·환불 묶음 복구 표시 (합성 예시) ───────────────────────────────────────────────
+describe('원지출·환불 묶음 복구 화면', () => {
+  const BUNDLE = {
+    period_id: 10, period_note: null, has_close_evidence: false, limit: 100, offset: 0, next_offset: null,
+    items: [
+      { transaction_id: 601, occurred_on: '2026-12-12', amount: 12_000, category_id: 2, merchant: '가상식당', allocation_id: 2, state: 'linkable', reason: null, kind: 'expense', original_id: null, requires_transaction_id: null },
+      { transaction_id: 602, occurred_on: '2026-12-20', amount: 5_000, category_id: 2, merchant: '가상식당', allocation_id: 2, state: 'linkable', reason: null, kind: 'refund', original_id: 601, requires_transaction_id: 601 },
+      { transaction_id: 603, occurred_on: '2026-12-21', amount: 2_000, category_id: 2, merchant: '가상카페', allocation_id: 2, state: 'held', reason: '원거래 사용액이 이미 환불만큼 줄어 있어(옛 방식) 환불을 다시 빼지 않습니다.', kind: 'refund', original_id: 600, requires_transaction_id: null },
+    ],
+  };
+
+  it('환불은 -금액과 원지출 동반 안내로 보이고, 환불을 고르면 원지출도 함께 선택돼 한 번에 전송된다. 보류 사유가 표시된다', async () => {
+    m.getUsageRecovery.mockResolvedValue(BUNDLE);
+    m.applyUsageRecovery.mockResolvedValue({ period_id: 10, linked: [601, 602], already_linked: [], corrections: [] });
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    expect(await within(dlg).findByText(/환불 · .*-5,000원/)).toBeTruthy();
+    expect(within(dlg).getByText(/원지출 #601과 함께 연결됩니다/)).toBeTruthy();
+    expect(within(dlg).getByText(/이미 환불만큼 줄어 있어/)).toBeTruthy();
+    const boxes = within(dlg).getAllByRole('checkbox') as HTMLInputElement[];
+    expect(boxes[2].disabled).toBe(true);
+    fireEvent.click(boxes[1]);                                  // 환불만 클릭
+    expect((within(dlg).getAllByRole('checkbox') as HTMLInputElement[])[0].checked).toBe(true);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    await waitFor(() => expect(m.applyUsageRecovery).toHaveBeenCalledTimes(1));
+    expect(m.applyUsageRecovery.mock.calls[0][1]).toEqual([
+      { transaction_id: 601, amount: 12_000 }, { transaction_id: 602, amount: 5_000 }]);
+    // 원지출을 해제하면 딸린 환불도 해제된다
+    fireEvent.click((within(dlg).getAllByRole('checkbox') as HTMLInputElement[])[0]);
+    expect((within(dlg).getAllByRole('checkbox') as HTMLInputElement[])[1].checked).toBe(false);
+  });
+});
+
+describe('복구 후보 목록: 다음 페이지·조회 실패 (합성 예시)', () => {
+  it('후보가 한도를 넘으면 일부만 표시한다고 알리고, 조회 실패는 후보 없음이 아니라 읽지 못함으로 알린다', async () => {
+    m.getUsageRecovery.mockResolvedValueOnce({
+      period_id: 10, period_note: null, has_close_evidence: false, limit: 100, offset: 0, next_offset: 100,
+      items: [{ transaction_id: 701, occurred_on: '2026-12-12', amount: 1_000, category_id: 2, merchant: '가상', allocation_id: 2, state: 'linkable', reason: null, kind: 'expense' }],
+    });
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    expect(await within(dlg).findByText(/후보가 100건을 넘어 지금까지 1건만 표시했습니다/)).toBeTruthy();
+    expect(within(dlg).getByRole('button', { name: /다음 후보 더 보기/ })).toBeTruthy();
+    m.getUsageRecovery.mockRejectedValueOnce(new ApiError(500, 'down'));
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    expect(await within(dlg).findByText(/후보를 읽지 못했습니다. 후보가 없다는 뜻이 아닙니다/)).toBeTruthy();
+    expect(within(dlg).queryByText(/연결이 필요한 거래가 없습니다/)).toBeNull();
+  });
+});
+
+// ── 검수 수정: 복구 화면 페이지 이동·페이지 밖 묶음·50건 한도·정정 영수증 (합성 예시) ──────────────
+describe('복구 화면 도달성과 저장 영수증', () => {
+  const row = (id: number, over: Record<string, unknown> = {}) => ({
+    transaction_id: id, occurred_on: '2026-12-12', amount: 1_000, category_id: 2, merchant: `가상${id}`,
+    allocation_id: 2, state: 'linkable', reason: null, kind: 'expense', original_id: null, requires_transaction_id: null, ...over,
+  });
+  const page = (items: unknown[], next: number | null, offset = 0) => ({
+    period_id: 10, period_note: null, has_close_evidence: false, limit: 100, offset, next_offset: next, items,
+  });
+
+  it('첫 100건 뒤 후보는 "다음 후보 더 보기"로 서버 next_offset을 따라가 이어 붙여 보이고 선택할 수 있다', async () => {
+    m.getUsageRecovery.mockResolvedValueOnce(page([row(901)], 100)).mockResolvedValueOnce(page([row(902)], null, 100)).mockResolvedValue(page([row(902)], null));
+    m.applyUsageRecovery.mockResolvedValue({ period_id: 10, linked: [902], already_linked: [], corrections: [] });
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    await within(dlg).findByText(/가상901/);
+    fireEvent.click(within(dlg).getByRole('button', { name: /다음 후보 더 보기/ }));
+    expect(await within(dlg).findByText(/가상902/)).toBeTruthy();
+    expect(m.getUsageRecovery).toHaveBeenLastCalledWith(10, 100, 100);
+    expect(within(dlg).getByText(/가상901/)).toBeTruthy();               // 앞 페이지도 그대로
+    expect(within(dlg).queryByRole('button', { name: /다음 후보 더 보기/ })).toBeNull();
+    const boxes = within(dlg).getAllByRole('checkbox') as HTMLInputElement[];
+    fireEvent.click(boxes[1]);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    await waitFor(() => expect(m.applyUsageRecovery).toHaveBeenCalledTimes(1));
+    expect(m.applyUsageRecovery.mock.calls[0][1]).toEqual([{ transaction_id: 902, amount: 1_000 }]);
+  });
+
+  it('페이지 밖 원지출이 필요한 환불은 서버가 알려준 묶음(requires_items)을 같은 한 요청에 담는다', async () => {
+    m.getUsageRecovery.mockResolvedValue(page([
+      row(802, { kind: 'refund', amount: 5_000, original_id: 801, requires_transaction_id: 801,
+        requires_items: [{ transaction_id: 801, amount: 12_000 }] })], null));
+    m.applyUsageRecovery.mockResolvedValue({ period_id: 10, linked: [801, 802], already_linked: [], corrections: [] });
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    await within(dlg).findByText(/가상802/);
+    fireEvent.click(within(dlg).getAllByRole('checkbox')[0]);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    await waitFor(() => expect(m.applyUsageRecovery).toHaveBeenCalledTimes(1));
+    expect(m.applyUsageRecovery.mock.calls[0][1]).toEqual([
+      { transaction_id: 801, amount: 12_000 }, { transaction_id: 802, amount: 5_000 }]);   // 묶음 전체가 한 요청(순서 무관: 숫자 키 정렬)
+  });
+
+  it('한 묶음이 50건을 넘으면 쪼개 저장하지 않고 선택을 막고 이유를 알린다', async () => {
+    const need = Array.from({ length: 50 }, (_, k) => ({ transaction_id: 2000 + k, amount: 1_000 }));
+    m.getUsageRecovery.mockResolvedValue(page([row(990, { requires_items: need })], null));
+    const dlg = await openDetail('2026-12-10');
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    await within(dlg).findByText(/가상990/);
+    fireEvent.click(within(dlg).getAllByRole('checkbox')[0]);
+    expect(await within(dlg).findByText(/한 번에 연결할 수 있는 건수는 50건입니다/)).toBeTruthy();
+    expect((within(dlg).getByRole('button', { name: /예산에 연결/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(m.applyUsageRecovery).not.toHaveBeenCalled();
+  });
+
+  it('마감 기간 저장 뒤 정정 영수증의 보류를 "연결 완료"와 따로 알리고 정정 이력을 다시 읽는다', async () => {
+    m.getUsageRecovery.mockResolvedValue(page([row(911)], null));
+    m.applyUsageRecovery.mockResolvedValue({
+      period_id: 10, linked: [911], already_linked: [], replayed: false,
+      corrections: [{ events: [{ status: 'held', message: '보류' }] }] });
+    const dlg = await openDetail('2026-12-10');
+    const histCalls = () => m.getBudgetCorrections.mock.calls.length;
+    fireEvent.click(within(dlg).getByRole('button', { name: /미연결 거래 확인/ }));
+    await within(dlg).findByText(/가상911/);
+    const before = histCalls();
+    fireEvent.click(within(dlg).getAllByRole('checkbox')[0]);
+    fireEvent.click(within(dlg).getByRole('button', { name: /예산에 연결/ }));
+    expect(await within(dlg).findByText(/1건을 예산에 연결했습니다.*차액 1건은 현재 기간에 아직 반영되지 않고 보류/)).toBeTruthy();
+    await waitFor(() => expect(histCalls()).toBeGreaterThan(before));
+  });
+
+  it('이월을 받은 기간도 자신이 끝났다면 다음 이월 버튼을 보여 준다(연속 이월)', async () => {
+    const received = { ...NEXT, id: 11, start_date: '2026-12-10', end_date: '2027-01-09', status: 'closed', stored_status: 'open',
+      rollover_source_id: 9, rollover_next_period_id: null, rollover_eligible: true, rollover_reason: null };
+    m.getBudgetPeriods.mockResolvedValue([received]);
+    render(<BudgetPeriodsManager />);
+    expect(await screen.findByRole('button', { name: /마감하고 다음 급여 예산 만들기/ })).toBeTruthy();
+  });
+
+  it('다른 탭의 변경 신호(refreshSignal)로 이미 열린 예산 탭이 다시 읽고, 실패하면 저장 성공과 구분해 알린다', async () => {
+    const { rerender } = render(<BudgetPeriodsManager refreshSignal={0} />);
+    await screen.findByText(/2026-12-10/);
+    const before = m.getBudgetPeriods.mock.calls.length;
+    rerender(<BudgetPeriodsManager refreshSignal={1} />);
+    await waitFor(() => expect(m.getBudgetPeriods.mock.calls.length).toBeGreaterThan(before));
+    m.getBudgetPeriods.mockRejectedValue(new ApiError(500, 'down'));
+    rerender(<BudgetPeriodsManager refreshSignal={2} />);
+    expect(await screen.findByText(/다른 화면의 변경은 저장되었지만 예산 목록을 새로 읽지 못했습니다/)).toBeTruthy();
   });
 });

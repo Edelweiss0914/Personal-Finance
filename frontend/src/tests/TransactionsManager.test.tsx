@@ -639,6 +639,28 @@ describe('TransactionsManager list completeness beyond one page (synthetic)', ()
     expect(await screen.findByText('10월월급')).toBeTruthy();
   });
 
+  it('boundary: exactly two full pages needs a third (empty) request and shows every row once', async () => {
+    const extra: Row[] = Array.from({ length: 150 }, (_, i) => ({
+      ...base, id: 1000 + i, kind: 'expense', amount: 500, occurred_on: '2026-09-01', merchant: `9월지출${i}`,
+      ledger_entries: [{ account_id: 1, signed_amount: -500 }],
+    }));
+    db = [...NOV, ...extra];                       // 400건 = 200 x 2
+    render(<TransactionsManager />);
+    await screen.findByText(NEWEST);
+    const calls = pageGet.mock.calls.map(c => c[0] as { limit?: number; offset?: number });
+    expect(calls.map(c => c.offset ?? 0)).toEqual([0, 200, 400]);
+  });
+
+  it('the same transaction on two pages (list changed while reading) is an error, never a double-counted total', async () => {
+    db = [...NOV, OCT_INCOME];
+    pageGet.mockImplementation((p: { limit?: number; offset?: number } | undefined) =>
+      serve(p).then(rows => ((p?.offset ?? 0) > 0 ? [...rows, { ...NOV[0] }] : rows)));
+    render(<TransactionsManager />);
+    expect(await screen.findByText(/빈 장부가 아닙니다/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: /거래 추가/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(NEWEST)).toBeNull();
+  });
+
   it('a failing later page is an error, not a complete or empty ledger', async () => {
     db = [...NOV, OCT_INCOME];
     pageGet.mockImplementation((p: { limit?: number; offset?: number } | undefined) =>
@@ -805,8 +827,34 @@ describe('TransactionsManager D028 정정 결과와 재요청 키', () => {
     const [id1, body1] = m.updateTransaction.mock.calls[0];
     const [id2, body2] = m.updateTransaction.mock.calls[1];
     expect(id1).toBe(1); expect(id2).toBe(1);
-    expect(body1).toMatchObject({ memo: '점심', category_id: 1, expected_category_id: 1, request_key: 'key-1' });
+    expect(body1).toMatchObject({ memo: '점심', expected_category_id: 1, request_key: 'key-1' });
+    expect(body1).not.toHaveProperty('category_id');       // 분류를 건드리지 않은 메모 편집: 분류 키 생략(= 변경 안 함)
     expect(body2).toEqual(body1);
+  });
+
+  it('편집: 분류 비우기는 명시 null(기존 분류 확인값 포함)로 보낸다 — 생략으로 기존 분류가 남지 않는다', async () => {
+    m.updateTransaction.mockResolvedValue(receiptTx(null));
+    const dlg = await openEdit(0);
+    const clear = dlg.querySelector('.ant-select-clear') as HTMLElement;
+    expect(clear).toBeTruthy();
+    fireEvent.mouseDown(clear); fireEvent.click(clear);
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(1));
+    const body = m.updateTransaction.mock.calls[0][1];
+    expect(body).toHaveProperty('category_id', null);
+    expect(body).toHaveProperty('expected_category_id', 1);
+  });
+
+  it('편집: 원래 미분류였던 거래는 기대 분류를 명시 null로 보내 다른 곳에서 붙은 분류를 덮어쓰지 않는다', async () => {
+    m.getTransactions.mockResolvedValue([TX[0], TXC2]);          // TX[0] = 분류 없음
+    m.updateTransaction.mockResolvedValue(receiptTx(null));
+    const dlg = await openEdit(0);
+    changeMemo(dlg, '미분류 메모');
+    saveEdit(dlg);
+    await waitFor(() => expect(m.updateTransaction).toHaveBeenCalledTimes(1));
+    const body = m.updateTransaction.mock.calls[0][1];
+    expect(body).toHaveProperty('expected_category_id', null);
+    expect(body).not.toHaveProperty('category_id');
   });
 
   it('편집: 같은 거래라도 다른 수정이면, 다른 거래의 수정이면 새 키', async () => {

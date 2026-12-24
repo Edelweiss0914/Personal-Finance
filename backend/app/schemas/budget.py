@@ -149,3 +149,54 @@ class RolloverResult(BaseModel):
     source_period: BudgetPeriodRead
     next_period: BudgetPeriodRead
     replayed: bool = False
+
+
+# ── 미연결 거래 복구 (usage-recovery) ──────────────────────────────────────────────────────
+
+class UsageRecoveryItem(BaseModel):
+    transaction_id: int
+    occurred_on: date
+    amount: int
+    category_id: int
+    merchant: str | None = None
+    allocation_id: int | None = None
+    state: str                          # linkable | linked | held
+    reason: str | None = None           # why it is held (user-facing)
+    kind: str = "expense"               # expense (original, positive) | refund (linked refund row, negative on its own date)
+    original_id: int | None = None      # refund rows: the original expense
+    requires_transaction_id: int | None = None   # refund rows: the original must be recovered in the same request
+    # The whole bundle that must be sent together with this row (id + the amount the server will check),
+    # even when those rows are on another page of the list. Empty = the row stands alone.
+    requires_items: list["UsageRecoveryPick"] = []
+
+
+class UsageRecoveryList(BaseModel):
+    period_id: int
+    period_note: str | None = None      # whole-period reason (e.g. overlap) when nothing can be linked
+    has_close_evidence: bool
+    limit: int
+    offset: int
+    next_offset: int | None = None
+    items: list[UsageRecoveryItem]
+
+
+class UsageRecoveryPick(BaseModel):
+    transaction_id: int
+    amount: int                         # what the user saw; a different server value is a 409
+
+
+UsageRecoveryItem.model_rebuild()
+UsageRecoveryList.model_rebuild()
+
+
+class UsageRecoveryRequest(BaseModel):
+    items: list[UsageRecoveryPick] = Field(min_length=1, max_length=50)
+    request_key: str | None = Field(default=None, max_length=80)
+
+
+class UsageRecoveryResult(BaseModel):
+    period_id: int
+    linked: list[int]
+    already_linked: list[int]
+    corrections: list[dict] = []        # D027 receipts when the period has a real close record
+    replayed: bool = False              # same request key + same input: the first receipt, nothing applied again

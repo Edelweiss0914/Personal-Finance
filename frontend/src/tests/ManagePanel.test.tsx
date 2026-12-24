@@ -7,6 +7,7 @@ vi.mock('../api', () => ({
   createAccount: vi.fn(),
   updateAccount: vi.fn(),
   getCategories: vi.fn(),
+  getAllTransactions: vi.fn(),
   createCategory: vi.fn(),
   updateCategory: vi.fn(),
   reorderCategories: vi.fn(),
@@ -59,6 +60,7 @@ beforeEach(() => {
   m.getAccounts.mockResolvedValue([acc(1, '급여계좌', true)]);
   m.getCategories.mockResolvedValue([cat(1, '월세', true), cat(2, '취미', false)]);
   m.getBudgetPeriods.mockResolvedValue([]);
+  m.getAllTransactions.mockResolvedValue([]);
   m.getBudgetCorrections.mockResolvedValue([]);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -117,6 +119,30 @@ describe('ManagePanel 카테고리 변경 → 대시보드 재조회', () => {
     expect(m.getBudgetPeriods).toHaveBeenCalledTimes(1);
   });
 
+
+  it('분류 이름·필수 속성을 저장하면 이미 열었던 거래 탭도 새 분류 목록을 다시 조회한다(저장 실패 시에는 다시 만들지 않는다)', async () => {
+    m.updateCategory.mockRejectedValueOnce(new Error('저장 실패')).mockResolvedValue(cat(2, '취미생활', true));
+    render(<ManagePanel />);
+    await openPanel();
+    await openTab('거래');
+    await waitFor(() => expect(m.getAllTransactions).toHaveBeenCalledTimes(1));
+    const catCallsBefore = m.getCategories.mock.calls.length;
+    await openTab('카테고리');
+    fireEvent.click(within(await rowOf('취미')).getByText('편집'));
+    let dlg = await screen.findByRole('dialog');
+    fireEvent.click(within(dlg).getByText('저장'));
+    await waitFor(() => expect(m.updateCategory).toHaveBeenCalledTimes(1));
+    // 첫 저장은 실패: 거래 탭은 그대로(재조회 없음), 입력 창은 남아 있다
+    expect(m.getAllTransactions).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    dlg = screen.getByRole('dialog');
+    fireEvent.click(within(dlg).getByText('저장'));
+    await waitFor(() => expect(m.updateCategory).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(m.getAllTransactions.mock.calls.length).toBeGreaterThan(1));
+    expect(m.getCategories.mock.calls.length).toBeGreaterThan(catCallsBefore);
+    // 이력 표시용 조회는 비활성 포함 opt-in
+    expect(m.getCategories.mock.calls.some(c => c[1]?.includeInactive === true)).toBe(true);
+  });
   it('onChanged를 넘기지 않아도 카테고리 저장이 오류 없이 끝난다', async () => {
     m.updateCategory.mockResolvedValue(cat(2, '취미', true));
     render(<ManagePanel />);

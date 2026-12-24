@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
@@ -6,9 +6,9 @@ from pydantic import BaseModel
 from app.schemas.budget import (
     BudgetPeriodCreate, BudgetPeriodRead, AllocationUpdate, BudgetAllocationRead,
     RolloverRequest, RolloverResult, BudgetCorrectionEventRead, BudgetCorrectionOperationRead,
-    RecheckRequest, RecheckResult,
+    RecheckRequest, RecheckResult, UsageRecoveryList, UsageRecoveryRequest, UsageRecoveryResult,
 )
-from app.services import budget_service
+from app.services import budget_service, budget_recovery_service
 from app.services import budget_correction_service
 
 router = APIRouter(prefix="/budget-periods", tags=["budgets"])
@@ -131,6 +131,27 @@ async def update_allocation(
     db: AsyncSession = Depends(get_db),
 ):
     return await _guard(budget_service.update_allocation(db, allocation_id, data))
+
+
+@router.get("/{period_id}/usage-recovery", response_model=UsageRecoveryList)
+async def usage_recovery_candidates(
+    period_id: int, limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    """미연결 거래 확인(읽기 전용): 이 기간 안의 지출 중 예산에 연결 가능/이미 연결/보류와 사유."""
+    return await _guard(budget_recovery_service.list_recovery(db, period_id, limit, offset))
+
+
+@router.post("/{period_id}/usage-recovery", response_model=UsageRecoveryResult)
+async def usage_recovery_apply(period_id: int, data: UsageRecoveryRequest, db: AsyncSession = Depends(get_db)):
+    """사용자가 확인한 거래만 서버가 다시 검증해 예산에 연결. 원장·계좌는 쓰지 않는다."""
+    picks = [(i.transaction_id, i.amount) for i in data.items]
+    try:
+        return await budget_recovery_service.recover(db, period_id, picks, data.request_key)
+    except budget_service.BudgetNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except budget_service.BudgetConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.post("/{period_id}/usage", status_code=201)

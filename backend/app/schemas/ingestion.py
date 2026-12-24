@@ -24,6 +24,16 @@ class TransferConfirm(BaseModel):
         return self
 
 
+class ManualConfirm(BaseModel):
+    """검토 중인 알림을 사용자가 확인한 유형·일자·계좌·분류로 일반 수입/지출로 등록한다."""
+    kind: Literal["expense", "income"]
+    amount: int = Field(gt=0)
+    occurred_on: date
+    account_id: int
+    category_id: int | None = None
+    memo: str | None = None
+
+
 class NotificationIngest(BaseModel):
     source: str                    # "samsung_card" / "kakao" etc.
     external_key: str              # unique approval identifier

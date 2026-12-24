@@ -216,7 +216,7 @@ export function useFinancialData(): FinancialDataState {
     try {
       const [accounts, categories, transactions, periodContext, purposeFunds, obligations] = await Promise.all([
         getAccounts(),
-        getCategories(),
+        getCategories(undefined, { includeInactive: true }),
         getAllTransactions(200),
         getBudgetPeriodContext(),
         getPurposeFunds(),

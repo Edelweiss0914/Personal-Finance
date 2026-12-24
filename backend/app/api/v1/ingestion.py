@@ -4,8 +4,9 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.models.ingestion import IngestionStatus
-from app.schemas.ingestion import NotificationIngest, IngestionEventRead, TransferConfirm
+from app.schemas.ingestion import NotificationIngest, IngestionEventRead, TransferConfirm, ManualConfirm
 from app.services import ingestion_service
+from app.services.budget_service import BudgetConflict
 from app.services.notification_parser import parse_notification
 
 router = APIRouter(prefix="/ingestion", tags=["ingestion"])
@@ -92,3 +93,15 @@ async def confirm_transfer(event_id: int, data: TransferConfirm, db: AsyncSessio
         return await ingestion_service.confirm_transfer(db, event_id, data)
     except ingestion_service.TransferConfirmError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@router.post("/notifications/{event_id}/confirm-manual", response_model=IngestionEventRead)
+async def confirm_manual(event_id: int, data: ManualConfirm, db: AsyncSession = Depends(get_db)):
+    """검토 알림을 사용자가 확인한 유형·일자·계좌·분류의 수입/지출로 등록하고 처리 완료로 바꾼다."""
+    try:
+        return await ingestion_service.confirm_manual(db, event_id, data)
+    except ingestion_service.TransferConfirmError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except BudgetConflict as e:
+        # 서비스가 거래·알림 변경을 함께 되돌렸으므로 알림은 검토 대기 그대로다.
+        raise HTTPException(status_code=409, detail=f"예산 연결 충돌로 등록하지 않았습니다. 알림은 검토 대기로 남아 있습니다. ({e})")

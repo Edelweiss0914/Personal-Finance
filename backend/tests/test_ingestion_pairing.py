@@ -18,7 +18,8 @@ async def _acc(client, name, opening):
 
 
 async def _send(client, key, acc, **kw):
-    p = {"source": "kb_bank", "external_key": key, "merchant": "본인", "amount": 2_000, "account_id": acc}
+    p = {"source": "kb_bank", "external_key": key, "merchant": "본인", "amount": 2_000, "account_id": acc,
+         "approved_at": "2026-12-12T09:00:00+09:00"}
     p.update(kw)
     r = await client.post(f"{BASE}/ingestion/notifications", json=p)
     assert r.status_code == 200
@@ -139,7 +140,7 @@ async def test_refund_linked_partner_is_left_alone(client: AsyncClient, monkeypa
     b = await _acc(client, "합성토스", 20_000)
     first = await _send(client, "L-1", a)
 
-    async def blocked(db, tx_id, request_key=None):
+    async def blocked(db, tx_id, request_key=None, commit=True):
         raise ingestion_service.transaction_service.RefundError(409, "linked")
 
     monkeypatch.setattr(ingestion_service.transaction_service, "delete_transaction", blocked)
@@ -167,3 +168,76 @@ def test_kb_key_unchanged_by_time(monkeypatch):
     k1 = notification_parser.parse_notification(*args).external_key
     monkeypatch.setattr(notification_parser, "_minute_bucket", lambda: 101)
     assert k1 == notification_parser.parse_notification(*args).external_key
+
+
+async def test_pair_conversion_failure_midway_leaves_everything_as_before(client: AsyncClient, monkeypatch):
+    """짝 전환 중 고장(거래 삭제 뒤 이벤트 갱신 단계): 중간 커밋이 없으므로 첫 알림의 거래·원장·잔액이 그대로."""
+    a = await _acc(client, "합성KB", 100_000)
+    b = await _acc(client, "합성토스", 20_000)
+    first = await _send(client, "F-out", a)
+    assert first["status"] == "processed"
+    before_tx, before_bal = await _txs(client), await _bal(client)
+
+    def boom(_other):
+        raise RuntimeError("injected")
+    monkeypatch.setattr(ingestion_service, "_pair_note", boom)
+    with pytest.raises(RuntimeError):
+        await _send(client, "F-in", b, source="toss_bank", is_income=True)
+    monkeypatch.undo()
+    assert await _txs(client) == before_tx and await _bal(client) == before_bal
+    assert (await _state(client, first["id"]))["status"] == "processed"
+    evs = (await client.get(f"{BASE}/ingestion/notifications")).json()
+    assert [e["external_key"] for e in evs] == ["F-out"]          # 새 알림 이벤트도 남지 않음
+
+
+# ── 검수 수정: 날짜 없는 알림·수동확정 거래는 짝으로 되돌리지 않는다 ──────────────────────────
+
+async def _manual_confirmed_expense(client, acc, key, with_date):
+    kw = {} if with_date else {"approved_at": None}
+    ev = await _send(client, key, acc, is_cancel=False, **kw) if with_date else await _send(client, key, acc, approved_at=None)
+    assert ev["status"] == ("processed" if with_date else "review")
+    if with_date:
+        return ev
+    r = await client.post(f"{BASE}/ingestion/notifications/{ev['id']}/confirm-manual", json={
+        "kind": "expense", "amount": 2_000, "occurred_on": "2026-12-12", "account_id": acc})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_dateless_alert_never_deletes_manually_confirmed_transaction(client: AsyncClient):
+    a = await _acc(client, "합성KB", 100_000)
+    b = await _acc(client, "합성토스", 20_000)
+    confirmed = await _manual_confirmed_expense(client, a, "M-out", with_date=False)
+    tx_id = confirmed["created_transaction_id"]
+    before = await _bal(client)
+    inc = await _send(client, "M-in", b, source="toss_bank", is_income=True, approved_at=None)
+    assert inc["status"] == "review" and "internal_transfer_candidate" not in (inc["review_note"] or "")
+    assert any(t["id"] == tx_id for t in await _txs(client))
+    assert (await _state(client, confirmed["id"]))["status"] == "processed"
+    assert await _bal(client) == before
+
+
+async def test_dated_alert_does_not_pair_a_manually_confirmed_transaction(client: AsyncClient):
+    """날짜가 있는 새 알림이라도, 짝 후보가 '수동 확정'이면(자동 기록 표식 없음) 기존 거래를 지우지 않는다."""
+    a = await _acc(client, "합성KB", 100_000)
+    b = await _acc(client, "합성토스", 20_000)
+    confirmed = await _manual_confirmed_expense(client, a, "M2-out", with_date=False)
+    tx_id = confirmed["created_transaction_id"]
+    inc = await _send(client, "M2-in", b, source="toss_bank", is_income=True)
+    assert any(t["id"] == tx_id for t in await _txs(client))
+    assert (await _state(client, confirmed["id"]))["status"] == "processed"
+    assert inc["status"] == "processed"      # 홀로 자동 기록(짝으로 보지 않음)
+
+
+async def test_edited_auto_record_is_not_removed_by_pair(client: AsyncClient):
+    """자동 기록 후 사용자가 분류·메모를 붙였다면 수정된 거래이므로 짝 알림이 와도 지우지 않는다."""
+    a = await _acc(client, "합성KB", 100_000)
+    b = await _acc(client, "합성토스", 20_000)
+    out = await _send(client, "E-out", a)
+    assert out["status"] == "processed"
+    r = await client.patch(f"{BASE}/transactions/{out['created_transaction_id']}", json={"memo": "내가 고침"})
+    assert r.status_code == 200, r.text
+    inc = await _send(client, "E-in", b, source="toss_bank", is_income=True)
+    assert any(t["id"] == out["created_transaction_id"] for t in await _txs(client))
+    assert (await _state(client, out["id"]))["status"] == "processed"
+    assert inc["status"] == "processed"

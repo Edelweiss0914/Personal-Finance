@@ -1254,3 +1254,79 @@ describe('D028 화면: 단일·복수 비교가 같은 현재 재원과 정정 �
     expect(within(dlg).queryByTestId('plan-now')).toBeNull();
   });
 });
+
+// ── 이월 경로 전체 검증: 끊김·순환·중복 ID·미확인 근거는 보류, 무관한 경로는 막지 않는다 (합성 예시) ──
+describe('구매 재원 이월 경로 검증', () => {
+  const OLDER = {
+    ...SOURCE, id: 9, start_date: '2026-11-10', end_date: '2026-12-09', rollover_source_id: null, rollover_next_period_id: 10,
+    allocations: [{ ...SOURCE.allocations[0], id: 20, allocated: 100_000, recognized_expense: 80_000, remaining: 20_000,
+      total_budget: 100_000, movements: [mv(5, 'allocation', 100_000), mv(6, 'carry_out', 20_000)] }],
+  };
+  // SOURCE 가 OLDER 로부터 20,000원을 받은 2단계 경로
+  const SOURCE2 = {
+    ...SOURCE, rollover_source_id: 9,
+    allocations: [{ ...SOURCE.allocations[0], carry_in: 20_000, total_budget: 220_000, movements: [mv(3, 'allocation', 200_000), mv(7, 'carry_in', 20_000), mv(4, 'carry_out', 30_000)] }],
+  };
+
+  it('끝까지 확정된 2단계 이월은 계산한다', () => {
+    expect(computePurchaseAllowance(input({ periods: [OLDER, SOURCE2, period()] })).status).toBe('ok');
+  });
+  it('중간 기간의 이월 출처 연결이 끊기면 보류한다', () => {
+    expect(holdCodes(input({ periods: [{ ...SOURCE2, rollover_source_id: null }, period()] }))).toContain('carry_path_broken');
+    expect(holdCodes(input({ periods: [SOURCE2, period()] }))).toContain('carry_path_broken');      // 이전 기간 자체가 목록에 없음
+  });
+  it('순환 경로는 보류한다', () => {
+    const loopOlder = { ...OLDER, rollover_source_id: 11 };
+    const a = { ...SOURCE2 };
+    expect(holdCodes(input({ periods: [{ ...loopOlder, allocations: [{ ...OLDER.allocations[0], carry_in: 20_000 }] }, a, period()] }))).toContain('carry_path_cycle');
+  });
+  it('중복 ID 기간이 경로에 있으면 보류한다', () => {
+    expect(holdCodes(input({ periods: [OLDER, { ...OLDER }, SOURCE2, period()] }))).toContain('carry_path_duplicate');
+  });
+  it('이전 단계의 carry_out 이 맞지 않으면 보류한다', () => {
+    const bad = { ...OLDER, allocations: [{ ...OLDER.allocations[0], movements: [mv(5, 'allocation', 100_000), mv(6, 'carry_out', 10_000)] }] };
+    expect(holdCodes(input({ periods: [bad, SOURCE2, period()] }))).toContain('carry_path_unverified');
+  });
+  it('다른 분류의 옛 이월 경로가 깨져 있어도 현재 분류 재원은 막지 않는다(D029)', () => {
+    const otherCat = { ...OLDER, id: 8, allocations: [{ ...OLDER.allocations[0], id: 21, category_id: 2, carry_in: 5_000 }], rollover_source_id: 99 };
+    expect(computePurchaseAllowance(input({ periods: [otherCat, SOURCE, period()] })).status).toBe('ok');
+  });
+  it('단일 목표와 복수 계획 공통 계산은 같은 보류 결과를 준다', () => {
+    const i = input({ periods: [{ ...SOURCE2, rollover_source_id: null }, period()] });
+    const { price: _p, ...rest } = i;
+    void _p;
+    expect(computeCurrentBasis(rest)).toEqual(computePurchaseAllowance(i));
+  });
+});
+
+// ── 검수 수정: 원본 이월 0원 + 양수 정정으로 생긴 재원도 이월 경로 전체를 확인한다 (합성 예시) ───────────
+describe('양수 정정 재원의 출처 경로 검증', () => {
+  // 현재 기간: 새 배정 120,000 + 원본 이월 0 + 검증 대상 정정 +15,000, 순사용 50,000
+  const a0 = alloc({ carry_in: 0, correction_total: 15_000, total_budget: 135_000, effective_carry_in: 15_000,
+    remaining: 85_000, balance: 85_000, movements: [mv(1, 'allocation', 120_000), mv(10, 'usage', 30_000, 101), mv(11, 'usage', 20_000, 102)] });
+  const evidence = { events: [ev({ applied_amount: 15_000, target_allocation_id: 40 })], complete: true };
+  const run = (periods: unknown[]) => holdCodes(input({ periods, corrections: evidence } as Partial<AllowanceInput>));
+  const SRC0 = { ...SOURCE, allocations: [{ ...SOURCE.allocations[0], movements: [mv(3, 'allocation', 200_000)] }] };   // 0원 마감
+
+  it('0원 이월로 마감한 확정 원기간에서 온 검증된 양수 정정은 재원에 쓴다', () => {
+    expect(run([SRC0, period({}, a0)])).toEqual([]);
+  });
+  it('출처 불명 수동 이월을 받은 원기간이면 정정 합계가 맞아도 재원으로 확정하지 않는다', () => {
+    const manualCarry = { ...SRC0, rollover_source_id: null,
+      allocations: [{ ...SRC0.allocations[0], carry_in: 20_000, total_budget: 220_000, movements: [mv(3, 'allocation', 200_000), mv(7, 'carry_in', 20_000)] }] };
+    expect(run([manualCarry, period({}, a0)])).toContain('carry_path_broken');
+  });
+  it('원기간이 목록에 없거나 연결이 끊기면 보류한다', () => {
+    expect(run([period({}, a0)])).toContain('correction_path_unverified');
+    expect(run([{ ...SRC0, rollover_next_period_id: null }, period({}, a0)])).toContain('correction_path_unverified');
+  });
+  it('음수 정정이나 정정 없는 정상 0원 이월은 이 경로 확인에 걸리지 않는다', () => {
+    const neg = alloc({ carry_in: 0, correction_total: -5_000, total_budget: 115_000, effective_carry_in: -5_000,
+      remaining: 65_000, balance: 65_000, movements: [mv(1, 'allocation', 120_000), mv(10, 'usage', 30_000, 101), mv(11, 'usage', 20_000, 102)] });
+    const negEvidence = { events: [ev({ applied_amount: -5_000, target_allocation_id: 40 })], complete: true };
+    expect(holdCodes(input({ periods: [period({ rollover_source_id: null }, neg)], corrections: negEvidence } as Partial<AllowanceInput>))).not.toContain('correction_path_unverified');
+    const zero = alloc({ carry_in: 0, correction_total: 0, total_budget: 120_000, effective_carry_in: 0,
+      remaining: 70_000, balance: 70_000, movements: [mv(1, 'allocation', 120_000), mv(10, 'usage', 30_000, 101), mv(11, 'usage', 20_000, 102)] });
+    expect(holdCodes(input({ periods: [period({ rollover_source_id: null }, zero)] }))).toEqual([]);
+  });
+});

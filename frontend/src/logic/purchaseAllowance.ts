@@ -151,6 +151,9 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     add('amount_invalid', '예산 배정 금액이 올바르지 않습니다.');
   } else if (alloc.carry_in > 0 && !carryVerified(period, alloc, periods)) {
     add('carry_unverified', `받은 이월 ${won(alloc.carry_in)}의 확정 근거(이전 기간 연결·이월 기록)를 확인할 수 없습니다.`);
+  } else if (alloc.carry_in > 0) {
+    // 직전 기간 근거가 맞아도, 그 기간의 이월이 다시 앞선 기간에서 왔다면 같은 방식으로 끝까지 확인한다(끊김·순환·중복 ID).
+    for (const r of carryPathProblems(period, alloc, periods)) add(r.code, r.message);
   }
 
   // 3b. D028 마감 뒤 정정: 유효 예산 = 새 배정 + 원본 이월 + 반영된 정정(부호 유지). 원본 이월 검증은 위에서 그대로 한다.
@@ -163,6 +166,19 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     add('correction_invalid', '마감 뒤 정정 반영액이 올바르지 않습니다.');
   } else {
     correction = J;
+    // 원본 이월이 0원인데 양수 정정으로 재원이 생겼다면, 그 정정이 나온 이월 경로도 이월과 똑같이 끝까지 확인한다
+    // (출처 불명 수동 이월·끊김·순환은 재원으로 확정하지 않는다). 정상 0원 이월·음수 정정은 막지 않는다.
+    if (J > 0 && isMoney(alloc.carry_in) && alloc.carry_in === 0) {
+      const srcId = period.rollover_source_id;
+      const src = srcId === null || srcId === undefined ? undefined : periods.find(p => p.id === srcId);
+      const srcAllocs = src ? src.allocations.filter(a => a.category_id === alloc.category_id) : [];
+      if (!src || src.rollover_next_period_id !== period.id || srcAllocs.length !== 1
+          || periods.filter(p => p.id === src.id).length > 1) {
+        add('correction_path_unverified', `정정으로 생긴 재원 ${signedWon(J)}의 근거(이전 기간 연결·이월 경로)를 확인할 수 없습니다.`);
+      } else {
+        for (const r of carryPathProblems(src, srcAllocs[0], periods)) add(r.code, r.message);
+      }
+    }
     if (isMoney(alloc.allocated) && isMoney(alloc.carry_in)) {
       const effective = alloc.allocated + alloc.carry_in + J;
       if (alloc.total_budget !== effective
@@ -192,7 +208,11 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     let held = 0; let heldUnknown = false;
     while (cur.rollover_source_id !== null && cur.rollover_source_id !== undefined) {
       const src = periods.find(p => p.id === cur.rollover_source_id);
-      if (!src || seenP.has(src.id)) break;
+      if (src && seenP.has(src.id)) {
+        add('carry_path_cycle', '이월 경로가 순환해 현재 재원의 근거를 확정할 수 없습니다.');
+        break;
+      }
+      if (!src) break;       // 끊긴 경로는 아래 이월 경로 검증이 (관련 있을 때만) 보류한다
       seenP.add(src.id);
       const sa = src.allocations.filter(a => a.category_id === alloc.category_id);
       if (sa.length === 1) {
@@ -277,6 +297,47 @@ export function computeCurrentBasis(input: CurrentBasisInput): BasisResult {
     actualRemaining: actual,
     basis,
   };
+}
+
+/** 현재 배정의 양수 이월을 따라 원기간까지: 각 단계가 확정 연결·같은 금액의 carry_out 이고 끊김·순환·중복 ID가 없는지.
+ *  양수 이월이 이어지는 경로만 본다(이월 0인 단계 이후·다른 분류·무관한 옛 기간은 현재 재원을 막지 않는다, D029). */
+function carryPathProblems(period: ApiBudgetPeriod, alloc: ApiBudgetAllocation, periods: ApiBudgetPeriod[]): HoldReason[] {
+  const out: HoldReason[] = [];
+  const count = (id: number) => periods.filter(p => p.id === id).length;
+  const seen = new Set<number>([period.id]);
+  let cur = period;
+  let curAlloc = alloc;
+  if (count(period.id) > 1) out.push({ code: 'carry_path_duplicate', message: `예산 기간 #${period.id}이(가) 중복되어 이월 경로를 확정할 수 없습니다.` });
+  while (curAlloc.carry_in > 0) {
+    const srcId = cur.rollover_source_id;
+    if (srcId === null || srcId === undefined) {
+      out.push({ code: 'carry_path_broken', message: `기간 #${cur.id}의 이월 ${won(curAlloc.carry_in)}이(가) 어느 이전 기간에서 왔는지 연결이 끊겨 확인할 수 없습니다.` });
+      break;
+    }
+    if (seen.has(srcId)) {
+      out.push({ code: 'carry_path_cycle', message: '이월 경로가 순환해 현재 재원의 근거를 확정할 수 없습니다.' });
+      break;
+    }
+    if (count(srcId) > 1) {
+      out.push({ code: 'carry_path_duplicate', message: `예산 기간 #${srcId}이(가) 중복되어 이월 경로를 확정할 수 없습니다.` });
+      break;
+    }
+    const src = periods.find(p => p.id === srcId);
+    if (!src) {
+      out.push({ code: 'carry_path_broken', message: `이월 경로의 이전 기간 #${srcId}을(를) 찾을 수 없어 근거를 확인할 수 없습니다.` });
+      break;
+    }
+    seen.add(srcId);
+    if (!carryVerified(cur, curAlloc, periods)) {
+      out.push({ code: 'carry_path_unverified', message: `이월 경로의 기간 #${cur.id} 이월 ${won(curAlloc.carry_in)}의 확정 근거를 확인할 수 없습니다.` });
+      break;
+    }
+    const next = src.allocations.filter(a => a.category_id === alloc.category_id);
+    if (next.length !== 1) break;
+    cur = src;
+    curAlloc = next[0];
+  }
+  return out;
 }
 
 function carryVerified(period: ApiBudgetPeriod, alloc: ApiBudgetAllocation, periods: ApiBudgetPeriod[]): boolean {

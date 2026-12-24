@@ -36,6 +36,8 @@ async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPer
     category_ids = [a.category_id for a in data.allocations]
     if len(category_ids) != len(set(category_ids)):
         raise BudgetConflict("Duplicate category in allocations for the same period")
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     period = BudgetPeriod(
         start_date=data.start_date,
         end_date=data.end_date,
@@ -70,6 +72,10 @@ async def create_period(db: AsyncSession, data: BudgetPeriodCreate) -> BudgetPer
                 note="carried from previous period",
             ))
 
+    # Existing expenses of this period are linked in the same unit (order-independent usage).
+    from app.services.budget_recovery_service import link_new_allocations
+    await db.flush()
+    await link_new_allocations(db, period)
     await db.commit()
     return await _load_period(db, period.id)
 
@@ -134,6 +140,8 @@ async def close_period(db: AsyncSession, period_id: int) -> BudgetPeriod:
     Idempotent: calling twice does not double the carry_out.
     Returns the closed period (carry_out amounts can be used to seed the next period).
     """
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)          # before the first state read (PostgreSQL)
     period = await _load_period(db, period_id)
 
     if period.status == BudgetPeriodStatus.closed:
@@ -183,6 +191,8 @@ async def record_usage(
     amount: int,
     period_id: int | None = None,
     request_key: str | None = None,
+    commit: bool = True,
+    allow_partial_refund: bool = False,
 ) -> BudgetMovement:
     """Link a normal expense to a budget allocation as usage.
 
@@ -192,10 +202,13 @@ async def record_usage(
     period is already closed the change is handled as a D027 correction (the
     closed original stays untouched; the effect is reflected once or explicitly
     held) in the same commit, and the result is attached as `budget_correction`.
-    The ledger is never written.
+    The ledger is never written. commit=False: flush only (the caller owns the single
+    transaction and rolls everything back on any failure).
     """
     from app.models.transaction import Transaction, TransactionKind, TransactionStatus
+    from app.services.financial_lock_service import acquire_financial_lock
 
+    await acquire_financial_lock(db)
     fp = corr.fingerprint(op="usage", allocation=allocation_id, tx=transaction_id, amount=amount, period=period_id)
     replay = await corr.find_replay(db, request_key, "usage", fp)
     if replay is not None:
@@ -227,7 +240,13 @@ async def record_usage(
     )).scalar_one_or_none()
     if tx is None:
         raise UsageNotFound("Transaction not found")
-    if tx.kind != TransactionKind.expense or tx.status != TransactionStatus.normal:
+    # allow_partial_refund: only the explicit recovery path (which already verified the refund
+    # bundle) may link the GROSS original of a partially refunded expense; the plain API may not.
+    # The same internal mode also covers the GROSS original of a FULLY refunded (cancelled) expense whose
+    # bundle the scan verified (refund rows sum == amount); an unlinked old cancel is held there, never here.
+    allowed = {TransactionStatus.normal} | (
+        {TransactionStatus.partial_refund, TransactionStatus.cancelled} if allow_partial_refund else set())
+    if tx.kind != TransactionKind.expense or tx.status not in allowed:
         raise UsageConflict("Only a normal expense can be recorded as budget usage")
     if tx.category_id != alloc.category_id:
         raise UsageConflict("Transaction category does not match the allocation")
@@ -247,7 +266,7 @@ async def record_usage(
             if len(existing) == 1 and existing[0].allocation_id == allocation_id and existing[0].amount == amount:
                 if request_key:       # remember the key so a later resend gets the same answer
                     existing[0].budget_correction = await corr.finish(db, {}, "usage", transaction_id, request_key, fp)
-                    await db.commit()
+                    await (db.commit() if commit else db.flush())
                 return existing[0]
             raise UsageConflict("Transaction is already linked to a budget usage")
 
@@ -261,11 +280,13 @@ async def record_usage(
         db.add(movement)
         await db.flush()
         result = await corr.finish(db, before, "usage", transaction_id, request_key, fp)
-        await db.commit()
+        await (db.commit() if commit else db.flush())
     except BaseException:
-        await db.rollback()
+        if commit:
+            await db.rollback()
         raise
-    await db.refresh(movement)
+    if commit:
+        await db.refresh(movement)
     movement.budget_correction = result
     return movement
 
@@ -277,10 +298,13 @@ async def add_allocation(
     allocated: int,
     protection_policy: str = "spendable",
 ) -> BudgetPeriod:
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     if await _load_period_or_none(db, period_id) is None:
         raise BudgetNotFound("예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
     if await _is_confirmed_source(db, period_id):
         raise BudgetConflict("이월을 확정한 기간에는 배정을 추가할 수 없습니다.")
+    await _forbid_if_close_record(db, period_id, "배정 추가")
     dup = (await db.execute(
         select(BudgetAllocation.id).where(
             BudgetAllocation.period_id == period_id,
@@ -304,12 +328,18 @@ async def add_allocation(
         amount=allocated,
         note="allocation added",
     ))
+    await db.flush()
+    from app.services.budget_recovery_service import link_new_allocations
+    await link_new_allocations(db, (await db.execute(select(BudgetPeriod).where(BudgetPeriod.id == period_id))).scalar_one())
     await db.commit()
     return await _load_period(db, period_id)
 
 
 async def delete_period(db: AsyncSession, period_id: int) -> None:
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     await _forbid_if_linked(db, period_id, "삭제")
+    await _forbid_if_close_record(db, period_id, "삭제")
     result = await db.execute(
         select(BudgetPeriod)
         .where(BudgetPeriod.id == period_id)
@@ -329,6 +359,8 @@ async def delete_period(db: AsyncSession, period_id: int) -> None:
 
 
 async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     result = await db.execute(
         select(BudgetAllocation)
         .where(BudgetAllocation.id == allocation_id)
@@ -338,6 +370,7 @@ async def delete_allocation(db: AsyncSession, allocation_id: int) -> None:
     if alloc is None:
         raise BudgetNotFound("예산 배정을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.")
     await _forbid_if_linked(db, alloc.period_id, "배정 삭제")
+    await _forbid_if_close_record(db, alloc.period_id, "배정 삭제")
     await corr.forbid_if_history(db, [alloc.id], "배정 삭제")
     await corr.delete_snapshots(db, [alloc.id])
     for m in alloc.movements:
@@ -351,6 +384,8 @@ async def update_allocation(
     allocation_id: int,
     data: AllocationUpdate,
 ) -> BudgetAllocation:
+    from app.services.financial_lock_service import acquire_financial_lock
+    await acquire_financial_lock(db)
     result = await db.execute(
         select(BudgetAllocation)
         .where(BudgetAllocation.id == allocation_id)
@@ -361,6 +396,7 @@ async def update_allocation(
         raise BudgetNotFound("Allocation not found")
     if await _is_confirmed_source(db, alloc.period_id):
         raise BudgetConflict("이월을 확정한 기간의 배정은 수정할 수 없습니다. 보낸 이월 기록과 어긋나지 않도록 잠겨 있습니다.")
+    await _forbid_if_close_record(db, alloc.period_id, "배정 수정")
     if data.allocated is not None:
         alloc.allocated = data.allocated
     if data.protection_policy is not None:
@@ -392,6 +428,24 @@ async def _forbid_if_linked(db: AsyncSession, period_id: int, what: str) -> None
     if row[0] is not None or await _is_confirmed_source(db, period_id):
         raise BudgetConflict(
             f"확정된 이월 연결이 있는 기간이라 {what}할 수 없습니다. 연결을 끊거나 이월액을 다시 쓰지 않습니다."
+        )
+
+
+async def _forbid_if_close_record(db: AsyncSession, period_id: int, what: str) -> None:
+    """A really closed period (close snapshot or sent carry-out) keeps its original: no allocation
+    add/edit/delete and no period delete. Display status alone (a past date) is not close evidence."""
+    from app.models.budget import BudgetCloseSnapshot
+    from app.services.budget_recovery_service import has_close_evidence
+    period = (await db.execute(select(BudgetPeriod).where(BudgetPeriod.id == period_id))).scalar_one_or_none()
+    if period is None:
+        return
+    snap = (await db.execute(
+        select(BudgetCloseSnapshot.id).where(
+            BudgetCloseSnapshot.period_id == period_id, BudgetCloseSnapshot.source == "close").limit(1)
+    )).first()
+    if snap is not None or await has_close_evidence(db, period):
+        raise BudgetConflict(
+            f"마감 기록(마감 당시 스냅샷·보낸 이월)이 있는 기간이라 {what}할 수 없습니다. 마감 원본을 보존합니다."
         )
 
 
@@ -447,7 +501,9 @@ async def _annotate(db: AsyncSession, periods: list[BudgetPeriod]) -> None:
         stored = p.status
         p.stored_status = stored
         p.rollover_next_period_id = next_by_source.get(p.id)
-        if p.rollover_next_period_id is not None or p.rollover_source_id is not None:
+        # 이미 다음 기간으로 이월을 확정한 기간만 숨긴다. 이월을 *받은* 기간도 자신이 끝나면 다음
+        # 이월을 만들 수 있다(서버 _rollover_reason / rollover_period 와 같은 자격).
+        if p.rollover_next_period_id is not None:
             p.rollover_eligible, p.rollover_reason = False, None
             continue
         reason = _rollover_reason(p, stored, others, today)
@@ -465,7 +521,15 @@ async def rollover_period(
     already linked result (unique rollover_source_id); any rejection changes nothing.
     """
     from app.models.category import Category
+    from app.services.financial_lock_service import acquire_financial_lock as _lock
 
+    # Lock BEFORE the first state read so the carry-over computed below cannot go stale
+    # against a concurrent usage/refund/correction write (PostgreSQL; no-op elsewhere).
+    try:
+        await _lock(db)
+    except BaseException:
+        await db.rollback()
+        raise
     source = await _load_period(db, source_id)
     linked_id = await _find_linked_next(db, source_id)
     if linked_id is not None:
@@ -508,7 +572,10 @@ async def rollover_period(
                 f"확인한 이월액({a.expected_carry_in:,}원)과 현재 계산({now_carry:,}원)이 달라졌습니다. 다시 확인하세요."
             )
 
+    from app.services.financial_lock_service import acquire_financial_lock
+    from app.services.budget_recovery_service import link_new_allocations
     try:
+        await acquire_financial_lock(db)
         nxt = BudgetPeriod(
             start_date=next_start, end_date=next_end,
             status=_compute_status(next_start, next_end), created_at=_now(),
@@ -542,6 +609,8 @@ async def rollover_period(
         await corr.record_close_snapshots(
             db, list(source.allocations), {a.id: carry.get(a.category_id, 0) for a in source.allocations})
         source.status = BudgetPeriodStatus.closed
+        await db.flush()
+        await link_new_allocations(db, nxt)
         await db.commit()
         next_id = nxt.id
     except IntegrityError:

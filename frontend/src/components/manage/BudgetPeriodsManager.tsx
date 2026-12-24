@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { TodayInput } from '../TodayInput';
 import { Alert, Button, Checkbox, Form, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
-import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation, rolloverBudgetPeriod, getBudgetCorrections, recheckBudgetCorrections } from '../../api';
+import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation, rolloverBudgetPeriod, getBudgetCorrections, recheckBudgetCorrections, getUsageRecovery, applyUsageRecovery } from '../../api';
 import { ApiError } from '../../api/client';
-import type { ApiBudgetAllocation, ApiBudgetPeriod, ApiCategory, ApiCorrectionEvent, ApiRecheckResult } from '../../api/types';
+import type { ApiBudgetAllocation, ApiBudgetPeriod, ApiCategory, ApiCorrectionEvent, ApiRecheckResult, ApiUsageRecoveryList } from '../../api/types';
 
 const { Text } = Typography;
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
@@ -91,9 +91,11 @@ function errorDetail(e: unknown): string {
 }
 const isLinked = (p: ApiBudgetPeriod) => !!(p.rollover_source_id || p.rollover_next_period_id);
 
-export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) {
+export function BudgetPeriodsManager({ onChanged, refreshSignal = 0 }: { onChanged?: () => void; refreshSignal?: number }) {
   const [periods, setPeriods] = useState<ApiBudgetPeriod[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
+  // 이력 표시 전용: 비활성 분류도 ID·이름을 유지한다(새 선택 목록은 활성 categories만 쓴다).
+  const [historyCategories, setHistoryCategories] = useState<ApiCategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
   const [detailPeriod, setDetailPeriod] = useState<ApiBudgetPeriod | null>(null);
@@ -117,6 +119,17 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   const [recheckResult, setRecheckResult] = useState<ApiRecheckResult | null>(null);
   const [recheckError, setRecheckError] = useState<string | null>(null);
 
+  // 미연결 거래 확인 → 예산에 연결(상세 창 기준). 읽기 실패를 '후보 없음'으로 보이지 않게 구분한다.
+  const [recovery, setRecovery] = useState<{ periodId: number; list: ApiUsageRecoveryList } | null>(null);
+  // 선택 = 거래 ID → 서버가 확인할 금액. 다른 페이지에 있는 묶음 구성원도 같은 선택에 들어간다.
+  const [recoveryPicked, setRecoveryPicked] = useState<Record<number, number>>({});
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const recoveryRef = useRef(false);
+  const recoverySeq = useRef(0);       // 응답 역전·기간 전환 뒤 도착한 오래된 후보 목록을 버린다
+  const RECOVERY_MAX_PICKS = 50;       // 서버 요청 한도. 한 묶음을 여러 요청으로 쪼개 부분 반영하지 않는다.
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoveryDone, setRecoveryDone] = useState<string | null>(null);
+
   // allocation editing state inside detail modal
   const [editAlloc, setEditAlloc] = useState<{ id: number; allocated: number; protection_policy: string } | null>(null);
   const [addAllocOpen, setAddAllocOpen] = useState(false);
@@ -127,10 +140,11 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const [ps, cats] = await Promise.all([getBudgetPeriods(), getCategories()]);
+      const [ps, cats, hist] = await Promise.all([getBudgetPeriods(), getCategories(), getCategories(undefined, { includeInactive: true })]);
       if (seq !== loadSeq.current) return true;   // 더 새 요청이 있으면 오래된 응답은 버린다
       setPeriods(ps);
       setCategories(cats);
+      setHistoryCategories(hist);
       return true;
     } catch {
       return false;
@@ -138,6 +152,17 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   }
 
   useEffect(() => { load(); }, []);
+
+  // 다른 탭(거래·분류·알림)에서 저장된 변경을 이미 열려 있는 이 탭이 다시 읽는다. 열린 창·입력은 그대로 두고,
+  // 다시 읽기 실패는 다른 화면의 저장 성공과 구분해 알린다.
+  const firstRefresh = useRef(true);
+  useEffect(() => {
+    if (firstRefresh.current) { firstRefresh.current = false; return; }
+    if (refreshSignal === 0) return;
+    void (async () => {
+      if (!(await load())) setNotice('다른 화면의 변경은 저장되었지만 예산 목록을 새로 읽지 못했습니다. 지금 보이는 예산 사용액이 최신이 아닐 수 있으니 화면을 새로고침해 확인하세요.');
+    })();
+  }, [refreshSignal]);
 
   // Sync detailPeriod when periods reload
   useEffect(() => {
@@ -174,13 +199,117 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   }
   function openDetail(p: ApiBudgetPeriod) {
     setRecheckResult(null); setRecheckError(null);
+    recoverySeq.current++;
+    setRecovery(null); setRecoveryPicked({}); setRecoveryError(null); setRecoveryDone(null);
     setDetailPeriod(p);
     void loadHistory(p.id);
   }
   function closeDetail() {
     histSeq.current++;
     setHistory(null); setRecheckResult(null); setRecheckError(null);
+    recoverySeq.current++;
+    setRecovery(null); setRecoveryPicked({}); setRecoveryError(null); setRecoveryDone(null);
     setDetailPeriod(null);
+  }
+
+  /** 서버 전체 거래에서 이 기간의 미연결 후보를 읽는다(읽기 전용). */
+  async function loadRecovery(periodId: number, keepDone = false, offset = 0) {
+    const seq = ++recoverySeq.current;
+    setRecoveryError(null);
+    if (!keepDone) setRecoveryDone(null);
+    try {
+      const list = await getUsageRecovery(periodId, offset, 100);
+      if (seq !== recoverySeq.current) return;           // 더 새 요청/다른 기간이 있으면 이 응답은 버린다
+      if (offset === 0) {
+        setRecovery({ periodId, list });
+        setRecoveryPicked({});                           // 새로 읽은 목록 기준으로 오래된 선택을 비운다
+      } else {
+        // 다음 페이지 이어 붙이기: 같은 거래가 겹치면 새 값으로 덮고, 선택은 유지한다.
+        setRecovery(cur => {
+          if (!cur || cur.periodId !== periodId) return cur;
+          const seen = new Map(cur.list.items.map(x => [x.transaction_id, x]));
+          for (const x of list.items) seen.set(x.transaction_id, x);
+          return { periodId, list: { ...list, offset: cur.list.offset, items: Array.from(seen.values()) } };
+        });
+      }
+    } catch (e) {
+      if (seq !== recoverySeq.current) return;
+      if (offset === 0) setRecovery(null);
+      setRecoveryError(`후보를 읽지 못했습니다. 후보가 없다는 뜻이 아닙니다. ${errorDetail(e)}`);
+    }
+  }
+
+  /** 한 행을 고르거나 해제하면 그 행의 묶음(원지출·딸린 환불, 다른 페이지 포함)이 함께 움직인다. */
+  function toggleRecoveryRow(i: ApiUsageRecoveryList['items'][number], checked: boolean) {
+    if (!recovery) return;
+    const items = recovery.list.items;
+    const required = (i.requires_items && i.requires_items.length > 0)
+      ? i.requires_items
+      : (i.requires_transaction_id != null
+        ? items.filter(x => x.transaction_id === i.requires_transaction_id && x.state === 'linkable')
+            .map(x => ({ transaction_id: x.transaction_id, amount: x.amount }))
+        : []);
+    const dependents = items.filter(x => x.state === 'linkable' && x.transaction_id !== i.transaction_id
+      && (x.requires_transaction_id === i.transaction_id
+        || (x.requires_items ?? []).some(r => r.transaction_id === i.transaction_id)))
+      .map(x => ({ transaction_id: x.transaction_id, amount: x.amount }));
+    setRecoveryError(null);
+    if (!checked) {
+      setRecoveryPicked(p => {
+        const next = { ...p };
+        for (const t of [{ transaction_id: i.transaction_id }, ...required, ...dependents]) delete next[t.transaction_id];
+        return next;
+      });
+      return;
+    }
+    const add = [{ transaction_id: i.transaction_id, amount: i.amount }, ...required];
+    const next = { ...recoveryPicked };
+    for (const t of add) next[t.transaction_id] = t.amount;
+    if (Object.keys(next).length > RECOVERY_MAX_PICKS) {
+      setRecoveryError(`한 번에 연결할 수 있는 건수는 ${RECOVERY_MAX_PICKS}건입니다. 환불 묶음은 쪼개서 저장할 수 없으니, 선택한 것을 먼저 연결한 뒤 이어서 고르세요. 아무것도 선택에 추가하지 않았습니다.`);
+      return;
+    }
+    setRecoveryPicked(next);
+  }
+
+  /** 사용자가 고른 거래만 연결한다. 금액·분류·기간은 서버가 다시 확인하며 자동 재전송하지 않는다. */
+  async function handleRecoveryApply() {
+    if (recoveryRef.current || !detailPeriod || !recovery) return;
+    // 선택(다른 페이지의 묶음 구성원 포함)을 그대로 한 요청으로 보낸다. 50건을 넘으면 쪼개지 않고 막는다.
+    const picks = Object.entries(recoveryPicked).map(([id, amount]) => ({ transaction_id: Number(id), amount }));
+    if (picks.length === 0) return;
+    if (picks.length > RECOVERY_MAX_PICKS) {
+      setRecoveryError(`한 번에 연결할 수 있는 건수는 ${RECOVERY_MAX_PICKS}건입니다. 선택을 줄여 주세요. 아무것도 저장하지 않았습니다.`);
+      return;
+    }
+    recoveryRef.current = true;
+    setRecoveryBusy(true); setRecoveryError(null); setRecoveryDone(null);
+    const periodId = detailPeriod.id;
+    try {
+      let linked = 0;
+      let correctionNote = '';
+      try {
+        const r = await applyUsageRecovery(periodId, picks, `recovery-${periodId}-${Date.now()}`);
+        linked = r.linked.length;
+        // 마감 기록이 있는 기간이면 정정 영수증이 온다. '연결 완료'와 '현재 차액 반영 보류'를 나눠 알린다.
+        const events = (r.corrections as { events?: { status: string; message?: string | null }[] }[])
+          .flatMap(c => c.events ?? []);
+        const held = events.filter(e => e.status === 'held');
+        if (held.length > 0) correctionNote = ` 다만 마감 기간의 차액 ${held.length}건은 현재 기간에 아직 반영되지 않고 보류되었습니다(정정 이력에서 확인·재확인하세요).`;
+        else if (events.some(e => e.status === 'applied')) correctionNote = ' 마감 기간의 차액은 현재 기간에 한 번 반영되었습니다.';
+      } catch (e) {
+        setRecoveryError(`연결하지 못했습니다. ${errorDetail(e)} 서버가 이미 처리했는지 알 수 없으면 목록을 새로 확인하세요.`);
+        return;
+      }
+      setRecoveryDone(`${linked}건을 예산에 연결했습니다. 거래·원장·계좌 잔액은 바뀌지 않았습니다.${correctionNote}`);
+      void loadHistory(periodId);        // 저장 뒤 정정 이력을 다시 읽는다
+      if (!(await load())) setNotice('연결은 완료되었지만 목록을 새로 읽지 못했습니다. 화면을 새로고침해 확인하세요. 연결 요청은 다시 보내지 않았습니다.');
+      void loadRecovery(periodId, true);
+      try { await onChanged?.(); } catch { setNotice('연결은 완료되었지만 다른 화면에 변경을 알리지 못했습니다. 화면을 새로고침해 확인하세요.'); }
+    } finally {
+      recoveryRef.current = false;
+      setRecoveryBusy(false);
+    }
   }
 
   /**
@@ -325,6 +454,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
     onChanged?.();
   }
 
+  const historyNames = new Map([...categories, ...historyCategories].map(c => [c.id, c.active === false ? `${c.name} (비활성)` : c.name] as [number, string]));
   const categoryMap = new Map(categories.map(c => [c.id, c.name]));
 
   const periodLabel = (id: number | null) => {
@@ -334,7 +464,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
 
   /** 한 줄 정정 이력. 원기간·분류·전후 사용액·반영 기간·보류 사유. */
   function eventLine(e: ApiCorrectionEvent): string {
-    const cat = categoryMap.get(e.category_id) ?? `#${e.category_id}`;
+    const cat = historyNames.get(e.category_id) ?? `#${e.category_id}`;
     const head = `${e.created_at.slice(0, 10)} ${OPERATION_LABELS[e.operation] ?? e.operation} ${e.transaction_id !== null ? `거래 #${e.transaction_id}` : '(거래 없음)'} · 원기간 ${periodLabel(e.period_id)} · ${cat} 순사용 ${fmt(e.usage_before)} → ${fmt(e.usage_after)}`;
     if (e.status === 'applied') return `${head} · ${periodLabel(e.target_period_id)} 기간에 ${fmtSigned(e.applied_amount)} 반영`;
     if (e.status === 'no_carry_effect') return `${head} · 이월액 변화 없음(반영할 차액 없음)`;
@@ -376,7 +506,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
           {record.rollover_source_id ? <Tag color="purple">이월 받음</Tag> : null}
           {record.rollover_eligible ? (
             <Button size="small" type="primary" onClick={() => openRollover(record)}>마감하고 다음 급여 예산 만들기</Button>
-          ) : (!isLinked(record) && record.status === 'closed' && record.rollover_reason) ? (
+          ) : (!record.rollover_next_period_id && record.status === 'closed' && record.rollover_reason) ? (
             <Text type="secondary" style={{ fontSize: 12 }}>{record.rollover_reason}</Text>
           ) : null}
         </span>
@@ -412,7 +542,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
   ];
 
   const allocColumns = [
-    { title: '카테고리', dataIndex: 'category_id', key: 'category_id', render: (v: number) => categoryMap.get(v) ?? `#${v}` },
+    { title: '카테고리', dataIndex: 'category_id', key: 'category_id', render: (v: number) => historyNames.get(v) ?? `#${v}` },
     { title: '새 배정', dataIndex: 'allocated', key: 'allocated', align: 'right' as const, render: (v: number) => fmt(v) },
     { title: '받은 이월', dataIndex: 'carry_in', key: 'carry_in', align: 'right' as const, render: (v: number) => fmt(v) },
     {
@@ -588,7 +718,7 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
             />
             {detailPeriod.allocations.map(a => (
               <div key={a.id} data-testid={`alloc-detail-${a.id}`} style={{ marginTop: 8, fontSize: 12, color: '#374151', display: 'flex', flexDirection: 'column', gap: 2 }}>
-                {allocationLines(a, categoryMap.get(a.category_id) ?? `#${a.category_id}`).map(l => <div key={l}>{l}</div>)}
+                {allocationLines(a, historyNames.get(a.category_id) ?? `#${a.category_id}`).map(l => <div key={l}>{l}</div>)}
               </div>
             ))}
             {(detailPeriod.allocations.some(a => (a.held_correction_count ?? 0) > 0)
@@ -607,6 +737,50 @@ export function BudgetPeriodsManager({ onChanged }: { onChanged?: () => void }) 
                 {recheckResult.events.filter(e => e.status === 'held').map(e => <div key={e.id} style={{ color: '#d97706' }}>{`정정 #${e.id}: ${e.message ?? '사유를 받지 못했습니다.'}`}</div>)}
               </div>
             )}
+            <div style={{ marginTop: 14 }} data-testid="usage-recovery">
+              <Text strong>미연결 거래 확인</Text>
+              <div style={{ fontSize: 12, color: '#6b7280', margin: '2px 0 6px' }}>
+                이 기간 안의 지출 중 예산에 아직 연결되지 않은 거래를 서버 전체에서 찾습니다. 연결해도 거래·원장·계좌 잔액은 바뀌지 않습니다.
+              </div>
+              <Button size="small" onClick={() => void loadRecovery(detailPeriod.id)}>미연결 거래 확인</Button>
+              {recoveryError && <Alert type="error" showIcon style={{ marginTop: 6 }} message={recoveryError} />}
+              {recoveryDone && <Alert type="success" showIcon style={{ marginTop: 6 }} message={recoveryDone} />}
+              {recovery && recovery.periodId === detailPeriod.id && (
+                <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  {recovery.list.period_note && <Alert type="warning" showIcon message={recovery.list.period_note} />}
+                  {recovery.list.has_close_evidence && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>마감 기록이 있는 기간입니다. 연결하면 마감 원본은 그대로 두고 현재 기간의 정정으로 한 번 반영됩니다.</Text>
+                  )}
+                  {recovery.list.items.length === 0 && <div>연결이 필요한 거래가 없습니다.</div>}
+                  {recovery.list.items.map(i => (
+                    <label key={i.transaction_id} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <input type="checkbox" disabled={i.state !== 'linkable'}
+                        checked={i.transaction_id in recoveryPicked}
+                        // 환불은 원지출과 한 묶음: 한 행을 고르면 묶음 전체(다른 페이지 포함)가, 빼면 묶음 전체가 빠진다.
+                        onChange={e => toggleRecoveryRow(i, e.target.checked)} />
+                      <span>{`${i.occurred_on} · ${i.kind === 'refund' ? '환불 · ' : ''}${historyNames.get(i.category_id) ?? `#${i.category_id}`} · ${i.merchant ?? '가맹점 없음'} · ${i.kind === 'refund' ? '-' : ''}${fmt(i.amount)}`}</span>
+                      {i.state === 'linkable' && i.requires_transaction_id != null && <Text type="secondary" style={{ fontSize: 12 }}>{`원지출 #${i.requires_transaction_id}과 함께 연결됩니다`}</Text>}
+                      {i.state === 'linked' && <Tag color="green">이미 연결됨</Tag>}
+                      {i.state === 'held' && <Text type="warning" style={{ fontSize: 12 }}>{`보류: ${i.reason ?? '사유를 받지 못했습니다.'}`}</Text>}
+                    </label>
+                  ))}
+                  {recovery.list.next_offset !== null && (
+                    <div>
+                      <Text type="warning" style={{ fontSize: 12 }}>{`후보가 ${recovery.list.limit}건을 넘어 지금까지 ${recovery.list.items.length}건만 표시했습니다.`}</Text>{' '}
+                      <Button size="small" disabled={recoveryBusy}
+                        onClick={() => void loadRecovery(detailPeriod.id, true, recovery.list.next_offset ?? 0)}>다음 후보 더 보기</Button>
+                    </div>
+                  )}
+                  {Object.keys(recoveryPicked).length > 0 && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>{`선택 ${Object.keys(recoveryPicked).length}건 / 한 번에 최대 ${RECOVERY_MAX_PICKS}건 (환불 묶음은 함께만 저장됩니다)`}</Text>
+                  )}
+                  <div>
+                    <Button size="small" type="primary" loading={recoveryBusy} disabled={Object.keys(recoveryPicked).length === 0}
+                      onClick={() => void handleRecoveryApply()}>예산에 연결</Button>
+                  </div>
+                </div>
+              )}
+            </div>
             <div style={{ marginTop: 14 }}>
               <Text strong>마감 뒤 정정 이력</Text>
               {history?.periodId === detailPeriod.id && history.status === 'loading' && <div style={{ fontSize: 12 }}>정정 이력을 읽는 중입니다…</div>}

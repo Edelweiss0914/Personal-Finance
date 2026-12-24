@@ -7,6 +7,7 @@ vi.mock('../api', () => ({
   ingestNotification: vi.fn(),
   ignoreIngestionEvent: vi.fn(),
   confirmTransfer: vi.fn(),
+  confirmManualIngestion: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -244,5 +245,121 @@ describe.each(screens)('%s 이체 확정 창', (_name, mount, setup) => {
     mount(onChanged);
     await screen.findByText('합성이체');
     expect(screen.getAllByRole('button', { name: '이체 확정' })).toHaveLength(1);
+  });
+});
+
+// ── 2단계: 알림 검토 수동 등록(명시 유형·일자·계좌·분류, 서버 확정 API) — 모든 값은 가상 합성 예시 ──
+describe('ReviewQueue 수동 등록 확정', () => {
+  const MANUAL = { ...base, source: 'kakao', id: 21, external_key: 'MAN-U1', merchant: '합성편의점', amount: 3200, approved_at: '2026-12-12T09:00:00+09:00', review_note: 'account_id missing — manual review required' };
+  const NODATE = { ...MANUAL, id: 22, external_key: 'MAN-U2', approved_at: null, review_note: 'approved_at missing — 사용자가 거래 일자를 입력해야 합니다' };
+  const CANCEL = { ...MANUAL, id: 23, external_key: 'MAN-U3', is_cancel: true, review_note: 'cancellation — manual matching required' };
+  const CATS = [
+    { id: 5, name: '간식', kind: 'expense', active: true },
+    { id: 6, name: '부수입', kind: 'income', active: true },
+    { id: 7, name: '옛분류', kind: 'expense', active: false },
+  ];
+  const DONE_EV = { ...MANUAL, status: 'processed', created_transaction_id: 90 };
+  let reviewRows: unknown[];
+  let failList: boolean;
+
+  function stub() {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/ingestion/')) {
+        if (failList) throw new Error('network down');
+        return { ok: true, json: async () => reviewRows, text: async () => '' };
+      }
+      if (u.includes('/categories')) return { ok: true, json: async () => CATS, text: async () => '' };
+      return { ok: true, json: async () => ACCOUNTS, text: async () => '' };
+    }));
+  }
+  beforeEach(() => { reviewRows = [MANUAL, NODATE, CANCEL]; failList = false; stub(); });
+
+  const rowButtons = async () => screen.findAllByRole('button', { name: /수동 등록/ });
+
+  it('취소 알림에는 수동 등록 버튼이 없고 원거래 환불 확인 안내가 나온다', async () => {
+    render(<ReviewQueue />);
+    expect(await rowButtons()).toHaveLength(2);   // MANUAL, NODATE 만
+    expect(screen.getByText(/원거래의 환불 확인이 필요해 새 거래로 등록하지 않습니다/)).toBeTruthy();
+  });
+
+  it('유형을 직접 고르지 않으면 보내지 않고, 지출/수입·일자·계좌·분류를 확인해 확정 API로만 저장한다', async () => {
+    const onChanged = vi.fn();
+    m.confirmManualIngestion.mockImplementation(async () => { reviewRows = []; return DONE_EV; });
+    render(<ReviewQueue onChanged={onChanged} />);
+    fireEvent.click((await rowButtons())[0]);
+    const dlg = within(await screen.findByRole('dialog'));
+    expect((dlg.getByLabelText('거래 일자') as HTMLInputElement).value).toBe('2026-12-12');
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await dlg.findByText('지출인지 수입인지 선택하세요');
+    expect(m.confirmManualIngestion).not.toHaveBeenCalled();
+    // 유형 선택(수입)
+    fireEvent.mouseDown(dlg.getByLabelText('유형'));
+    fireEvent.click(await screen.findByText('수입', { selector: '.ant-select-item-option-content' }));
+    fireEvent.mouseDown(dlg.getByLabelText('계좌'));
+    fireEvent.click(await screen.findByText('합성A', { selector: '.ant-select-item-option-content' }));
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await waitFor(() => expect(m.confirmManualIngestion).toHaveBeenCalledTimes(1));
+    expect(m.confirmManualIngestion).toHaveBeenCalledWith(21, {
+      kind: 'income', amount: 3200, occurred_on: '2026-12-12', account_id: 1, category_id: null,
+    });
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    // 거래 생성 POST(/transactions)는 더 이상 쓰지 않는다
+    const posts = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(c => (c[1] as RequestInit | undefined)?.method === 'POST');
+    expect(posts).toHaveLength(0);
+  });
+
+  it('승인 일자가 없는 알림은 일자를 비워 두고, 입력 전에는 저장하지 않는다(오늘로 채우지 않음)', async () => {
+    render(<ReviewQueue />);
+    fireEvent.click((await rowButtons())[1]);
+    const dlg = within(await screen.findByRole('dialog'));
+    expect((dlg.getByLabelText('거래 일자') as HTMLInputElement).value).toBe('');
+    expect(dlg.getByText(/승인 일자가 없습니다/)).toBeTruthy();
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await dlg.findByText('거래 일자를 입력하세요');
+    expect(m.confirmManualIngestion).not.toHaveBeenCalled();
+  });
+
+  it('저장 실패는 입력 창과 값을 유지하고 오류를 보여 주며 상위 갱신을 하지 않는다. 이미 처리된 항목(409)은 목록을 다시 읽는다', async () => {
+    const onChanged = vi.fn();
+    m.confirmManualIngestion.mockRejectedValueOnce(new Error(JSON.stringify({ detail: '계좌 사용 불가' })));
+    render(<ReviewQueue onChanged={onChanged} />);
+    fireEvent.click((await rowButtons())[0]);
+    const dlg = within(await screen.findByRole('dialog'));
+    fireEvent.mouseDown(dlg.getByLabelText('유형'));
+    fireEvent.click(await screen.findByText('지출', { selector: '.ant-select-item-option-content' }));
+    fireEvent.mouseDown(dlg.getByLabelText('계좌'));
+    fireEvent.click(await screen.findByText('합성A', { selector: '.ant-select-item-option-content' }));
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await dlg.findByText('계좌 사용 불가');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect((dlg.getByLabelText('거래 일자') as HTMLInputElement).value).toBe('2026-12-12');
+    expect(onChanged).not.toHaveBeenCalled();
+    // 재시도 → 서버가 '이미 처리' 로 응답 → 창 닫고 목록 재조회, 상위 갱신 호출 안 함
+    m.confirmManualIngestion.mockRejectedValueOnce(new Error(JSON.stringify({ detail: '이미 처리된 항목입니다. 추가로 기록하지 않았습니다' })));
+    reviewRows = [NODATE, CANCEL];
+    const fetchCalls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(fetchCalls));
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('저장은 성공했는데 목록 재조회가 실패하면 저장 실패가 아니라 재조회 실패로 알리고 상위는 갱신한다', async () => {
+    const onChanged = vi.fn();
+    m.confirmManualIngestion.mockImplementation(async () => { failList = true; return DONE_EV; });
+    render(<ReviewQueue onChanged={onChanged} />);
+    fireEvent.click((await rowButtons())[0]);
+    const dlg = within(await screen.findByRole('dialog'));
+    fireEvent.mouseDown(dlg.getByLabelText('유형'));
+    fireEvent.click(await screen.findByText('지출', { selector: '.ant-select-item-option-content' }));
+    fireEvent.mouseDown(dlg.getByLabelText('계좌'));
+    fireEvent.click(await screen.findByText('합성A', { selector: '.ant-select-item-option-content' }));
+    fireEvent.click(dlg.getByRole('button', { name: /등\s*록/ }));
+    await screen.findByText(/등록은 저장됐지만 검토 목록을 다시 불러오지 못했습니다/);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(m.confirmManualIngestion).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/API 연결 없음/)).toBeNull();
   });
 });

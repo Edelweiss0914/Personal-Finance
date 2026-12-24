@@ -335,8 +335,12 @@ async def test_A1_ambiguous_duplicate_allocation_rejects_with_full_rollback(clie
     assert r.status_code == 409, r.text
     tx = next(t for t in (await client.get("/api/v1/transactions", params={"limit": 500})).json() if t["id"] == plain_id)
     assert tx["category_id"] is None and [e["signed_amount"] for e in tx["ledger_entries"]] == [-3_000]
+    # 메모만 편집은 사용 기록을 건드리지 않으므로(재연결 판정 없음) 중복 배정이어도 저장되고 사용 기록은 그대로
     r = await client.patch(f"/api/v1/transactions/{ok_id}", json={"memo": "x"})
-    assert r.status_code == 409, r.text
+    assert r.status_code == 200, r.text
+    # 분류를 실제로 바꾸는 편집은 모호한 배정을 고르지 않고 거부
+    r = await client.patch(f"/api/v1/transactions/{ok_id}", json={"category_id": cat_id})
+    assert r.status_code == 200, r.text            # 같은 분류 재전송 = 변경 없음
     movs = await _usage_movements(client, p["id"])
     assert len(movs) == 1 and movs[0]["transaction_id"] == ok_id
 
@@ -1006,3 +1010,57 @@ async def test_M14_5_income_cancel_and_refund_not_double_counted(client, db_sess
     assert (await _refund(client, exp, occurred_on="2026-12-12", amount=10_000, expected_remaining=30_000)).status_code == 201
     assert (await _nets(db_session, "2026-11-01", "2026-12-31"))[:2] == (0, 20_000)
     assert (await _dash_period(client))["total_income"] == 0
+
+
+# ── 2단계: 분류 이력 조회(include_inactive opt-in) ──────────────
+
+async def test_categories_include_inactive_is_opt_in_and_keeps_history_ids(client):
+    base = "/api/v1"
+    acc = (await client.post(f"{base}/accounts", json={
+        "name": "분류이력계좌", "kind": "checking", "opening_balance": 100_000, "opening_date": "2026-12-01"})).json()["id"]
+    cat = (await client.post(f"{base}/categories", json={"name": "옛취미", "kind": "expense", "is_essential": True})).json()
+    tx = (await client.post(f"{base}/transactions", json={
+        "kind": "expense", "amount": 5_000, "occurred_on": "2026-12-05", "account_id": acc, "category_id": cat["id"]})).json()
+    assert (await client.patch(f"{base}/categories/{cat['id']}", json={"active": False})).status_code == 200
+    # 기본 조회는 활성 목록 그대로 — 새 선택에 비활성 분류가 나오지 않는다
+    assert cat["id"] not in [c["id"] for c in (await client.get(f"{base}/categories")).json()]
+    # 이력용 opt-in: ID·이름·필수 속성이 보존된 채 비활성으로 나온다
+    hist = {c["id"]: c for c in (await client.get(f"{base}/categories?include_inactive=true")).json()}
+    assert hist[cat["id"]]["name"] == "옛취미" and hist[cat["id"]]["active"] is False
+    assert hist[cat["id"]]["is_essential"] is True
+    # kind 필터와 함께 쓸 수 있다
+    only_income = (await client.get(f"{base}/categories?kind=income&include_inactive=true")).json()
+    assert cat["id"] not in [c["id"] for c in only_income]
+    # 비활성화가 과거 거래를 미분류로 바꾸지 않는다
+    again = [t for t in (await client.get(f"{base}/transactions")).json() if t["id"] == tx["id"]][0]
+    assert again["category_id"] == cat["id"]
+
+
+# ── 검수 수정: 분류 비우기(명시 null) / 변경 안 함(생략) / 기대한 미분류(expected null) ────────────
+
+async def test_category_clear_omit_and_expected_null_are_distinguished(client: AsyncClient, db_session):
+    cat_id = await _seed_category(db_session)
+    other_id = await _seed_category(db_session, "교통")
+    acc = await _create_account(client, "분류시험", "checking", 100_000)
+    period = await _make_budget(client, cat_id)
+    r = await client.post("/api/v1/transactions", json={
+        "kind": "expense", "amount": 8_000, "occurred_on": "2026-12-15", "account_id": acc, "category_id": cat_id})
+    assert r.status_code == 201, r.text
+    tx_id = r.json()["id"]
+    usage = await _usage_movements(client, period["id"])
+    assert len(usage) == 1
+    # 메모만(분류 생략): 사용 기록 id·금액 유지
+    assert (await client.patch(f"/api/v1/transactions/{tx_id}", json={"memo": "m"})).status_code == 200
+    assert await _usage_movements(client, period["id"]) == usage
+    # 명시 null: 분류를 비우고 사용 기록 제거(원장 불변)
+    bal = await _balance(client, acc)
+    cleared = await client.patch(f"/api/v1/transactions/{tx_id}", json={"category_id": None, "expected_category_id": cat_id})
+    assert cleared.status_code == 200 and cleared.json()["category_id"] is None
+    assert await _usage_movements(client, period["id"]) == []
+    assert await _balance(client, acc) == bal
+    # 오래된 화면이 '원래 미분류'(expected null)로 저장하려는데 다른 곳에서 이미 분류가 붙음 → 409
+    assert (await client.patch(f"/api/v1/transactions/{tx_id}", json={"category_id": other_id})).status_code == 200
+    stale = await client.patch(f"/api/v1/transactions/{tx_id}", json={"category_id": cat_id, "expected_category_id": None})
+    assert stale.status_code == 409
+    got = [t for t in (await client.get("/api/v1/transactions")).json() if t["id"] == tx_id][0]
+    assert got["category_id"] == other_id

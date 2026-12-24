@@ -333,14 +333,26 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
   state.purposeFunds.filter(f => f.amount === null).forEach(f => {
     checkItems.push({ key: `unk-pf-${f.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `미확인 목적자금: ${f.purpose}`, color: '#d97706' });
   });
-  const budgetCategories = new Set(state.budgets.map(b => b.category));
-  state.transactions.filter(t => isSpending(t) && periodAmount(t) > 0 && t.categoryId != null && !budgetCategories.has(t.category) && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
-    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: `예산 미연결 소비: ${t.category} ${fmt(periodAmount(t))} (${fmtDate(t.date)})`, color: '#d97706' });
+  // 판정은 분류 이름이 아니라 현재 기간의 분류 ID와 실제 사용(usage) 연결로 한다.
+  // 사용 근거를 받지 못한 배정은 "연결됨"도 "없음"도 아니므로 한 번만 확인 불가로 알린다.
+  const budgetByCategoryId = new Map(state.budgets.filter(b => b.categoryId != null).map(b => [b.categoryId as number, b]));
+  let usageEvidenceMissing = false;
+  state.transactions.filter(t => isSpending(t) && periodAmount(t) > 0 && t.categoryId != null && currentPeriod && t.date >= new Date(currentPeriod.start_date) && t.date <= new Date(currentPeriod.end_date)).forEach(t => {
+    const b = budgetByCategoryId.get(t.categoryId as number);
+    if (b && b.usageTransactionIds === undefined) { usageEvidenceMissing = true; return; }
+    if (b && b.usageTransactionIds!.includes(String(t.id))) return;
+    const text = b
+      ? `예산에 연결되지 않은 소비: ${t.category} ${fmt(periodAmount(t))} (${fmtDate(t.date)}) — 예산 배정은 있으나 사용 기록이 없습니다. 예산 기간 상세의 '미연결 거래 확인'에서 연결하세요`
+      : `예산 미연결 소비: ${t.category} ${fmt(periodAmount(t))} (${fmtDate(t.date)})`;
+    checkItems.push({ key: `warn-tx-${t.id}`, icon: <AlertTriangle size={14} strokeWidth={1.5} />, text, color: '#d97706' });
   });
+  if (usageEvidenceMissing) {
+    checkItems.push({ key: 'usage-evidence-missing', icon: <AlertTriangle size={14} strokeWidth={1.5} />, text: '예산 사용 기록을 읽지 못한 분류가 있어 연결 여부를 확인할 수 없습니다 (연결 없음으로 보지 않음)', color: '#d97706' });
+  }
   // 이 기간에 받은 환불 중 같은 분류의 예산 배정이 없는 것: 원장·소비에는 반영됐지만 예산에는 반영되지 않았다.
   const unbudgetedRefunds = currentPeriod
     ? state.transactions.filter(t => t.type === 'expense' && t.isRefundRow && !t.unconfirmedCancel && periodAmount(t) < 0
-        && (t.categoryId == null || !budgetCategories.has(t.category))
+        && (t.categoryId == null || !budgetByCategoryId.has(t.categoryId))
         && t.date >= PERIOD_START && t.date <= PERIOD_END)
     : [];
   if (unbudgetedRefunds.length > 0) {
