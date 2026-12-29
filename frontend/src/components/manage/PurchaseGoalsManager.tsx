@@ -256,7 +256,7 @@ export function PurchaseGoalsManager({ onChanged }: { onChanged?: () => void }) 
             name: values.name as string,
             price: values.price as number,
             priority: values.priority as number,
-            target_date: (values.target_date as string) || undefined,
+            target_date: (values.target_date as string) || null,
             note: (values.note as string) || undefined,
             status: values.status as string,
           });

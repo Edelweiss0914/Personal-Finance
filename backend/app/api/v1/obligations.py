@@ -29,7 +29,10 @@ async def update_obligation(obl_id: int, body: ObligationUpdate, db: AsyncSessio
     obl = await db.get(Obligation, obl_id)
     if not obl:
         raise HTTPException(404, "obligation not found")
-    for field, val in body.model_dump(exclude_none=True).items():
+    update = body.model_dump(exclude_none=True)
+    if "due_date" in body.model_fields_set:
+        update["due_date"] = body.due_date
+    for field, val in update.items():
         setattr(obl, field, val)
     await db.commit()
     await db.refresh(obl)

@@ -334,6 +334,7 @@ export function SubscriptionsManager({ onChanged }: { onChanged?: () => void }) 
   const [editTarget, setEditTarget] = useState<ApiSubscription | null>(null);
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
+  const [saveError, setSaveError] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -342,7 +343,7 @@ export function SubscriptionsManager({ onChanged }: { onChanged?: () => void }) 
 
   useEffect(() => { load(); }, []);
 
-  function openCreate() { setEditTarget(null); form.resetFields(); setModalOpen(true); }
+  function openCreate() { setEditTarget(null); form.resetFields(); setSaveError(false); setModalOpen(true); }
   function openEdit(s: ApiSubscription) {
     setEditTarget(s);
     form.setFieldsValue({
@@ -353,27 +354,34 @@ export function SubscriptionsManager({ onChanged }: { onChanged?: () => void }) 
       payment_day: s.payment_day,
       note: s.note ?? '',
     });
+    setSaveError(false);
     setModalOpen(true);
   }
 
   async function handleSubmit(values: Record<string, unknown>) {
+    setSaveError(false);
     setSubmitting(true);
     try {
-      if (editTarget) {
-        await updateSubscription(editTarget.id, {
-          expected_amount: values.expected_amount as number,
-          next_due: (values.next_due as string) || undefined,
-          note: (values.note as string) || undefined,
-        });
-      } else {
-        await createSubscription({
-          name: values.name as string,
-          expected_amount: values.expected_amount as number,
-          recurrence: (values.recurrence as string) || 'monthly',
-          next_due: (values.next_due as string) || undefined,
-          payment_day: (values.payment_day as number) || undefined,
-          note: (values.note as string) || undefined,
-        });
+      try {
+        if (editTarget) {
+          await updateSubscription(editTarget.id, {
+            expected_amount: values.expected_amount as number,
+            next_due: (values.next_due as string) || null,
+            note: (values.note as string) || undefined,
+          });
+        } else {
+          await createSubscription({
+            name: values.name as string,
+            expected_amount: values.expected_amount as number,
+            recurrence: (values.recurrence as string) || 'monthly',
+            next_due: (values.next_due as string) || undefined,
+            payment_day: (values.payment_day as number) || undefined,
+            note: (values.note as string) || undefined,
+          });
+        }
+      } catch {
+        setSaveError(true);
+        return;
       }
       setModalOpen(false);
       form.resetFields();
@@ -421,6 +429,7 @@ export function SubscriptionsManager({ onChanged }: { onChanged?: () => void }) 
         cancelText="취소"
         confirmLoading={submitting}
       >
+        {saveError && <Alert type="error" message="저장에 실패했습니다. 다시 시도해 주세요." style={{ marginBottom: 12 }} />}
         <Form form={form} layout="vertical" onFinish={handleSubmit}>
           {!editTarget && (
             <Form.Item name="name" label="서비스명" rules={[{ required: true }]}>

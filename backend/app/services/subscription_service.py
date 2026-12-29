@@ -43,7 +43,10 @@ async def get_subscription(db: AsyncSession, sub_id: int) -> Subscription | None
 
 async def update_subscription(db: AsyncSession, sub: Subscription, data: SubscriptionUpdate) -> Subscription:
     await assert_not_plan_linked(db, data.linked_transaction_id)
-    for field, value in data.model_dump(exclude_none=True).items():
+    update = data.model_dump(exclude_none=True)
+    if "next_due" in data.model_fields_set:
+        update["next_due"] = data.next_due
+    for field, value in update.items():
         setattr(sub, field, value)
     await db.commit()
     await db.refresh(sub)

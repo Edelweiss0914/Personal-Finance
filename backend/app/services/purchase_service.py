@@ -39,7 +39,10 @@ async def get_goal(db: AsyncSession, goal_id: int) -> PurchaseGoal | None:
 
 
 async def update_goal(db: AsyncSession, goal: PurchaseGoal, data: PurchaseGoalUpdate) -> PurchaseGoal:
-    for field, value in data.model_dump(exclude_none=True).items():
+    update = data.model_dump(exclude_none=True)
+    if 'target_date' in data.model_fields_set:
+        update['target_date'] = data.target_date
+    for field, value in update.items():
         setattr(goal, field, value)
     await db.commit()
     await db.refresh(goal)

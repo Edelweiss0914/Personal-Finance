@@ -139,7 +139,7 @@ export const getObligations = (settled = false) =>
   api.get<ApiObligation[]>(`/obligations?settled=${settled}`);
 export const createObligation = (body: ObligationCreate) =>
   api.post<ApiObligation>('/obligations', body);
-export const updateObligation = (id: number, body: Partial<{ description: string; remaining_amount: number; due_date: string; settled: boolean }>) =>
+export const updateObligation = (id: number, body: Partial<{ description: string; remaining_amount: number; due_date: string | null; settled: boolean }>) =>
   api.patch<ApiObligation>(`/obligations/${id}`, body);
 export const deleteObligation = (id: number) => api.delete(`/obligations/${id}`);
 
@@ -172,7 +172,7 @@ export const payCardStatement = (id: number, body: StatementPaymentBody) =>
 // Subscriptions
 export const getSubscriptions = () => api.get<ApiSubscription[]>('/subscriptions');
 export const createSubscription = (body: SubscriptionCreate) => api.post<ApiSubscription>('/subscriptions', body);
-export const updateSubscription = (id: number, body: Partial<{ expected_amount: number; next_due: string; active: boolean; note: string }>) =>
+export const updateSubscription = (id: number, body: Partial<{ expected_amount: number; next_due: string | null; active: boolean; note: string }>) =>
   api.patch<ApiSubscription>(`/subscriptions/${id}`, body);
 
 // Payment plans (M4, 표시 전용: 거래·원장·예산은 바꾸지 않는다)
@@ -190,7 +190,7 @@ export const unlinkPaymentPlan = (id: number) => api.delete(`/subscriptions/paym
 // Purchase Goals
 export const getPurchaseGoals = () => api.get<ApiPurchaseGoal[]>('/purchase-goals');
 export const createPurchaseGoal = (body: PurchaseGoalCreate) => api.post<ApiPurchaseGoal>('/purchase-goals', body);
-export const updatePurchaseGoal = (id: number, body: Partial<{ name: string; price: number; priority: number; target_date: string; note: string; status: string }>) =>
+export const updatePurchaseGoal = (id: number, body: Partial<{ name: string; price: number; priority: number; target_date: string | null; note: string; status: string }>) =>
   api.patch<ApiPurchaseGoal>(`/purchase-goals/${id}`, body);
 
 // Dashboard

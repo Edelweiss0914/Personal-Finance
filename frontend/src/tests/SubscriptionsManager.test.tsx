@@ -299,3 +299,64 @@ describe('납부 예정 변경 후 대시보드 갱신 알림 (M5)', () => {
     expect(m.unlinkPaymentPlan).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('구독 날짜 비우기 PATCH 계약', () => {
+  const subscription = {
+    id: 71, name: '합성 정기구독', expected_amount: 12000, recurrence: 'monthly',
+    next_due: '2027-03-05', payment_day: 5, account_id: null, note: '유지할 메모',
+    active: true, linked_transaction_id: null, created_at: '',
+  };
+
+  async function openSubscriptionEdit() {
+    render(<SubscriptionsManager />);
+    const subscriptionRow = (await screen.findByText(subscription.name)).closest('tr') as HTMLElement;
+    fireEvent.click(within(subscriptionRow).getByRole('button', { name: '편집' }));
+    return screen.findByRole('dialog', { name: '구독 편집' });
+  }
+
+  it('빈 결제일을 null로 보내고 재조회한 목록에서도 날짜가 비워진다', async () => {
+    const cleared = { ...subscription, next_due: null };
+    m.getSubscriptions.mockResolvedValueOnce([subscription]).mockResolvedValue([cleared]);
+    m.updateSubscription.mockResolvedValue(cleared);
+    const dlg = await openSubscriptionEdit();
+    fireEvent.change(within(dlg).getByLabelText('다음 결제일 (YYYY-MM-DD)'), { target: { value: '' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(m.updateSubscription).toHaveBeenCalledWith(71, {
+      expected_amount: 12000, next_due: null, note: '유지할 메모',
+    }));
+    // jsdom does not finish Ant Design exit animations; a leaving dialog is closed.
+    await waitFor(() => {
+      const current = screen.queryByRole('dialog', { name: '구독 편집' });
+      expect(current === null || current.className.includes('ant-zoom-leave')).toBe(true);
+    });
+    expect(within(row(subscription.name)).queryByText('2027-03-05')).toBeNull();
+    expect(within(row(subscription.name)).getByText('-')).toBeTruthy();
+    expect(m.getSubscriptions).toHaveBeenCalledTimes(2);
+    expect(m.createSubscription).not.toHaveBeenCalled();
+  });
+
+  it('설정한 결제일은 문자열로 보내고 비우기와 구분한다', async () => {
+    m.getSubscriptions.mockResolvedValue([subscription]);
+    m.updateSubscription.mockResolvedValue({ ...subscription, next_due: '2027-04-05' });
+    const dlg = await openSubscriptionEdit();
+    fireEvent.change(within(dlg).getByLabelText('다음 결제일 (YYYY-MM-DD)'), { target: { value: '2027-04-05' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(m.updateSubscription).toHaveBeenCalledWith(71, expect.objectContaining({ next_due: '2027-04-05' })));
+  });
+
+  it('날짜 삭제 요청이 실패하면 빈 입력을 유지하고 재조회나 새 구독 생성을 하지 않는다', async () => {
+    m.getSubscriptions.mockResolvedValue([subscription]);
+    m.updateSubscription.mockRejectedValue(new ApiError(500, 'SECRET backend detail'));
+    const dlg = await openSubscriptionEdit();
+    const input = within(dlg).getByLabelText('다음 결제일 (YYYY-MM-DD)') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    await within(dlg).findByRole('alert');
+    expect(input.value).toBe('');
+    expect(screen.getByRole('dialog', { name: '구독 편집' })).toBeTruthy();
+    expect(m.updateSubscription).toHaveBeenCalledWith(71, expect.objectContaining({ next_due: null }));
+    expect(m.getSubscriptions).toHaveBeenCalledTimes(1);
+    expect(m.createSubscription).not.toHaveBeenCalled();
+    expect(screen.queryByText(/SECRET/)).toBeNull();
+  });
+});

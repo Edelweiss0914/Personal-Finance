@@ -1330,3 +1330,57 @@ describe('양수 정정 재원의 출처 경로 검증', () => {
     expect(holdCodes(input({ periods: [period({ rollover_source_id: null }, zero)] }))).toEqual([]);
   });
 });
+
+describe('구매 목표 날짜 비우기 PATCH 계약', () => {
+  async function openGoalDateEdit() {
+    render(<PurchaseGoalsManager />);
+    const goalRow = (await screen.findByText(GOALS[0].name)).closest('tr') as HTMLElement;
+    fireEvent.click(within(goalRow).getByRole('button', { name: '편집' }));
+    return screen.findByRole('dialog');
+  }
+
+  it('빈 목표일을 null로 보내고 재조회한 목록에서도 날짜가 비워진다', async () => {
+    const cleared = { ...GOALS[0], target_date: null };
+    m.getPurchaseGoals.mockResolvedValueOnce(GOALS).mockResolvedValue([cleared, ...GOALS.slice(1)]);
+    m.updatePurchaseGoal.mockResolvedValue(cleared);
+    const dlg = await openGoalDateEdit();
+    fireEvent.change(within(dlg).getByLabelText('목표 구매일 (YYYY-MM-DD)'), { target: { value: '' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(m.updatePurchaseGoal).toHaveBeenCalledWith(1, expect.objectContaining({
+      target_date: null, name: GOALS[0].name, price: GOALS[0].price, status: GOALS[0].status,
+    })));
+    // Match the existing jsdom/Ant Design modal-closure assertion.
+    await waitFor(() => {
+      const current = screen.queryByRole('dialog');
+      expect(current === null || current.className.includes('ant-zoom-leave')).toBe(true);
+    });
+    const goalRow = screen.getByText(GOALS[0].name).closest('tr') as HTMLElement;
+    expect(within(goalRow).queryByText('2027-02-05')).toBeNull();
+    expect(within(goalRow).getByText('-')).toBeTruthy();
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(2);
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+  });
+
+  it('설정한 목표일은 문자열로 보내고 비우기와 구분한다', async () => {
+    m.updatePurchaseGoal.mockResolvedValue({ ...GOALS[0], target_date: '2027-04-05' });
+    const dlg = await openGoalDateEdit();
+    fireEvent.change(within(dlg).getByLabelText('목표 구매일 (YYYY-MM-DD)'), { target: { value: '2027-04-05' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(m.updatePurchaseGoal).toHaveBeenCalledWith(1, expect.objectContaining({ target_date: '2027-04-05' })));
+  });
+
+  it('날짜 삭제 요청이 실패하면 빈 입력과 모달을 유지하고 재조회하지 않는다', async () => {
+    m.updatePurchaseGoal.mockRejectedValue(new Error('SECRET backend detail'));
+    const dlg = await openGoalDateEdit();
+    const input = within(dlg).getByLabelText('목표 구매일 (YYYY-MM-DD)') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.click(within(dlg).getByRole('button', { name: '저장' }));
+    expect(await within(dlg).findByText(/저장하지 못했습니다/)).toBeTruthy();
+    expect(input.value).toBe('');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(m.updatePurchaseGoal).toHaveBeenCalledWith(1, expect.objectContaining({ target_date: null }));
+    expect(m.getPurchaseGoals).toHaveBeenCalledTimes(1);
+    expect(m.createPurchaseGoal).not.toHaveBeenCalled();
+    expect(screen.queryByText(/SECRET/)).toBeNull();
+  });
+});
