@@ -1,0 +1,277 @@
+name: Finance CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Setup Python for report validation
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.22.2'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Test
+        working-directory: frontend
+        run: npm test -- --maxWorkers=2 --reporter=default --reporter=junit --outputFile=../test-results/frontend.xml
+
+      - name: Check frontend JUnit results
+        run: python scripts/ci/check_junit.py test-results/frontend.xml
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-results-frontend
+          path: test-results/frontend.xml
+          if-no-files-found: ignore
+
+  backend:
+    name: Backend PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['16', '17']
+    env:
+      BACKUP_TEST_DATABASE_URL: 'postgresql+asyncpg://postgres@/finance_backup_test?host=/var/lib/pgsql/hermes-finance-test/socket&port=55439'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Start PostgreSQL
+        run: bash scripts/ci/setup-postgres.sh ${{ matrix.pg }}
+
+      - name: Compile application and migrations
+        working-directory: backend
+        run: python -m compileall -q app migrations
+
+      - name: Run tests
+        working-directory: backend
+        run: python -m pytest -q --junitxml=../test-results/backend-${{ matrix.pg }}.xml
+
+      - name: Check JUnit results
+        run: python scripts/ci/check_junit.py test-results/backend-${{ matrix.pg }}.xml --require-pg
+
+      - name: Create migration test database
+        run: |
+          docker exec finance-ci-postgres psql -v ON_ERROR_STOP=1 -h /var/lib/pgsql/hermes-finance-test/socket -p 55439 -U postgres -d postgres -c 'CREATE DATABASE finance_migration_test;'
+
+      - name: Run Alembic migrations
+        working-directory: backend
+        env:
+          DATABASE_URL: 'postgresql+asyncpg://postgres@/finance_migration_test?host=/var/lib/pgsql/hermes-finance-test/socket&port=55439'
+        run: |
+          python -m alembic upgrade head
+          python -m alembic current
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-results-backend-${{ matrix.pg }}
+          path: test-results/backend-${{ matrix.pg }}.xml
+          if-no-files-found: ignore
+
+      - name: Cleanup CI container
+        if: always()
+        run: |
+          owner=$(docker container inspect --format '{{ index .Config.Labels "io.personal-finance.ci-run" }}' finance-ci-postgres 2>/dev/null || true)
+          if [[ "$owner" == "$GITHUB_RUN_ID" ]]; then
+            docker container rm -f finance-ci-postgres
+          fi
+
+  gate-tests:
+    name: Release gate tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+
+      - name: Run gate tests
+        run: python -m unittest discover -s tests/ci -v
+
+  publish:
+    name: Publish images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [frontend, backend, gate-tests]
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.repository == 'Edelweiss0914/Personal-Finance'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+
+      - name: Verify Docker Buildx
+        run: docker buildx version
+
+      - name: Login to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push API image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --label org.opencontainers.image.source=https://github.com/Edelweiss0914/Personal-Finance \
+            --label org.opencontainers.image.revision=$GITHUB_SHA \
+            --tag ghcr.io/edelweiss0914/personal-finance-api:sha-$GITHUB_SHA \
+            --metadata-file api-build.json \
+            --push \
+            backend
+
+      - name: Build and push web image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --label org.opencontainers.image.source=https://github.com/Edelweiss0914/Personal-Finance \
+            --label org.opencontainers.image.revision=$GITHUB_SHA \
+            --tag ghcr.io/edelweiss0914/personal-finance-web:sha-$GITHUB_SHA \
+            --metadata-file web-build.json \
+            --push \
+            frontend
+
+      - name: Extract image digests
+        id: digests
+        run: |
+          python - <<'EOF'
+          import json, re, os
+
+          def extract_digest(path):
+              with open(path) as f:
+                  data = json.load(f)
+              digest = data.get("containerimage.digest", "")
+              if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+                  raise ValueError(f"Invalid digest in {path}: {digest!r}")
+              return digest
+
+          api_digest = extract_digest("api-build.json")
+          web_digest = extract_digest("web-build.json")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"api_digest={api_digest}\n")
+              f.write(f"web_digest={web_digest}\n")
+          EOF
+
+      - name: Determine Alembic schema head
+        id: schema
+        working-directory: backend
+        run: |
+          python - <<'EOF'
+          import os
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          cfg = Config("alembic.ini")
+          script = ScriptDirectory.from_config(cfg)
+          heads = script.get_heads()
+          if len(heads) != 1:
+              raise RuntimeError(f"Expected exactly one Alembic head, got: {heads}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"head={heads[0]}\n")
+          EOF
+
+      - name: Run release gate
+        run: |
+          python scripts/release_gate.py candidate \
+            --sha "$GITHUB_SHA" \
+            --api-digest "${{ steps.digests.outputs.api_digest }}" \
+            --web-digest "${{ steps.digests.outputs.web_digest }}" \
+            --schema "${{ steps.schema.outputs.head }}" \
+            --out release-candidate.json
+
+      - name: Upload release candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-candidate-${{ github.run_attempt }}
+          path: release-candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Docker logout
+        if: always()
+        run: docker logout ghcr.io
+
+      - name: Deployment summary
+        run: |
+          echo "## Release Candidate Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Images have been pushed and a release candidate artifact has been created." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**No automatic deployment has occurred.**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "To deploy, an authorized reviewer must:" >> $GITHUB_STEP_SUMMARY
+          echo "1. Download the \`release-candidate-${{ github.run_attempt }}\` artifact" >> $GITHUB_STEP_SUMMARY
+          echo "2. Inspect \`release-candidate.json\` and verify SHA \`$GITHUB_SHA\` matches the reviewed commit" >> $GITHUB_STEP_SUMMARY
+          echo "3. Explicitly approve the original CI artifact using that reviewed SHA, then run preflight separately" >> $GITHUB_STEP_SUMMARY

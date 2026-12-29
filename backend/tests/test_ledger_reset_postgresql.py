@@ -38,7 +38,7 @@ def rs():
 
 @pytest_asyncio.fixture(autouse=True)
 async def _guard_isolated_pg():
-    """어떤 fixture 쓰기보다 먼저: 지정한 소켓·포트·DB·PG16 인지 정확히 확인한다(inet_server_addr 은 NULL)."""
+    """어떤 fixture 쓰기보다 먼저: 지정한 소켓·포트·DB·PG16/17 인지 정확히 확인한다(inet_server_addr 은 NULL)."""
     _require_isolated_url()
     from sqlalchemy.ext.asyncio import create_async_engine
     eng = create_async_engine(PG_URL)
@@ -49,7 +49,7 @@ async def _guard_isolated_pg():
                 "current_setting('server_version_num')::int, current_setting('unix_socket_directories')"))).one()
     finally:
         await eng.dispose()
-    assert r[0] == "finance_backup_test" and r[1] is True and r[2] == "55439" and r[3] // 10000 == 16, tuple(r)
+    assert r[0] == "finance_backup_test" and r[1] is True and r[2] == "55439" and r[3] // 10000 in (16, 17), tuple(r)
     assert "/var/lib/pgsql/hermes-finance-test/socket" in r[4]
 
 

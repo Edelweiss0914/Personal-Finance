@@ -19,3 +19,17 @@ db_data/
 .omc/
 frontend/.omc/
 .claude/sessions/
+
+/.ci-work/
+
+/.ci-cache/
+
+/.ci-artifacts/
+
+/.ci-venv/
+
+/deployment-setup/
+
+/.claude/
+
+/finance-backup-*.zip
