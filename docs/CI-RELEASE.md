@@ -1,5 +1,9 @@
 # CI images and reviewed release approval
 
+[Project contract](../AGENTS.md) · [Development workflow](DEVELOPMENT-WORKFLOW.md) · [Operations runbook](OPERATIONS.md)
+
+This document defines the CI/artifact approval contract. Use the operations runbook for actual deployment and recovery.
+
 `Finance CI` runs on branch pushes, pull requests and manual dispatch. Frontend lint/tests/build, PostgreSQL 16 and 17 integration tests, empty-database migrations, and release-gate tests must succeed before `main` can publish images.
 
 The PostgreSQL matrix is isolated: no TCP network, a fixed test-only Unix socket and dedicated synthetic database. Existing database/socket/port guard checks remain enabled. JUnit validation rejects empty reports, skipped or failed tests, and missing PostgreSQL modules.
@@ -17,10 +21,10 @@ This artifact is a candidate, not an approval. CI does not possess a home-server
 
 ## Review and approve
 
-Review the exact commit and its completed CI run, then supply that full SHA explicitly:
+From the repository root, review the exact commit and its completed CI run, then replace the quoted placeholders and supply that full SHA explicitly:
 
 ```powershell
-& .\scripts\Approve-Release.ps1 -RunId 123456789 -ExpectedSha <reviewed-40-char-sha> -ReleaseId release-example -SshHost <configured-deploy-alias>
+& .\scripts\Approve-Release.ps1 -RunId 123456789 -ExpectedSha '<reviewed-40-char-sha>' -ReleaseId release-example -SshHost '<configured-deploy-alias>'
 ```
 
 The script can use the existing `.ci-venv` interpreter, an installed `python`, or `-Python <executable>`. `gh auth login` and the configured SSH alias are prerequisites. `-FetchOnly` verifies and stores the candidate without contacting the server. It writes files under the repository's ignored `.ci-artifacts` directory.
