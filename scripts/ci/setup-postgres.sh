@@ -43,12 +43,13 @@ docker run -d \
   --network none \
   -e POSTGRES_HOST_AUTH_METHOD=trust \
   -e POSTGRES_DB="$PG_DB" \
+  -e PGPORT="$PG_PORT" \
   -v "${SOCKET_DIR}:${SOCKET_DIR}" \
   "postgres:${PG_VERSION}-alpine" \
   postgres \
   -p "$PG_PORT" \
   -c "listen_addresses=" \
-  -c "unix_socket_directories=${SOCKET_DIR}"
+  -c "unix_socket_directories=${SOCKET_DIR},/var/run/postgresql"
 
 echo "Waiting for PostgreSQL to become ready (up to 60 seconds)..."
 DEADLINE=$(( $(date +%s) + 60 ))
