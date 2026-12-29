@@ -13,7 +13,7 @@ class LedgerEntryRead(BaseModel):
 
 class TransactionCreate(BaseModel):
     kind: TransactionKind
-    amount: int  # positive
+    amount: StrictInt = Field(gt=0)
     occurred_on: date
     category_id: int | None = None
     merchant: str | None = None
@@ -84,7 +84,7 @@ class TransactionRead(BaseModel):
 
 
 class TransferCreate(BaseModel):
-    amount: int
+    amount: StrictInt = Field(gt=0)
     occurred_on: date
     from_account_id: int
     to_account_id: int
