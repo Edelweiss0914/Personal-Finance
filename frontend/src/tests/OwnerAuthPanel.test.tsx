@@ -51,7 +51,7 @@ beforeAll(() => {
     value: (q: string) => ({ matches: false, media: q, onchange: null, addListener: () => {}, removeListener: () => {}, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false }),
   });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); setBackupCsrfToken(null); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); setBackupCsrfToken(null); });
 
 const requestBtn = () => screen.getByRole('button', { name: /인증번호.*받기/ });
 const verifyBtn = () => screen.getByRole('button', { name: /인증 확인/ });
@@ -233,6 +233,9 @@ describe('OwnerAuthPanel 번호 요청·확인', () => {
     ['429 제한', () => errRes(429, 'owner_rate_limited', { 'Retry-After': '90' }), '요청이 너무 많습니다', /(89|90)초/],
     ['502 메일 불가(결과 불명)', () => errRes(502, 'owner_mail_unavailable', { 'Retry-After': '60' }), '메일 발송에 실패했거나 결과를 확인하지 못했습니다', /(59|60)초/],
   ])('요청 오류 %s: 안내 + 서버 Retry-After 그대로 대기 + 자동 재발송 없음', async (_n, res, text, wait) => {
+    // This tests Retry-After mapping, not elapsed wall time; keep the response instant deterministic.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-29T00:00:00Z'));
     const { routes, posts } = setup();
     routes.status.mockImplementation(() => json(mkState()));
     routes.request.mockImplementation(res as () => Response);

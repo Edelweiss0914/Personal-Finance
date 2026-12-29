@@ -419,8 +419,6 @@ describe('M4 변경 후 대시보드 갱신(합성 통합)', () => {
 // ── D026 재현: '이번 기간' 카드가 기간이 바뀔 때 같은 기간을 가리키는가 (모두 가상 합성 예시) ──
 // 1기간 2027-01-10~02-09: 수입 100,000·지출 6,000 / 2기간 02-10~03-09: 수입 200,000·지출 12,000·연결 환불 3,000.
 // 정상 기대(2기간): 수입 200,000원, 순소비 9,000원, 상세 '실제 지출 12,000원 · 받은 환불 3,000원'.
-// it.fails는 재현 확인된 '같은 거래 배열 + 기간만 변경' 조건의 그 값 단언에만 쓴다. 값은 queryBy로만 읽어
-// (요소가 없어서 던지는 오류가 기대실패에 가려지지 않게) 거짓 단언만 기대 실패로 남는다. 요소 존재는 통과 테스트가 따로 확인한다.
 describe('D026 기간 표시 재현(이번 기간 카드)', () => {
   const PERIOD_1 = { ...PERIOD, id: 1, start_date: '2027-01-10', end_date: '2027-02-09' };
   const PERIOD_2 = { ...PERIOD, id: 2, start_date: '2027-02-10', end_date: '2027-03-09' };
@@ -438,6 +436,24 @@ describe('D026 기간 표시 재현(이번 기간 카드)', () => {
   const rowText = (label: string) => (card() ? within(card()!).queryByText(label)?.closest('tr')?.textContent ?? null : null);
   const incomeRow = () => rowText('수입');
   const netRow = () => rowText('순소비 (환불 반영)');
+
+  it('changing only the start boundary recomputes income and net spending', () => {
+    const state = view();
+    const v = renderDash(state, PERIOD_2);
+    v.rerender(<Dashboard state={state} currentPeriod={{ ...PERIOD_2, start_date: PERIOD_1.start_date } as never} onReload={vi.fn()} />);
+    expect(incomeRow()).toContain('300,000');
+    expect(netRow()).toContain('15,000');
+  });
+
+  it('changing only the end boundary excludes later expenses and refunds', () => {
+    const state = view();
+    const v = renderDash(state, PERIOD_2);
+    v.rerender(<Dashboard state={state} currentPeriod={{ ...PERIOD_2, end_date: '2027-02-19' } as never} onReload={vi.fn()} />);
+    expect(incomeRow()).toContain('200,000');
+    expect(netRow()).toContain('0');
+    expect(netRow()).not.toContain('9,000');
+    expect(netRow()).not.toContain('12,000');
+  });
 
   function switchSameArray() {
     const s = view();
@@ -507,12 +523,12 @@ describe('D026 기간 표시 재현(이번 기간 카드)', () => {
   });
 
   // 같은 거래 배열을 둔 채 기간만 바뀐 조건. 일반 화면 흐름은 항상 새 배열을 만들므로(위 테스트) 일반 사용자 동작 재현으로 보고하지 않는다.
-  it.fails('기간만 교체(같은 거래 배열): 수입이 2기간 값 200,000원이어야 한다', () => {
+  it('기간만 교체(같은 거래 배열): 수입이 2기간 값 200,000원이어야 한다', () => {
     switchSameArray();
     expect(incomeRow() ?? '').toContain('200,000원');
   });
 
-  it.fails('기간만 교체(같은 거래 배열): 순소비가 2기간 값 9,000원이어야 한다', () => {
+  it('기간만 교체(같은 거래 배열): 순소비가 2기간 값 9,000원이어야 한다', () => {
     switchSameArray();
     expect(netRow() ?? '').toContain('9,000원');
   });

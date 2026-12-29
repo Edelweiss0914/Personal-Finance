@@ -87,8 +87,10 @@ function statusTag(status: string): ReactNode {
 }
 
 export function Dashboard({ state, currentPeriod, onReload }: Props) {
-  const PERIOD_START = currentPeriod ? new Date(currentPeriod.start_date) : new Date();
-  const PERIOD_END = currentPeriod ? new Date(currentPeriod.end_date) : new Date();
+  const startDate = currentPeriod?.start_date;
+  const endDate = currentPeriod?.end_date;
+  const PERIOD_START = useMemo(() => new Date(startDate ?? state.referenceDate), [startDate, state.referenceDate]);
+  const PERIOD_END = useMemo(() => new Date(endDate ?? state.referenceDate), [endDate, state.referenceDate]);
   const B = useMemo(() => totalBalance(state.accounts), [state.accounts]);
   const P = useMemo(() => protectedAmount(state.purposeFunds), [state.purposeFunds]);
   const U = useMemo(() => totalObligations(state.obligations), [state.obligations]);
@@ -103,11 +105,11 @@ export function Dashboard({ state, currentPeriod, onReload }: Props) {
 
   const income = useMemo(
     () => totalIncome(state.transactions, PERIOD_START, PERIOD_END),
-    [state.transactions]
+    [state.transactions, PERIOD_START, PERIOD_END]
   );
   const expense = useMemo(
     () => totalExpense(state.transactions, PERIOD_START, PERIOD_END),
-    [state.transactions]
+    [state.transactions, PERIOD_START, PERIOD_END]
   );
   // 실제 지출 / 받은 환불 / 순소비를 구분한다 (환불은 받은 날의 기간에서만 차감).
   const breakdown = spendingBreakdown(state.transactions, PERIOD_START, PERIOD_END);
