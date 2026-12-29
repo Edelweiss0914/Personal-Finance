@@ -401,6 +401,11 @@ async def test_M2_3_invalid_links_rollback_cancel_legacy(client: AsyncClient, db
         await client.post(f"{BASE}/card-statements/{sid}/payments", json=_new_pay(st, 10_000, from_account_id=s["cash"]))
     monkeypatch.setattr(AsyncSession, "commit", real_commit)
     assert await _snapshot(client, ids) == before
+    # Production closes each request session. Reset this shared SQLite fixture after
+    # the failed request so rolled-back row IDs cannot collide with expired ORM objects.
+    await db_session.close()
+    assert not db_session.identity_map
+    assert await _snapshot(client, ids) == before  # persisted rows remain unchanged
     cur = (await client.get(f"{BASE}/card-statements")).json()[0]
     assert (cur["paid_amount"], cur["status"], cur["payment_items"]) == (0, "billed", [])
 

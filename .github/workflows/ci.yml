@@ -224,6 +224,34 @@ jobs:
               f.write(f"web_digest={web_digest}\n")
           EOF
 
+      - name: Verify published images
+        env:
+          API_IMAGE: ghcr.io/edelweiss0914/personal-finance-api@${{ steps.digests.outputs.api_digest }}
+          WEB_IMAGE: ghcr.io/edelweiss0914/personal-finance-web@${{ steps.digests.outputs.web_digest }}
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_SOURCE: https://github.com/Edelweiss0914/Personal-Finance
+        run: |
+          docker pull "$API_IMAGE"
+          docker pull "$WEB_IMAGE"
+          docker image inspect "$API_IMAGE" "$WEB_IMAGE" > published-images.json
+          python - <<'PY'
+          import json, os
+
+          with open("published-images.json", encoding="utf-8") as stream:
+              images = json.load(stream)
+          if not isinstance(images, list) or len(images) != 2:
+              raise SystemExit("Expected metadata for both published images")
+          for image in images:
+              labels = image.get("Config", {}).get("Labels") or {}
+              if labels.get("org.opencontainers.image.revision") != os.environ["EXPECTED_REVISION"]:
+                  raise SystemExit("Published image revision label does not match the tested commit")
+              if labels.get("org.opencontainers.image.source") != os.environ["EXPECTED_SOURCE"]:
+                  raise SystemExit("Published image source label does not match this repository")
+          print("Both published image labels match the tested source")
+          PY
+          docker run --rm --network none --entrypoint python "$API_IMAGE" -c "import app.main; assert app.main.app.title == 'Personal Finance API'"
+          docker run --rm --network none --entrypoint nginx "$WEB_IMAGE" -t
+
       - name: Determine Alembic schema head
         id: schema
         working-directory: backend

@@ -2,10 +2,14 @@
 import contextlib
 import importlib.util
 import io
+import json
+import os
 from pathlib import Path
 import re
 import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('finance_check_junit', ROOT / 'scripts/ci/check_junit.py')
@@ -137,6 +141,55 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn('if-no-files-found: error', publish)
         self.assertNotIn('ssh ', publish)
         self.assertNotIn('release_gate.py approve', publish)
+
+    def published_image_check(self):
+        publish = self.job('publish')
+        step = publish.split('      - name: Verify published images\n', 1)[1].split('      - name: Determine Alembic schema head', 1)[0]
+        code = step.split("          python - <<'PY'\n", 1)[1].split('          PY\n', 1)[0]
+        return step, textwrap.dedent(code)
+
+    def run_label_check(self, images):
+        _, code = self.published_image_check()
+        with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(images))), \
+             mock.patch.dict(os.environ, {'EXPECTED_REVISION': 'a' * 40, 'EXPECTED_SOURCE': 'https://github.com/example/repository'}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(code, '<published-image-label-check>', 'exec'), {})
+
+    def test_candidate_follows_exact_digest_image_checks(self):
+        publish = self.job('publish')
+        self.assertLess(publish.index('- name: Extract image digests'), publish.index('- name: Verify published images'))
+        self.assertLess(publish.index('- name: Verify published images'), publish.index('- name: Run release gate'))
+        self.assertLess(publish.index('- name: Run release gate'), publish.index('- name: Upload release candidate'))
+        step, _ = self.published_image_check()
+        self.assertIn('api@${{ steps.digests.outputs.api_digest }}', step)
+        self.assertIn('web@${{ steps.digests.outputs.web_digest }}', step)
+        self.assertIn('docker pull "$API_IMAGE"', step)
+        self.assertIn('docker pull "$WEB_IMAGE"', step)
+        runs = [line.strip() for line in step.splitlines() if line.strip().startswith('docker run ')]
+        self.assertEqual(len(runs), 2)
+        for run in runs:
+            self.assertIn('--rm --network none --entrypoint ', run)
+            for denied in ('--privileged', '--mount', ' -v ', ' --env ', ' -e ', '--env-file'):
+                self.assertNotIn(denied, run)
+        self.assertIn('import app.main', runs[0])
+        self.assertTrue(runs[1].endswith('"$WEB_IMAGE" -t'))
+
+    def test_published_image_labels_match_reviewed_source(self):
+        labels = {'org.opencontainers.image.revision': 'a' * 40,
+                  'org.opencontainers.image.source': 'https://github.com/example/repository'}
+        self.run_label_check([{'Config': {'Labels': labels}}, {'Config': {'Labels': labels}}])
+
+    def test_wrong_published_image_label_blocks_candidate(self):
+        labels = {'org.opencontainers.image.revision': 'a' * 40,
+                  'org.opencontainers.image.source': 'https://github.com/example/repository'}
+        for field in labels:
+            with self.subTest(field=field), self.assertRaises(SystemExit):
+                self.run_label_check([{'Config': {'Labels': labels}}, {'Config': {'Labels': {**labels, field: 'wrong'}}}])
+
+    def test_missing_image_or_labels_blocks_candidate(self):
+        for images in ([], [{'Config': {}}], [{'Config': {'Labels': None}}, {'Config': {'Labels': {}}}]):
+            with self.subTest(images=images), self.assertRaises(SystemExit):
+                self.run_label_check(images)
 
     def test_postgres_uses_only_isolated_socket_and_owns_cleanup(self):
         for value in ('--network none', '"listen_addresses="', 'unix_socket_directories=${SOCKET_DIR}', 'finance_backup_test', '55439', 'GITHUB_ACTIONS', 'io.personal-finance.ci-run'):
