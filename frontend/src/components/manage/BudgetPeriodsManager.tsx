@@ -4,6 +4,7 @@ import { Alert, Button, Checkbox, Form, InputNumber, Modal, Popconfirm, Select, 
 import { CopyPlus, Info, PlusCircle, Zap } from 'lucide-react';
 import { getBudgetPeriods, createBudgetPeriod, deleteBudgetPeriod, closeBudgetPeriod, getCategories, addAllocation, updateAllocation, deleteAllocation, rolloverBudgetPeriod, getBudgetCorrections, recheckBudgetCorrections, getUsageRecovery, applyUsageRecovery } from '../../api';
 import { ApiError } from '../../api/client';
+import { koreaDateKey } from '../../logic/businessDate';
 import type { ApiBudgetAllocation, ApiBudgetPeriod, ApiCategory, ApiCorrectionEvent, ApiRecheckResult, ApiUsageRecoveryList } from '../../api/types';
 
 const { Text } = Typography;
@@ -41,10 +42,10 @@ interface AllocationInput {
 }
 
 function getSalaryPeriod(): { start: string; end: string } {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth();
-  const day = now.getDate();
+  const key = koreaDateKey();
+  const year = Number(key.slice(0, 4));
+  const month = Number(key.slice(5, 7)) - 1; // 0-indexed
+  const day = Number(key.slice(8, 10));
   const startMonth = day >= 10 ? month : month - 1;
   const startYear = startMonth < 0 ? year - 1 : year;
   const adjStartMonth = ((startMonth % 12) + 12) % 12;

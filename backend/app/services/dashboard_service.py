@@ -1,4 +1,4 @@
-from datetime import date
+from app.core.business_date import korea_today
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
@@ -13,7 +13,7 @@ from app.services.transaction_service import net_totals
 
 
 async def get_dashboard(db: AsyncSession) -> DashboardResponse:
-    today = date.today()
+    today = korea_today()
 
     # Accounts
     result = await db.execute(select(Account).where(Account.active == True))

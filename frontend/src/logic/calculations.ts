@@ -1,4 +1,5 @@
 import type { Account, PurposeFund, Obligation, Budget, FinancialState, Transaction } from '../types/finance';
+import { koreaDateKey } from './businessDate';
 
 /**
  * Sum of all account balances.
@@ -215,9 +216,7 @@ function numberLabel(n: number): string {
 }
 
 function localDateKey(d: Date): string {
-  if (!isValidDate(d)) return '';
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return koreaDateKey(d);
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -709,16 +708,21 @@ export function monthlyTotals(
  * Today's expenses (expense type only). Kept on its own rule on purpose: today's ORIGINAL
  * spending at its overall net. A refund received today for an earlier day's purchase is NOT
  * subtracted here (that would be a different, separately approved "오늘 순소비").
+ *
+ * Comparison: KST date key of referenceDate instant vs transaction.date ISO date-only carrier.
  */
 export function todayExpense(
   transactions: FinancialState['transactions'],
   referenceDate: Date
 ): number {
-  const start = new Date(referenceDate);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(referenceDate);
-  end.setHours(23, 59, 59, 999);
+  const refKey = koreaDateKey(referenceDate);
+  if (!refKey) return 0;
   return transactions
-    .filter(t => isSpending(t) && t.date >= start && t.date <= end)
+    .filter(t => {
+      if (!isSpending(t)) return false;
+      if (!isValidDate(t.date)) return false;
+      const txKey = t.date.toISOString().slice(0, 10);
+      return txKey === refKey;
+    })
     .reduce((sum, t) => sum + countedAmount(t), 0);
 }

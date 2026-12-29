@@ -250,7 +250,7 @@ describe('Scenario A-1: card payment is not spending', () => {
   });
 
   it('today expense ignores a payment made today', () => {
-    expect(todayExpense(txs, new Date('2026-12-13T12:00:00'))).toBe(0);
+    expect(todayExpense(txs, new Date('2026-12-13T12:00:00+09:00'))).toBe(0);
   });
 
   it('payment alone in a later month counts as zero spending', () => {
@@ -321,7 +321,7 @@ describe('M1-3 refund net aggregation', () => {
     expect(totalExpense(txs, from, to)).toBe(0);
     expect(expenseByCategory(txs, from, to)).toEqual([]);
     expect(monthlyTotals(txs)).toEqual([{ month: '2026-12', income: 0, expense: 0 }]);
-    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(0);
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00+09:00'))).toBe(0);
   });
 
   it('partial refund: every aggregate shows the same net (20,000)', () => {
@@ -329,12 +329,12 @@ describe('M1-3 refund net aggregation', () => {
     expect(totalExpense(txs, from, to)).toBe(20_000);
     expect(expenseByCategory(txs, from, to)).toEqual([{ name: '식비', value: 20_000 }]);
     expect(monthlyTotals(txs)[0].expense).toBe(20_000);
-    expect(todayExpense(txs, new Date('2026-12-12T12:00:00'))).toBe(20_000);
+    expect(todayExpense(txs, new Date('2026-12-12T12:00:00+09:00'))).toBe(20_000);
   });
 
   it("today's spending is today's originals' net; another day's refund received today is not mixed in", () => {
     const txs = [orig('1', '2026-12-10', 30_000, 20_000), refundRow('2', '2026-12-14', 10_000), orig('3', '2026-12-14', 5_000, 5_000)];
-    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(5_000);
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00+09:00'))).toBe(5_000);
     expect(isSpending(refundRow('2', '2026-12-14', 10_000))).toBe(false);
   });
 
@@ -428,8 +428,8 @@ describe('M1-4 cross-period refund aggregation', () => {
 
   it("today's spending keeps the existing rule: another day's refund received today is NOT subtracted", () => {
     const txs = [orig('1', '2026-12-10', 30_000, 20_000), refundRow('2', '2026-12-14', 10_000), orig('3', '2026-12-14', 5_000, 5_000)];
-    expect(todayExpense(txs, new Date('2026-12-14T12:00:00'))).toBe(5_000);
-    expect(todayExpense([refundRow('2', '2026-12-14', 10_000)], new Date('2026-12-14T12:00:00'))).toBe(0);
+    expect(todayExpense(txs, new Date('2026-12-14T12:00:00+09:00'))).toBe(5_000);
+    expect(todayExpense([refundRow('2', '2026-12-14', 10_000)], new Date('2026-12-14T12:00:00+09:00'))).toBe(0);
   });
 
   it('unlinked old cancellations and non-spending kinds still add 0', () => {

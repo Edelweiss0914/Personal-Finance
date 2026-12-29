@@ -49,7 +49,7 @@ def _now() -> datetime:
 def _today():
     """The business 'today' used by the budget service (one value per request)."""
     from app.services import budget_service
-    return budget_service.date.today()
+    return budget_service._today()
 
 
 def _conflict(msg: str):

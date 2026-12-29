@@ -36,7 +36,7 @@ async def has_close_evidence(db: AsyncSession, period: BudgetPeriod) -> bool:
 
 async def period_block_reason(db: AsyncSession, period: BudgetPeriod) -> str | None:
     """Whole-period reason why nothing can be linked now (None = ok)."""
-    if period.start_date > bs.date.today():
+    if period.start_date > bs._today():
         return "아직 시작 전인 기간이라 연결하지 않습니다. 시작일 이후에 다시 확인하세요."
     others = (await db.execute(select(BudgetPeriod).where(BudgetPeriod.id != period.id))).scalars().all()
     if any(bs._overlaps(period.start_date, period.end_date, o) for o in others):

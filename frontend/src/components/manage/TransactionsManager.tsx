@@ -3,6 +3,7 @@ import { Alert, Button, Dropdown, Form, Input, InputNumber, Modal, Popconfirm, R
 import { Info, PlusCircle } from 'lucide-react';
 import { getAllTransactions, createTransaction, updateTransaction, deleteTransaction, reverseTransaction, getTransactionRefunds, getAccounts, getCategories, getBudgetCorrectionOperation } from '../../api';
 import { TodayInput } from '../TodayInput';
+import { koreaDateKey } from '../../logic/businessDate';
 import { ApiError, newRequestKey, apiErrorDetail } from '../../api/client';
 import type { ApiTransaction, ApiAccount, ApiCategory, ApiCorrectionOperation, TransactionCreate } from '../../api/types';
 
@@ -32,12 +33,9 @@ const HELP = '거래 종류별 계좌 선택 방법:\n• 수입: 입금받는 �
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** 화면이 실행 중인 환경(브라우저)의 로컬 오늘 날짜 YYYY-MM-DD. UTC가 아니다. */
+/** 한국(KST) 기준 오늘 날짜 YYYY-MM-DD. */
 function localToday(): string {
-  const d = new Date();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${d.getFullYear()}-${mm}-${dd}`;
+  return koreaDateKey();
 }
 
 /** 환불로 이미 원장·이력이 연결된 거래 (환불 행 또는 환불이 연결된 원거래). 단독 편집·삭제 불가. */

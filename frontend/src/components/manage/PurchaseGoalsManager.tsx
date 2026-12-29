@@ -5,6 +5,7 @@ import { getPurchaseGoals, createPurchaseGoal, updatePurchaseGoal, getBudgetPeri
 import type { ApiBudgetPeriod, ApiCategory, ApiPurchaseGoal, ApiTransaction } from '../../api/types';
 import { computePurchaseAllowance, computeCurrentBasis, signedWon, type AllowanceResult, type BasisResult, type CorrectionEvidence } from '../../logic/purchaseAllowance';
 import { computePurchasePlan, type PlanGoal, type PlanResult, type TargetJudgment, type SeqItem } from '../../logic/purchasePlan';
+import { koreaDateKey } from '../../logic/businessDate';
 
 /** 입력칸 → 금액. 빈칸은 null(미입력), 숫자 아닌 값은 NaN(잘못된 입력), 0은 확인한 0원. */
 function parseMoney(raw: string): number | null {
@@ -27,10 +28,9 @@ function seqText(i: SeqItem): string {
 
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
 
+/** 한국(KST) 기준 오늘 날짜 YYYY-MM-DD. */
 function localToday(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return koreaDateKey();
 }
 
 interface CompareData {

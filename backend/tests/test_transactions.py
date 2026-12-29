@@ -349,7 +349,8 @@ async def test_A1_ambiguous_duplicate_allocation_rejects_with_full_rollback(clie
 
 from datetime import timedelta
 
-TODAY = date.today()
+from app.core.business_date import korea_today
+TODAY = korea_today()
 
 
 def _d(offset: int = 0) -> str:
@@ -725,8 +726,8 @@ def frozen_today(monkeypatch):
         def today(cls):
             return date(2026, 12, 16)
 
-    monkeypatch.setattr(budget_service, "date", FakeDate)
-    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+    monkeypatch.setattr(budget_service, "_today", FakeDate.today)
+    monkeypatch.setattr(dashboard_service, "korea_today", FakeDate.today)
 
 
 async def _period(client, period_id: int) -> dict:

@@ -72,7 +72,8 @@ class PlanError(Exception):
 
 
 def _today() -> date:
-    return date.today()
+    from app.core.business_date import korea_today
+    return korea_today()
 
 
 async def assert_not_plan_linked(db: AsyncSession, transaction_id: int | None) -> None:

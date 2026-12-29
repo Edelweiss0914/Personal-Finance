@@ -277,8 +277,8 @@ def frozen_today(monkeypatch):
         def today(cls):
             return date(2026, 12, 16)
 
-    monkeypatch.setattr(budget_service, "date", FakeDate)
-    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+    monkeypatch.setattr(budget_service, "_today", FakeDate.today)
+    monkeypatch.setattr(dashboard_service, "korea_today", FakeDate.today)
 
 
 async def test_M14_negative_usage_raises_remaining_carries_over_and_leaves_closed_period(client: AsyncClient, db_session, frozen_today):
@@ -343,8 +343,8 @@ def clock(monkeypatch):
         def today(cls):
             return state["today"]
 
-    monkeypatch.setattr(budget_service, "date", FakeDate)
-    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+    monkeypatch.setattr(budget_service, "_today", FakeDate.today)
+    monkeypatch.setattr(dashboard_service, "korea_today", FakeDate.today)
 
     def set_today(d: date):
         state["today"] = d

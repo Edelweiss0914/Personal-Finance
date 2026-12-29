@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta, timezone
+from app.core.business_date import korea_today
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -15,8 +16,12 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _today() -> date:
+    return korea_today()
+
+
 def _compute_status(start_date: date, end_date: date) -> BudgetPeriodStatus:
-    today = date.today()
+    today = _today()
     if start_date <= today <= end_date:
         return BudgetPeriodStatus.open
     if start_date > today:
@@ -496,7 +501,7 @@ async def _annotate(db: AsyncSession, periods: list[BudgetPeriod]) -> None:
     await corr.annotate_allocations(db, periods)
     others = list((await db.execute(select(BudgetPeriod))).scalars().all())
     next_by_source = {o.rollover_source_id: o.id for o in others if o.rollover_source_id is not None}
-    today = date.today()
+    today = _today()
     for p in periods:
         stored = p.status
         p.stored_status = stored
@@ -536,7 +541,7 @@ async def rollover_period(
         return await _load_pair(db, source_id, linked_id, True)
 
     others = list((await db.execute(select(BudgetPeriod))).scalars().all())
-    reason = _rollover_reason(source, source.stored_status, others, date.today())
+    reason = _rollover_reason(source, source.stored_status, others, _today())
     if reason:
         raise BudgetConflict(reason)
     next_start = source.end_date + timedelta(days=1)

@@ -1,3 +1,4 @@
+const testEnv = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-library/react';
 
@@ -371,6 +372,8 @@ describe('D028 예산 상세: 미반영 차액 다시 확인', () => {
     await within(dlg).findByTestId('corr-history');
     fireEvent.click(recheckBtn(dlg));
     expect((await within(dlg).findByTestId('recheck-result')).textContent).toMatch(/오늘 날짜가 속한 예산 기간이 없어/);
+    // Result appears before reload releases the in-flight guard. Wait for readiness.
+    await waitFor(() => expect(recheckBtn(dlg).classList.contains('ant-btn-loading')).toBe(false));
     fireEvent.click(recheckBtn(dlg));
     await waitFor(() => expect(m.recheckBudgetCorrections).toHaveBeenCalledTimes(2));
   });
@@ -773,5 +776,26 @@ describe('복구 화면 도달성과 저장 영수증', () => {
     m.getBudgetPeriods.mockRejectedValue(new ApiError(500, 'down'));
     rerender(<BudgetPeriodsManager refreshSignal={2} />);
     expect(await screen.findByText(/다른 화면의 변경은 저장되었지만 예산 목록을 새로 읽지 못했습니다/)).toBeTruthy();
+  });
+});
+
+describe('salary period follows Korea midnight', () => {
+  const previousTz = testEnv.TZ;
+  afterEach(() => {
+    vi.useRealTimers();
+    if (previousTz === undefined) delete testEnv.TZ; else testEnv.TZ = previousTz;
+  });
+  it.each([
+    ['2027-01-09T14:59:59Z', '2026-12-10', '2027-01-09'],
+    ['2027-01-09T15:00:00Z', '2027-01-10', '2027-02-09'],
+  ])('%s selects %s through %s', async (instant, start, end) => {
+    testEnv.TZ = 'America/Los_Angeles';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(instant));
+    render(<BudgetPeriodsManager />);
+    fireEvent.click(await screen.findByRole('button', { name: /이번 급여 기간 자동/ }));
+    const dialog = await screen.findByRole('dialog');
+    const inputs = within(dialog).getAllByPlaceholderText('YYYY-MM-DD') as HTMLInputElement[];
+    expect(inputs.map(input => input.value)).toEqual([start, end]);
   });
 });

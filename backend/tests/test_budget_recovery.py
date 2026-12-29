@@ -23,8 +23,8 @@ def clock(monkeypatch):
         def today(cls):
             return state["today"]
 
-    monkeypatch.setattr(budget_service, "date", FakeDate)
-    monkeypatch.setattr(dashboard_service, "date", FakeDate)
+    monkeypatch.setattr(budget_service, "_today", FakeDate.today)
+    monkeypatch.setattr(dashboard_service, "korea_today", FakeDate.today)
     return lambda d: state.__setitem__("today", d)
 
 

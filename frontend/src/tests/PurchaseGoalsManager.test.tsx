@@ -217,7 +217,7 @@ const GOALS = [
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(new Date(2027, 0, 13, 12, 0, 0));
+  vi.setSystemTime(new Date('2027-01-13T12:00:00+09:00'));
   Object.values(m).forEach(f => f.mockReset());
   m.getPurchaseGoals.mockResolvedValue(GOALS);
   m.getCategories.mockResolvedValue(CATS);

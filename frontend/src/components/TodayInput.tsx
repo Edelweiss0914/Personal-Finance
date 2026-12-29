@@ -1,4 +1,5 @@
 import { Input } from 'antd';
+import { koreaDateKey } from '../logic/businessDate';
 
 interface Props {
   value?: string;
@@ -7,16 +8,20 @@ interface Props {
 }
 
 export function TodayInput({ value, onChange, placeholder }: Props) {
-  const setToday = () => onChange?.(new Date().toISOString().slice(0, 10));
+  const setToday = () => onChange?.(koreaDateKey());
   return (
     <Input
       value={value}
       onChange={e => onChange?.(e.target.value)}
       placeholder={placeholder ?? 'YYYY-MM-DD'}
       addonAfter={
-        <span style={{ cursor: 'pointer', userSelect: 'none' }} onClick={setToday}>
+        <button
+          type="button"
+          style={{ cursor: 'pointer', userSelect: 'none', background: 'none', border: 'none', padding: 0 }}
+          onClick={setToday}
+        >
           오늘
-        </span>
+        </button>
       }
     />
   );
