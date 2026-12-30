@@ -83,7 +83,7 @@ async def test_real_upgrade_0014_to_0015_copies_card_reference_flags_legacy_and_
                 await c.run_sync(lambda sc: _alembic_downgrade(sc, "0014"))
         async with e.connect() as c:
             assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0015"]
-        assert (await raw_tables(e))["card_statements"] == got
+        assert (await legacy_tables(e, source_revision="0015"))["card_statements"] == got
 
 
 async def test_upgrade_0014_to_0015_on_empty_ledger_and_lossless_downgrade():
