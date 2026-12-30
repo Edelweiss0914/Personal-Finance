@@ -23,7 +23,7 @@ const theme = {
 };
 
 function App() {
-  const { state, loading, error, reload, currentPeriod } = useFinancialData();
+  const { state, loading, error, reload, currentPeriod, lastUpdated } = useFinancialData();
 
   if (loading) {
     return (
@@ -38,6 +38,12 @@ function App() {
   return (
     <ConfigProvider locale={koKR} theme={theme}>
       <div className="app-layout">
+        <div style={{ textAlign: 'right', fontSize: 12, color: '#6b7280', marginBottom: 8 }}>
+          최종 갱신:{' '}
+          {lastUpdated
+            ? lastUpdated.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })
+            : '알 수 없음'}
+        </div>
         {error && (
           <Alert
             type="warning"

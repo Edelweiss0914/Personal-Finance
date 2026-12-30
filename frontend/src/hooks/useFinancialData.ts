@@ -189,6 +189,7 @@ export interface FinancialDataState {
   error: string | null;
   reload: () => Promise<void>;
   currentPeriod: ApiBudgetPeriod | null;
+  lastUpdated: Date | null;
 }
 
 const EMPTY: FinancialState = {
@@ -200,17 +201,32 @@ const EMPTY: FinancialState = {
   referenceDate: new Date(),
 };
 
+function msUntilNextKoreaMidnight(): number {
+  const now = Date.now();
+  const koreaNow = now + 9 * 60 * 60 * 1000;
+  const d = new Date(koreaNow);
+  const nextMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - 9 * 60 * 60 * 1000;
+  return nextMidnight - now;
+}
+
 export function useFinancialData(): FinancialDataState {
   const [state, setState] = useState<FinancialState>(EMPTY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [currentPeriod, setCurrentPeriod] = useState<ApiBudgetPeriod | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const initialDone = useRef(false);
   // 가장 최근에 시작한 요청만 화면에 반영한다 (늦게 끝난 이전 응답이 최신 값을 덮어쓰지 않게).
   const seq = useRef(0);
+  const loadingRef = useRef(false);
+  const pendingRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const loadFnRef = useRef<(() => void) | null>(null);
 
   const load = useCallback(async () => {
     const my = ++seq.current;
+    pendingRef.current = false;
+    loadingRef.current = true;
     if (!initialDone.current) setLoading(true);
     setError(null);
     try {
@@ -260,6 +276,7 @@ export function useFinancialData(): FinancialDataState {
       }
 
       if (my !== seq.current) return;
+      const now = new Date();
       setCurrentPeriod(period);
       setState({
         accounts: (accounts as ApiAccount[]).filter(a => a.active).map(mapAccount),
@@ -269,11 +286,12 @@ export function useFinancialData(): FinancialDataState {
           ? (period as ApiBudgetPeriod).allocations.map(a => mapBudget(a, period, periods, categoryMap, held, essentialIds))
           : [],
         obligations: (obligations as ApiObligation[]).map(o => mapObligation(o, categoryMap)),
-        referenceDate: new Date(),
+        referenceDate: now,
         cards: cardSummaries,
         paymentPlans,
         coreLoad: 'ok',
       });
+      setLastUpdated(now);
     } catch (e) {
       if (my !== seq.current) return;
       setError(e instanceof Error ? e.message : '데이터 로드 실패');
@@ -283,11 +301,66 @@ export function useFinancialData(): FinancialDataState {
       if (my === seq.current) {
         initialDone.current = true;
         setLoading(false);
+        loadingRef.current = false;
+        if (pendingRef.current && !unmountedRef.current && navigator.onLine && document.visibilityState === 'visible') {
+          pendingRef.current = false;
+          loadFnRef.current?.();
+        }
       }
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    unmountedRef.current = false;
+    loadFnRef.current = load;
+    void load();
+    return () => {
+      unmountedRef.current = true;
+      ++seq.current;
+      loadingRef.current = false;
+      pendingRef.current = false;
+      loadFnRef.current = null;
+    };
+  }, [load]);
 
-  return { state, setState, loading, error, reload: load, currentPeriod };
+  useEffect(() => {
+    const handleAutoTrigger = () => {
+      if (unmountedRef.current) return;
+      if (!navigator.onLine || document.visibilityState !== 'visible') return;
+      if (loadingRef.current) return;
+      loadFnRef.current?.();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') handleAutoTrigger();
+    };
+    window.addEventListener('focus', handleAutoTrigger);
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleAutoTrigger);
+    return () => {
+      window.removeEventListener('focus', handleAutoTrigger);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleAutoTrigger);
+    };
+  }, []);
+
+  useEffect(() => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      const ms = msUntilNextKoreaMidnight();
+      timerId = setTimeout(() => {
+        if (unmountedRef.current) return;
+        if (!loadingRef.current && navigator.onLine && document.visibilityState === 'visible') {
+          loadFnRef.current?.();
+        } else if (loadingRef.current && navigator.onLine && document.visibilityState === 'visible') {
+          pendingRef.current = true;
+        }
+        schedule();
+      }, ms);
+    };
+    schedule();
+    return () => { if (timerId !== null) clearTimeout(timerId); };
+  }, []);
+
+
+  return { state, setState, loading, error, reload: load, currentPeriod, lastUpdated };
 }
