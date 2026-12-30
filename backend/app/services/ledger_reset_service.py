@@ -1,10 +1,10 @@
 """전체 장부 삭제(앱 안 버튼) 서비스.
 
-- 미리보기: 쓰지 않는다(PostgreSQL 읽기 전용 트랜잭션). 20개 장부 테이블의 건수·전체 행 digest·id 시퀀스 상태와 실제 DB
+- 미리보기: 쓰지 않는다(PostgreSQL 읽기 전용 트랜잭션). 21개 장부 테이블의 건수·전체 행 digest·id 시퀀스 상태와 실제 DB
   신원으로 만든 표식을 서명한 '삭제 전용' 확인 토큰을 돌려준다. 복원 미리보기 토큰과는 서명 영역이 달라 서로 대신할 수 없다.
-- 삭제: 단일 트랜잭션. 짧은 lock/statement timeout, 20개 장부 표 ACCESS EXCLUSIVE + 보존 4표(인증 3 + alembic_version)
-  SHARE 잠금을 먼저 잡고, 잠금 아래에서 구조·상태를 미리보기와 다시 대조한 뒤 고정된 20개 표(스키마 한정, ONLY)만
-  TRUNCATE ... CONTINUE IDENTITY RESTRICT 한다(CASCADE 없음). 커밋 전에 20표가 비었고 보존 표·시퀀스·구조가 그대로인지
+- 삭제: 단일 트랜잭션. 짧은 lock/statement timeout, 21개 장부 표 ACCESS EXCLUSIVE + 보존 4표(인증 3 + alembic_version)
+  SHARE 잠금을 먼저 잡고, 잠금 아래에서 구조·상태를 미리보기와 다시 대조한 뒤 고정된 21개 표(스키마 한정, ONLY)만
+  TRUNCATE ... CONTINUE IDENTITY RESTRICT 한다(CASCADE 없음). 커밋 전에 21표가 비었고 보존 표·시퀀스·구조가 그대로인지
   다시 검증하고, 하나라도 어긋나면 전부 롤백한다. 커밋 이후에는 별도 연결로 읽기 전용 확인을 한다.
 - 결과 분류: 커밋 전 실패(롤백 확인됨 / 롤백 확인 못 함), 커밋 시도 중 실패(저장 여부 불명, 자동 재시도 없음),
   커밋 확정 뒤 정리·확인 실패(삭제는 확정, cleanup_error 로만 표시).
@@ -23,6 +23,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import DBAPIError
 
 from app.services import backup_format as bf
+from app.services.financial_lock_service import acquire_financial_lock
 from app.services import backup_service as bs
 from app.services.backup_format import BackupError, TABLE_ORDER
 
@@ -31,7 +32,7 @@ logger = logging.getLogger("app.ledger_reset")
 PURPOSE = "ledger_reset"
 TOKEN_TTL_SECONDS = bs.TOKEN_TTL_SECONDS
 RESET_DB_REVISION = bf.HEAD_DB_REVISION           # 기본(현재 head) 리비전
-RESET_DB_REVISIONS = bf.RESET_DB_REVISIONS        # 0014/0015 지원. 인증 3개 테이블이 없는 0013 에는 이 민감 기능을 열지 않는다
+RESET_DB_REVISIONS = bf.RESET_DB_REVISIONS        # Baseline A supports schema0016 only; auth tables remain preserved.
 AUTH_TABLES: tuple[str, ...] = tuple(bf.AUTH_TABLE_COLUMNS)
 PRESERVED_TABLES: tuple[str, ...] = AUTH_TABLES + ("alembic_version",)
 ALLOWED_TABLES = frozenset(TABLE_ORDER) | frozenset(PRESERVED_TABLES)
@@ -119,7 +120,7 @@ def _sha(obj) -> str:
 
 
 async def _structure(conn, schema: str) -> str:
-    """고정 23개 표(장부 20 + 보존 3) + alembic_version 외의 것이 있거나 TRUNCATE 가 다른 객체로 번질 수 있으면 거절한다.
+    """허용된 금융·인증 표 + alembic_version 외의 것이 있거나 TRUNCATE 가 다른 객체로 번질 수 있으면 거절한다.
     통과하면 구조 지문을 돌려준다(커밋 전 재검증용). 거절 사유는 코드만 남긴다."""
     p = {"s": schema}
 
@@ -190,7 +191,7 @@ async def _sequences(conn) -> dict[str, list]:
 
 
 async def _snapshot(conn, schema: str, identity: str) -> dict:
-    """한 연결에서 리비전·구조·20표 전체 행 digest·시퀀스 상태를 읽어 표식을 만든다(쓰지 않는다)."""
+    """한 연결에서 리비전·구조·21표 전체 행 digest·시퀀스 상태를 읽어 표식을 만든다(쓰지 않는다)."""
     db_rev = await bs._check_schema(conn)
     revs = (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all()
     if revs != [db_rev] or db_rev not in RESET_DB_REVISIONS:
@@ -250,7 +251,7 @@ def _fq(schema: str, table: str) -> str:
 
 
 async def _post_commit_verified(db) -> bool:
-    """커밋 뒤 별도 읽기 전용 연결로 20표가 모두 비었는지 확인한다(쓰지 않는다)."""
+    """커밋 뒤 별도 읽기 전용 연결로 21표가 모두 비었는지 확인한다(쓰지 않는다)."""
     bind = db.bind
     if bind is None:
         return False
@@ -279,6 +280,13 @@ async def reset_ledger(db, token: str) -> dict:
             await db.rollback()
         conn = await bs._snapshot_conn(db, read_only_snapshot=False)
         bs._require_pg(conn, "전체 장부 삭제")
+        try:
+            await acquire_financial_lock(db)
+            await bs._check_schema(conn)
+        except DBAPIError as e:
+            if bs._sqlstate(e) in ("55P03", "40P01", "57014"):
+                raise BackupError("busy", "다른 쓰기 또는 작업이 진행 중이라 시작하지 못했습니다. 잠시 후 다시 시도하세요. 변경된 내용은 없습니다.", 409) from None
+            raise
         await conn.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         await conn.execute(sa.text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
         identity, schema = await _identity(conn)
@@ -302,7 +310,7 @@ async def reset_ledger(db, token: str) -> dict:
         preserved = await _preserved_digests(conn, schema)
         await conn.execute(sa.text(f"TRUNCATE TABLE {fin} CONTINUE IDENTITY RESTRICT"))
         await _checkpoint("reset_truncated", conn)
-        # 커밋 전 검증: 20표 비어 있음 + 보존 표·시퀀스·구조 불변. 하나라도 다르면 롤백.
+        # 커밋 전 검증: 21표 비어 있음 + 보존 표·시퀀스·구조 불변. 하나라도 다르면 롤백.
         failed = []
         if any((await bs._counts(conn)).values()):
             failed.append("not_empty")

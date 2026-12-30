@@ -1,6 +1,6 @@
 """CSV 백업 파일(ZIP) 형식 계약: 만들기·읽기·검증. DB에 접근하지 않는다.
 
-ZIP 루트에 manifest.json 과 정확히 20개의 `<table>.csv`. CSV 셀 인코딩(무손실, 스프레드시트 수식 해석 방지):
+ZIP 루트에 manifest.json 과 현재 계약의 21개 `<table>.csv`. CSV 셀 인코딩(무손실, 스프레드시트 수식 해석 방지):
   NULL -> `n:`   문자열 -> `s:` + 원문(빈 문자열은 `s:`)   정수/불리언/날짜/시각은 고정 형식 문자열.
 파일 본문·행 값은 오류 메시지에 넣지 않는다.
 """
@@ -25,19 +25,15 @@ import app.models  # noqa: F401  (모든 모델을 metadata 에 등록)
 from app.models.owner_auth import OwnerAuthBase
 
 FORMAT_VERSION = 1
-# 장부 데이터 계약 버전(ZIP manifest 에 기록, 20개 장부 테이블 구조). 새 백업은 0015(card_statements 에 계좌 기준 3열 추가).
-# 0013 계약 ZIP(0014 는 인증 전용이라 장부 구조가 같다)은 읽기만 한다: 명세서 기준은 백업 안의 Card 값으로 채우고 이관 표시한다.
-SCHEMA_REVISION = "0015"
+# Output contract0016 (21 financial tables); legacy0013/0015 ZIP input is normalized to it.
+SCHEMA_REVISION = "0016"
 LEGACY_SCHEMA_REVISION = "0013"
-# 이 계약이 읽고 쓸 수 있는 실제 DB 리비전(명시 목록). 알 수 없는 향후 리비전/복수 head 는 거절한다.
-# 0013/0014 DB 는 card_statements 에 명세서 기준 열이 없으므로 0013 계약(옛 열 구성)으로만 읽고 쓴다. 0015 DB 는 새 계약이다.
-ACCEPTED_DB_REVISIONS: tuple[str, ...] = ("0013", "0014", "0015")
-LEGACY_DB_REVISIONS: tuple[str, ...] = ("0013", "0014")
-AUTH_DB_REVISION = "0014"          # 이 리비전부터 인증 3개 테이블이 있어야 한다(ZIP 대상 아님)
-HEAD_DB_REVISION = "0015"
-# 민감한 전체 삭제(reset)는 인증 3개 테이블이 있는 리비전만 지원한다(인증 없는 0013 은 제외).
-RESET_DB_REVISIONS: tuple[str, ...] = ("0014", "0015")
-# 0013 계약의 card_statements 에는 없는 마지막 3개 열
+ACCEPTED_DB_REVISIONS: tuple[str, ...] = ("0016",)
+LEGACY_DB_REVISIONS: tuple[str, ...] = ()  # Old target DBs are not supported by baseline A.
+AUTH_DB_REVISION = "0014"
+HEAD_DB_REVISION = "0016"
+RESET_DB_REVISIONS: tuple[str, ...] = ("0016",)
+# 0013 archives lack the statement basis columns introduced in0015.
 STATEMENT_BASIS_COLUMNS = ("liability_account_id", "settlement_account_id", "account_basis_legacy")
 MANIFEST_NAME = "manifest.json"
 
@@ -45,7 +41,7 @@ MAX_ZIP_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYTES = 128 * 1024 * 1024
 MAX_CSV_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
-MAX_ENTRIES = 21
+MAX_ENTRIES = 22
 
 # 외래키 의존 순서(부모 -> 자식). 복원 INSERT 순서이기도 하다.
 TABLE_ORDER: tuple[str, ...] = (
@@ -53,8 +49,17 @@ TABLE_ORDER: tuple[str, ...] = (
     "card_statement_items", "budget_periods", "budget_allocations", "budget_movements",
     "budget_close_snapshots", "budget_correction_operations", "budget_correction_events",
     "budget_correction_entries", "subscriptions", "payment_plans", "purchase_goals",
-    "purpose_funds", "obligations", "ingestion_events",
+    "purpose_funds", "obligations", "ingestion_events", "account_reconciliations",
 )
+OLD_TABLE_ORDER = TABLE_ORDER[:-1]
+INPUT_SCHEMA_REVISIONS = ("0013", "0015", "0016")
+
+
+def _source_table_order(revision: str) -> tuple[str, ...]:
+    if revision not in INPUT_SCHEMA_REVISIONS:
+        raise BackupError("unsupported_version", "지원하지 않는 백업 계약입니다.")
+    return TABLE_ORDER if revision == SCHEMA_REVISION else OLD_TABLE_ORDER
+
 
 # 모델 metadata 에 없는 DB CHECK 제약(마이그레이션 0012)을 미리보기에서 쓰기 전에 검사한다.
 _CHECKS = {
@@ -263,15 +268,18 @@ def table_digest(name: str, rows: list[tuple], legacy: bool = False) -> str:
 
 
 def build_backup_zip(tables: dict[str, list[tuple]], created_at: datetime | None = None, *, legacy_contract: bool = False) -> bytes:
-    """20개 테이블의 원시 행(현재 계약 열)으로 ZIP 바이트를 만든다. 복원 불가능한 한도 초과는 거부한다.
+    """현재 계약 테이블의 원시 행(현재 계약 열)으로 ZIP 바이트를 만든다. 복원 불가능한 한도 초과는 거부한다.
     legacy_contract=True 는 0013 계약 ZIP(명세서 기준 열 없음)을 만든다(구형 파일 호환 시험용)."""
     if set(tables) != set(TABLE_ORDER):
         raise BackupError("bad_tables", "백업 대상 테이블 목록이 계약과 다릅니다.", 500)
+    if legacy_contract and tables["account_reconciliations"]:
+        raise BackupError("schema_mismatch", "조정 이력을 구버전 백업에서 제외할 수 없습니다.")
+    output_order = OLD_TABLE_ORDER if legacy_contract else TABLE_ORDER
     created_at = created_at or datetime.now(timezone.utc)
     blobs: dict[str, bytes] = {}
     entries = []
     total = 0
-    for name in TABLE_ORDER:
+    for name in output_order:
         spec = _spec_for(name, legacy_contract)
         rows_out = tables[name]
         if legacy_contract and name == "card_statements":
@@ -321,6 +329,8 @@ class ParsedBackup:
         """대상 DB 의 열 구성에 맞춘 행. legacy=True(0013/0014 DB)는 명세서 기준 3열을 뺀다(0013 계약 파일에서만 호출한다)."""
         if not legacy:
             return self.rows
+        if self.rows["account_reconciliations"]:
+            raise BackupError("schema_mismatch", "조정 이력을 구버전 행으로 변환할 수 없습니다.")
         n = len(LEGACY_STATEMENT_SPEC.cols)
         return {**self.rows, "card_statements": [r[:n] for r in self.rows["card_statements"]]}
 
@@ -367,14 +377,17 @@ def read_backup(data: bytes) -> ParsedBackup:
         raise BackupError("bad_zip", "ZIP 파일이 아니거나 손상되었습니다.") from None
     with zf:
         infos = zf.infolist()
-        if len(infos) != MAX_ENTRIES:
-            raise BackupError("bad_zip", "ZIP 항목 수가 계약(manifest + CSV 20개)과 다릅니다.")
-        expected = {MANIFEST_NAME} | {f"{n}.csv" for n in TABLE_ORDER}
-        seen = [i.filename for i in infos]
-        if len(set(seen)) != len(seen):
+        if len(infos) > MAX_ENTRIES:
+            raise BackupError("bad_zip", "ZIP 항목 수가 한도를 넘습니다.")
+        seen_names = [i.filename for i in infos]
+        if len(set(seen_names)) != len(seen_names):
             raise BackupError("bad_zip", "ZIP 안에 이름이 중복된 파일이 있습니다.")
-        if set(seen) != expected:
-            raise BackupError("bad_zip", "ZIP 안의 파일 이름이 허용 목록과 다릅니다.")
+        if MANIFEST_NAME not in set(seen_names):
+            raise BackupError("bad_zip", "ZIP 안에 manifest.json 이 없습니다.")
+        allowed_names = {MANIFEST_NAME} | {f"{n}.csv" for n in TABLE_ORDER}
+        for name in seen_names:
+            if name not in allowed_names:
+                raise BackupError("bad_zip", "ZIP 안의 파일 이름이 허용 목록과 다릅니다.")
         for i in infos:
             if i.flag_bits & 0x1:
                 raise BackupError("bad_zip", "암호화된 ZIP은 지원하지 않습니다.")
@@ -388,11 +401,16 @@ def read_backup(data: bytes) -> ParsedBackup:
         budget = [MAX_TOTAL_BYTES]
         manifest_raw = _read_limited(zf, by_name[MANIFEST_NAME], MAX_MANIFEST_BYTES, budget)
         manifest = _parse_manifest(manifest_raw)
-        legacy = manifest["schema_revision"] == LEGACY_SCHEMA_REVISION
-        raws = {n: _read_limited(zf, by_name[f"{n}.csv"], MAX_CSV_BYTES, budget) for n in TABLE_ORDER}
+        rev = manifest["schema_revision"]
+        source_order = _source_table_order(rev)
+        expected = {MANIFEST_NAME} | {f"{n}.csv" for n in source_order}
+        if set(seen_names) != expected or len(infos) != len(expected):
+            raise BackupError("bad_zip", "ZIP 안의 파일 이름이 허용 목록과 다릅니다.")
+        legacy = rev == LEGACY_SCHEMA_REVISION
+        raws = {n: _read_limited(zf, by_name[f"{n}.csv"], MAX_CSV_BYTES, budget) for n in source_order}
     entries = {e["name"]: e for e in manifest["tables"]}
     rows: dict[str, list[tuple]] = {}
-    for name in TABLE_ORDER:
+    for name in source_order:
         e = entries[name]
         if hashlib.sha256(raws[name]).hexdigest() != e["sha256"]:
             raise BackupError("checksum", f"{name}.csv 가 manifest 체크섬과 다릅니다(손상 의심).")
@@ -401,9 +419,12 @@ def read_backup(data: bytes) -> ParsedBackup:
             raise BackupError("bad_manifest", f"{name}.csv 행 수가 manifest 와 다릅니다.")
     if legacy:
         _upgrade_legacy_statements(rows)
+    if rev in (LEGACY_SCHEMA_REVISION, "0015"):
+        rows["account_reconciliations"] = []
     parsed = ParsedBackup(hashlib.sha256(data).hexdigest(), manifest["created_at"], rows, manifest["schema_revision"])
     check_integrity(parsed)
     return parsed
+
 
 
 def _upgrade_legacy_statements(rows: dict[str, list[tuple]]) -> None:
@@ -423,12 +444,12 @@ def _upgrade_legacy_statements(rows: dict[str, list[tuple]]) -> None:
 def _parse_manifest(raw: bytes) -> dict:
     try:
         m = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_reject_const)
-    except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: 지나치게 깊게 중첩된 JSON
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise BackupError("bad_manifest", "manifest.json 을 읽을 수 없습니다.") from None
     if not isinstance(m, dict) or set(m) != {"format_version", "schema_revision", "created_at", "tables"}:
         raise BackupError("bad_manifest", "manifest.json 구조가 계약과 다릅니다.")
     ver, rev = m["format_version"], m["schema_revision"]
-    if not (type(ver) is int and ver == FORMAT_VERSION and isinstance(rev, str) and rev in (SCHEMA_REVISION, LEGACY_SCHEMA_REVISION)):
+    if not (type(ver) is int and ver == FORMAT_VERSION and isinstance(rev, str) and rev in INPUT_SCHEMA_REVISIONS):
         raise BackupError("unsupported_version", "지원하지 않는 백업 형식 버전 또는 DB 스키마 리비전입니다.")
     ca = m["created_at"]
     try:
@@ -437,24 +458,28 @@ def _parse_manifest(raw: bytes) -> dict:
         datetime.strptime(ca[:-1], "%Y-%m-%dT%H:%M:%S.%f")
     except ValueError:
         raise BackupError("bad_manifest", "manifest 생성 시각 형식이 올바르지 않습니다.") from None
+    source_order = _source_table_order(rev)
+    source_set = set(source_order)
+    legacy = rev == LEGACY_SCHEMA_REVISION
     tables = m["tables"]
-    if not isinstance(tables, list) or len(tables) != len(TABLE_ORDER):
+    if not isinstance(tables, list) or len(tables) != len(source_order):
         raise BackupError("bad_manifest", "manifest 테이블 목록이 계약과 다릅니다.")
-    seen = set()
+    seen: set[str] = set()
     for e in tables:
         if not isinstance(e, dict) or set(e) != {"name", "file", "columns", "row_count", "sha256"}:
             raise BackupError("bad_manifest", "manifest 테이블 항목 구조가 계약과 다릅니다.")
         n = e["name"]
-        if not isinstance(n, str) or n not in TABLES or n in seen:
+        if not isinstance(n, str) or n not in TABLES or n not in source_set or n in seen:
             raise BackupError("bad_manifest", "manifest 에 허용되지 않았거나 중복된 테이블이 있습니다.")
         seen.add(n)
-        if e["file"] != f"{n}.csv" or e["columns"] != list(_spec_for(n, rev == LEGACY_SCHEMA_REVISION).names):
+        if e["file"] != f"{n}.csv" or e["columns"] != list(_spec_for(n, legacy).names):
             raise BackupError("bad_manifest", f"manifest 의 {n} 파일명/열 목록이 계약과 다릅니다.")
         if not (type(e["row_count"]) is int and e["row_count"] >= 0):
             raise BackupError("bad_manifest", f"manifest 의 {n} 행 수가 올바르지 않습니다.")
         if not (isinstance(e["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", e["sha256"])):
             raise BackupError("bad_manifest", f"manifest 의 {n} 체크섬 형식이 올바르지 않습니다.")
     return m
+
 
 
 def _parse_csv(name: str, raw: bytes, legacy: bool = False) -> list[tuple]:
@@ -513,3 +538,85 @@ def check_integrity(parsed: ParsedBackup) -> None:
                 v = r[idx[col]]
                 if v is not None and v not in known:
                     raise BackupError("bad_reference", f"{name}.{col} 가 존재하지 않는 {ref_t} 행을 가리킵니다.")
+
+    _check_reconciliation_integrity(parsed)
+
+
+def _check_reconciliation_integrity(parsed):
+    recs = parsed.rows.get("account_reconciliations", [])
+    if not recs:
+        return
+
+    fields = TABLES["account_reconciliations"].names
+    rows = [dict(zip(fields, t)) for t in recs]
+
+    account_fields = TABLES["accounts"].names
+    account_rows = [dict(zip(account_fields, t)) for t in parsed.rows.get("accounts", [])]
+    account_kind = {r["id"]: r["kind"] for r in account_rows}
+
+    JS_MAX = 9007199254740991
+    SUPPORTED_KINDS = {"checking", "savings", "other"}
+
+    def is_js_int(v):
+        return type(v) is int and -JS_MAX <= v <= JS_MAX
+
+    by_id = {r["id"]: r for r in rows}
+
+    for r in rows:
+        # account kind
+        ak = account_kind.get(r["account_id"])
+        if ak not in SUPPORTED_KINDS:
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        # integer fields
+        before = r["book_balance_before"]
+        delta = r["delta"]
+        if not is_js_int(before) or not is_js_int(delta):
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+        after = before + delta
+        if not (-JS_MAX <= after <= JS_MAX):
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        obs = r["observed_balance"]
+        if obs is not None:
+            if not is_js_int(obs):
+                raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        # request_key
+        rk = r["request_key"]
+        if not isinstance(rk, str) or not rk.strip() or len(rk) > 100:
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        # reason
+        reason = r["reason"]
+        if not isinstance(reason, str) or len(reason) > 500:
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        kind = r["kind"]
+
+        if kind in ("adjust", "reverse"):
+            if not reason.strip():
+                raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+
+        reverses_id = r.get("reverses_id")
+
+        if kind == "check":
+            if obs is None or delta != 0 or reverses_id is not None:
+                raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+        elif kind == "adjust":
+            if obs is None or delta == 0 or obs != after or reverses_id is not None:
+                raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+        elif kind == "reverse":
+            if obs is not None or delta == 0 or reverses_id is None:
+                raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")
+            if reverses_id >= r["id"]:
+                raise BackupError("bad_reference", "대조 이력 참조가 올바르지 않습니다.")
+            orig = by_id.get(reverses_id)
+            if orig is None:
+                raise BackupError("bad_reference", "대조 이력 참조가 올바르지 않습니다.")
+            if orig["account_id"] != r["account_id"] or orig["kind"] != "adjust":
+                raise BackupError("bad_reference", "대조 이력 참조가 올바르지 않습니다.")
+            if orig["delta"] != -delta:
+                raise BackupError("bad_reference", "대조 이력 참조가 올바르지 않습니다.")
+        else:
+            raise BackupError("bad_value", "대조 이력이 올바르지 않습니다.")

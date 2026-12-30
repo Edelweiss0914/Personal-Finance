@@ -67,7 +67,7 @@ async def test_real_upgrade_0014_to_0015_copies_card_reference_flags_legacy_and_
         async with e.connect() as c:
             assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0015"]
         assert await legacy_tables(e) == before                                   # 기존 열·행·ID 그대로, 원장 재분류 없음
-        got = (await raw_tables(e))["card_statements"]
+        got = (await legacy_tables(e, source_revision="0015"))["card_statements"]
         card = rows["cards"][0]
         assert [r[-3:] for r in got] == [(card[2], card[3], True)]                # 현재 Card 참조값 복사 + 이관 표시
         # NOT NULL / FK 가 실제로 걸려 있다

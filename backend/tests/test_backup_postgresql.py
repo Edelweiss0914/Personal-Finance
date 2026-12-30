@@ -1,5 +1,5 @@
 """CSV 백업·복원의 PostgreSQL 합격 시험. 격리된 로컬 PG(소켓)의 finance_backup_test DB 안에서 테스트마다 전용
-스키마(bkt_*)를 만들고, 실제 alembic 체인(0001→0013)으로 스키마를 구성한 뒤 합성 자료만 쓴다.
+스키마(bkt_*)를 만들고, 실제 alembic 체인(0001→0016)으로 스키마를 구성한 뒤 합성 자료만 쓴다.
 BACKUP_TEST_DATABASE_URL 이 없으면 건너뛰며, SQLite 로 대체하지 않는다. public 스키마·실제 자료에는 접근하지 않는다."""
 import asyncio
 import contextlib
@@ -124,22 +124,23 @@ def H(which: str, **extra) -> dict:
 
 # ── 도우미 ────────────────────────────────────────────────────────────────────────────────────
 
-async def legacy_tables(engine) -> dict[str, list[tuple]]:
+async def legacy_tables(engine, source_revision="0013") -> dict[str, list[tuple]]:
     """0013/0014 DB(명세서 기준 열 없음)도 읽을 수 있는 열 구성(0013 계약)으로 20개 테이블을 읽는다."""
     out = {}
     async with engine.connect() as c:
-        for t in bf.TABLE_ORDER:
-            names = bf.LEGACY_STATEMENT_SPEC.names if t == "card_statements" else bf.TABLES[t].names
+        for t in (n for n in bf.TABLE_ORDER if n != "account_reconciliations"):
+            names = bf.LEGACY_STATEMENT_SPEC.names if t == "card_statements" and source_revision in ("0013", "0014") else bf.TABLES[t].names
             cols = ", ".join(f'"{n}"' for n in names)
             out[t] = [tuple(r) for r in (await c.execute(sa.text(f'SELECT {cols} FROM "{t}" ORDER BY id'))).all()]
     return out
 
 
-async def seed(engine, rows: dict[str, list[tuple]], legacy_statements: bool = False) -> None:
+async def seed(engine, rows: dict[str, list[tuple]], legacy_statements: bool = False, source_revision: str = "0016") -> None:
     """합성 자료를 Core INSERT 로 직접 넣는다(복원 경로와 무관). 원래 ID 를 쓰고 시퀀스를 앞으로 맞춘다.
     legacy_statements=True 는 명세서 기준 열이 없는 0013/0014 DB 용(마지막 3열 제외)."""
+    table_order = tuple(t for t in bf.TABLE_ORDER if t != "account_reconciliations" or (not legacy_statements and source_revision == "0016"))
     async with engine.begin() as c:
-        for t in bf.TABLE_ORDER:
+        for t in table_order:
             if not rows[t]:
                 continue
             names = bf.TABLES[t].names
@@ -150,13 +151,19 @@ async def seed(engine, rows: dict[str, list[tuple]], legacy_statements: bool = F
                 await c.execute(sa.insert(light), [dict(zip(names, r)) for r in rows[t]])
                 continue
             await c.execute(sa.insert(Base.metadata.tables[t]), [dict(zip(names, r)) for r in rows[t]])
-        for t in bf.TABLE_ORDER:
+        for t in table_order:
             if rows[t]:
                 await c.execute(sa.text(f"SELECT setval(pg_get_serial_sequence('\"{t}\"', 'id'), (SELECT MAX(id) FROM \"{t}\"))"))
 
 
 def seed_rows(bulk: int = 0) -> dict[str, list[tuple]]:
     rows = sample_rows()
+    rows["account_reconciliations"] = [
+        (2, 1, "check", 980_050, 980_000, 0, "", "check-2", None, NOW),
+        (7, 1, "adjust", 980_500, 980_000, 500, "bank balance", "adjust-7", None, NOW),
+        (11, 1, "reverse", None, 980_300, -500, "undo adjustment", "reverse-11", 7, NOW),
+        (19, 1, "adjust", 980_100, 979_800, 300, "later adjustment", "adjust-19", None, NOW),
+    ]
     # 계산 결과 비교용으로 일반 거래/원장을 더 넣는다(지출 + 원장).
     for i in range(bulk):
         tid = 1000 + i
@@ -175,11 +182,11 @@ async def counts(engine) -> dict[str, int]:
         return await svc._counts(c)
 
 
-async def seq_state(engine) -> dict:
+async def seq_state(engine, source_revision="0016") -> dict:
     """테이블별 (시퀀스 last_value, is_called, relfilenode) — 롤백 검증용."""
     out = {}
     async with engine.connect() as c:
-        for t in bf.TABLE_ORDER:
+        for t in (n for n in bf.TABLE_ORDER if n != "account_reconciliations" or source_revision == "0016"):
             fn = (await c.execute(sa.text("SELECT relfilenode::text FROM pg_class WHERE oid = to_regclass(:t)"), {"t": f'"{t}"'})).scalar_one()
             seq = await svc._sequence_name(c, t)
             out[t] = (*await svc._sequence_state(c, t), fn,
@@ -225,13 +232,13 @@ async def restore(client, data: bytes, token: str, which="tgt", confirm="RESTORE
 
 async def test_real_alembic_chain_matches_backup_contract(dbs):
     async with dbs.engines["tgt"].connect() as c:
-        assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0015"]   # DB 리비전 0015, 장부 계약도 0015(0013 ZIP 은 읽기 호환)
+        assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0016"]   # DB/출력 0016; 구 ZIP 0013/0015 읽기 호환
         info = {}
         for r in (await c.execute(sa.text(
             "SELECT table_name, column_name, is_nullable, data_type, udt_name FROM information_schema.columns "
             "WHERE table_schema = current_schema() AND table_name <> 'alembic_version'"))).all():
             info.setdefault(r[0], {})[r[1]] = r
-        assert set(info) == set(bf.TABLE_ORDER) | AUTH_TABLES                     # 인증 3개는 장부 20개와 분리
+        assert set(info) == set(bf.TABLE_ORDER) | AUTH_TABLES                     # 인증 3개는 장부 21개와 분리
         for t in AUTH_TABLES:
             assert set(info[t]) == set(AUTH_COLUMNS[t]), t
         kind_to_pg = {"bool": {"boolean"}, "date": {"date"}, "dt": {"timestamp with time zone"},
@@ -264,7 +271,7 @@ async def test_full_roundtrip_every_row_id_relation_and_computed_result(dbs, cli
     await seed(dbs.engines["src"], rows)
     z = await download(client)
     f = zipfile.ZipFile(io.BytesIO(z))
-    assert len(f.namelist()) == 21 and "manifest.json" in f.namelist()
+    assert len(f.namelist()) == 22 and "manifest.json" in f.namelist()
 
     pv = await preview(client, z)
     assert pv.status_code == 200, pv.text
@@ -273,7 +280,7 @@ async def test_full_roundtrip_every_row_id_relation_and_computed_result(dbs, cli
     rs = await restore(client, z, body["confirm_token"])
     assert rs.status_code == 200 and rs.json()["status"] == "restored", rs.text
 
-    # (1) 20개 테이블의 모든 원시 열·ID·관계가 동일
+    # (1) 21개 테이블의 모든 원시 열·ID·관계가 동일
     assert await raw_tables(dbs.engines["src"]) == await raw_tables(dbs.engines["tgt"])
     assert await digests(dbs.engines["src"]) == await digests(dbs.engines["tgt"])
     # 원래 ID 보존(연속이 아닌 5,9,77 참조 포함)
@@ -290,6 +297,13 @@ async def test_full_roundtrip_every_row_id_relation_and_computed_result(dbs, cli
         "kind": "expense", "amount": 1_234, "occurred_on": "2026-12-10", "account_id": 1, "category_id": 1, "merchant": "복원 후"})
     assert r.status_code == 201, r.text
     assert r.json()["id"] > max(1000 + 1499, 77)
+    got_recs = (await raw_tables(dbs.engines["tgt"]))["account_reconciliations"]
+    assert got_recs == rows["account_reconciliations"]
+    async with dbs.engines["tgt"].begin() as conn:
+        new_rec = (await conn.execute(sa.text(
+            "INSERT INTO account_reconciliations (account_id, kind, observed_balance, book_balance_before, delta, reason, request_key, created_at) "
+            "VALUES (1, 'check', 0, 0, 0, '', 'after-restore', now()) RETURNING id"))).scalar_one()
+    assert new_rec > max(r[0] for r in got_recs)
     # (4) 같은 알림 재수신은 거래를 만들지 않는다(중복방지 키 보존)
     before = (await counts(dbs.engines["tgt"]))["transactions"]
     r = await client.post(f"{BASE}/ingestion/notifications", headers=H("tgt"), json={
@@ -940,17 +954,17 @@ async def test_zip_roundtrip_head_to_head_new_contract(monkeypatch, src_rev, tgt
     async with _open_dbs(src_rev, tgt_rev) as d, _with_client(d, monkeypatch) as c:
         rows = seed_rows(bulk=20)
         await seed(d.engines["src"], rows)
-        assert await db_revisions(d.engines["src"]) == ["0015"]
+        assert await db_revisions(d.engines["src"]) == ["0016"]
         z = await download(c)
         mf = json.loads(_members(z)["manifest.json"])
-        assert mf["format_version"] == 1 and mf["schema_revision"] == "0015"
+        assert mf["format_version"] == 1 and mf["schema_revision"] == "0016"
         assert sorted(_members(z)) == sorted(["manifest.json"] + [f"{t}.csv" for t in bf.TABLE_ORDER])
         pv = await preview(c, z)
         assert pv.status_code == 200, pv.text
         rs = await restore(c, z, pv.json()["confirm_token"])
         assert rs.status_code == 200 and rs.json()["status"] == "restored", rs.text
         assert await raw_tables(d.engines["src"]) == await raw_tables(d.engines["tgt"])
-        assert await db_revisions(d.engines["tgt"]) == ["0015"]      # 리비전을 위장·변경하지 않음
+        assert await db_revisions(d.engines["tgt"]) == ["0016"]      # 리비전을 위장·변경하지 않음
         z2 = await download(c, "tgt")
         a, b = _members(z), _members(z2)
         assert {k: v for k, v in a.items() if k != "manifest.json"} == {k: v for k, v in b.items() if k != "manifest.json"}
@@ -969,20 +983,20 @@ async def test_unknown_or_incomplete_db_revisions_are_refused_without_changes(db
         assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
         assert await counts(tgt) == before
 
-    for bad in ("0012", "0013", "0014", "0016", "0099", "0015 ", "9999", ""):
+    for bad in ("0012", "0013", "0014", "0015", "0099", "0016 ", "9999", ""):
         async with tgt.begin() as c:
             await c.execute(sa.text("UPDATE alembic_version SET version_num = :v"), {"v": bad})
         await refused()
     async with tgt.begin() as c:                                                   # 복수 head
-        await c.execute(sa.text("UPDATE alembic_version SET version_num = '0015'"))
+        await c.execute(sa.text("UPDATE alembic_version SET version_num = '0016'"))
         await c.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0013')"))
     await refused()
     async with tgt.begin() as c:                                                   # head 없음
         await c.execute(sa.text("DELETE FROM alembic_version"))
     await refused()
     async with tgt.begin() as c:
-        await c.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0015')"))
-        await c.execute(sa.text("DROP TABLE owner_auth_limits"))                   # 0015 인데 인증 테이블 누락
+        await c.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('0016')"))
+        await c.execute(sa.text("DROP TABLE owner_auth_limits"))                   # 0016 인데 인증 테이블 누락
     await refused()
     async with tgt.begin() as c:
         await c.execute(sa.text("CREATE TABLE owner_auth_limits (id serial PRIMARY KEY, key varchar(64) UNIQUE NOT NULL, stamps text, updated_at timestamptz)"))
@@ -1006,7 +1020,7 @@ async def test_ledger_roundtrip_with_auth_rows_excludes_and_never_overwrites_aut
     assert src_auth != tgt_auth and all(tgt_auth[t] for t in AUTH_TABLES)
     z = await download(client)
     names = set(_members(z))
-    assert len(names) == 21 and not any(a in n for a in AUTH_TABLES for n in names)
+    assert len(names) == 22 and not any(a in n for a in AUTH_TABLES for n in names)
     assert b"a" * 64 not in b"".join(_members(z).values())          # 인증 해시가 ZIP 어디에도 없다
     pv = await preview(client, z)
     assert pv.status_code == 200, pv.text                          # 인증 행 때문에 '비어 있지 않음' 판정이 되지 않는다
@@ -1086,7 +1100,7 @@ async def test_new_zip_roundtrips_stored_statement_basis_exactly(dbs, client):
     await seed(dbs.engines["src"], rows)
     z = await download(client)
     pv = await preview(client, z)
-    assert pv.status_code == 200 and pv.json()["source_revision"] == "0015", pv.text
+    assert pv.status_code == 200 and pv.json()["source_revision"] == "0016", pv.text
     rs = await restore(client, z, pv.json()["confirm_token"])
     assert rs.status_code == 200, rs.text
     got = (await raw_tables(dbs.engines["tgt"]))["card_statements"]
@@ -1094,8 +1108,9 @@ async def test_new_zip_roundtrips_stored_statement_basis_exactly(dbs, client):
     assert await raw_tables(dbs.engines["src"]) == await raw_tables(dbs.engines["tgt"])
 
 
-async def test_legacy_0013_zip_restores_into_empty_0015_db_with_card_basis_and_flag(dbs, client):
+async def test_legacy_0013_zip_restores_into_empty_0016_db_with_card_basis_and_flag(dbs, client):
     rows = seed_rows(bulk=3)
+    rows["account_reconciliations"] = []
     legacy = bf.build_backup_zip(rows, NOW, legacy_contract=True)
     assert json.loads(_members(legacy)["manifest.json"])["schema_revision"] == "0013"
     before_auth = await auth_rows(dbs.engines["tgt"])
@@ -1109,65 +1124,38 @@ async def test_legacy_0013_zip_restores_into_empty_0015_db_with_card_basis_and_f
     assert [r[:-3] for r in got["card_statements"]] == [r[:-3] for r in rows["card_statements"]]
     assert {t: got[t] for t in bf.TABLE_ORDER if t != "card_statements"} == {t: rows[t] for t in bf.TABLE_ORDER if t != "card_statements"}
     assert await auth_rows(dbs.engines["tgt"]) == before_auth
-    z2 = await download(client, "tgt")                                     # 이후 내려받기는 새 0015 계약
-    assert json.loads(_members(z2)["manifest.json"])["schema_revision"] == "0015"
+    z2 = await download(client, "tgt")                                     # 이후 내려받기는 새 0016 계약
+    assert json.loads(_members(z2)["manifest.json"])["schema_revision"] == "0016"
 
 
 # ── 기존 0013/0014 DB: 옛 열 구성(0013 계약)으로 내보내기·복원이 계속 된다 ──────────────────────────────────
 
-def _rev_label(r: str) -> str:
-    return "0015" if r == "head" else r
-
-
-@pytest.mark.parametrize("src_rev,tgt_rev", [
-    ("0013", "0013"), ("0014", "0014"), ("0013", "0014"), ("0014", "0013"), ("0013", "head"), ("0014", "head"),
-])
-async def test_old_db_revisions_export_and_restore_with_their_real_columns(monkeypatch, src_rev, tgt_rev):
-    async with _open_dbs(src_rev, tgt_rev) as d, _with_client(d, monkeypatch) as c:
-        rows = seed_rows(bulk=20)
-        await seed(d.engines["src"], rows, legacy_statements=True)           # 0013/0014 DB 에는 명세서 기준 열이 없다
-        if src_rev == "0014":
+@pytest.mark.parametrize("old", ["0013", "0014", "0015"])
+async def test_old_db_revisions_reject_download_preview_and_restore_without_changes(monkeypatch, old):
+    async with _open_dbs(old, old) as d, _with_client(d, monkeypatch) as c:
+        rows = seed_rows(bulk=3)
+        await seed(d.engines["src"], rows, legacy_statements=old != "0015", source_revision=old)
+        if old != "0013":
             await seed_auth(d.engines["src"], "a")
-        if tgt_rev != "0013":
             await seed_auth(d.engines["tgt"], "b")
-        auth_before = await auth_rows(d.engines["tgt"]) if tgt_rev != "0013" else None
-        z = await download(c)
-        mf = json.loads(_members(z)["manifest.json"])
-        assert mf["schema_revision"] == "0013"                               # 구형 DB 는 0013 계약 파일을 만든다
-        st_cols = next(t["columns"] for t in mf["tables"] if t["name"] == "card_statements")
-        assert st_cols == list(bf.LEGACY_STATEMENT_SPEC.names)
-        pv = await preview(c, z)
-        assert pv.status_code == 200 and pv.json()["source_revision"] == "0013", pv.text
-        rs = await restore(c, z, pv.json()["confirm_token"])
-        assert rs.status_code == 200 and rs.json()["status"] == "restored", rs.text
-        assert await db_revisions(d.engines["tgt"]) == [_rev_label(tgt_rev)]    # 리비전을 위장·변경하지 않음
-        if tgt_rev == "head":
-            got = await raw_tables(d.engines["tgt"])
-            card = got["cards"][0]
-            assert [r[-3:] for r in got["card_statements"]] == [(card[2], card[3], True)]    # 이관 값 + 이관 표시
-            assert [r[:-3] for r in got["card_statements"]] == [r[:-3] for r in rows["card_statements"]]
-            assert {t: got[t] for t in bf.TABLE_ORDER if t != "card_statements"} == {t: rows[t] for t in bf.TABLE_ORDER if t != "card_statements"}
-        else:
-            assert await legacy_tables(d.engines["src"]) == await legacy_tables(d.engines["tgt"])
-            z2 = await download(c, "tgt")
-            a, b = _members(z), _members(z2)
-            assert {k: v for k, v in a.items() if k != "manifest.json"} == {k: v for k, v in b.items() if k != "manifest.json"}
-        if auth_before is not None:
-            assert await auth_rows(d.engines["tgt"]) == auth_before          # 인증 행은 복원에 섞이지 않는다
-
-
-@pytest.mark.parametrize("old", ["0013", "0014"])
-async def test_new_0015_contract_zip_is_refused_by_old_db_without_any_change(monkeypatch, old):
-    """명세서 계좌 기준을 담은 0015 파일을 그 열이 없는 DB 에 넣으면 기준이 조용히 사라지므로 거절한다."""
-    async with _open_dbs("head", old) as d, _with_client(d, monkeypatch) as c:
-        await seed(d.engines["src"], _statement_rows_with_basis(seed_rows()))
-        z = await download(c)
-        assert json.loads(_members(z)["manifest.json"])["schema_revision"] == "0015"
-        before = await legacy_tables(d.engines["tgt"])
+        src_before, tgt_before = await legacy_tables(d.engines["src"], old), await legacy_tables(d.engines["tgt"], old)
+        seq_before = {which: await seq_state(d.engines[which], source_revision=old) for which in ("src", "tgt")}
+        auth_before = await auth_rows(d.engines["tgt"]) if old != "0013" else None
+        z = bf.build_backup_zip(rows, NOW)
+        r = await c.get(f"{BASE}/backups/download", headers=H("src"))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
         r = await preview(c, z)
         assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
-        assert await legacy_tables(d.engines["tgt"]) == before == {t: [] for t in bf.TABLE_ORDER}
-        assert await db_revisions(d.engines["tgt"]) == [old]
+        token = svc.make_token(bf.read_backup(z).file_sha256, "x", "y")
+        r = await restore(c, z, token)
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
+        assert await legacy_tables(d.engines["src"], old) == src_before
+        assert await legacy_tables(d.engines["tgt"], old) == tgt_before
+        for which in ("src", "tgt"):
+            assert await db_revisions(d.engines[which]) == [old]
+            assert await seq_state(d.engines[which], source_revision=old) == seq_before[which]
+        if auth_before is not None:
+            assert await auth_rows(d.engines["tgt"]) == auth_before
 
 
 @pytest.mark.parametrize("claimed", ["0013", "0014", "0015"])
@@ -1181,3 +1169,71 @@ async def test_revision_label_must_match_the_real_column_layout(monkeypatch, cla
         assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
         r = await preview(c, bf.build_backup_zip(sample_rows(), NOW), "src")
         assert r.status_code == 409 and r.json()["detail"]["code"] == "schema_mismatch", r.text
+
+
+@pytest.mark.parametrize("revision", ["0013", "0015"])
+async def test_golden_old_zip_restores_to_0016_with_empty_reconciliations(dbs, client, revision):
+    data = (Path(__file__).parent / "fixtures" / f"reconciliation-baseline-source-{revision}.zip").read_bytes()
+    parsed = bf.read_backup(data)
+    await seed_auth(dbs.engines["tgt"], "b")
+    auth_before = await auth_rows(dbs.engines["tgt"])
+    pv = await preview(client, data)
+    assert pv.status_code == 200 and pv.json()["source_revision"] == revision, pv.text
+    result = await restore(client, data, pv.json()["confirm_token"])
+    assert result.status_code == 200, result.text
+    restored = await raw_tables(dbs.engines["tgt"])
+    assert restored == parsed.rows and restored["account_reconciliations"] == []
+    assert await db_revisions(dbs.engines["tgt"]) == ["0016"]
+    assert await auth_rows(dbs.engines["tgt"]) == auth_before
+    assert bf.read_backup(await download(client, "tgt")).source_revision == "0016"
+
+
+async def assert_waiting_on_financial_lock_before_table_locks(engine, pid, holder_pid):
+    """Observe the real backend's ungranted advisory lock, not elapsed task timing."""
+    async def observe():
+        async with engine.connect() as conn:
+            while True:
+                waiting = (await conn.execute(sa.text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=:pid "
+                    "AND locktype='advisory' AND NOT granted)"), {"pid": pid})).scalar_one()
+                if waiting:
+                    blockers = (await conn.execute(sa.text("SELECT pg_blocking_pids(:pid)"), {"pid": pid})).scalar_one()
+                    assert holder_pid in blockers
+                    finance_locks = (await conn.execute(sa.text(
+                        "SELECT c.relname, l.mode, l.granted FROM pg_locks l "
+                        "JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace "
+                        "WHERE l.pid=:pid AND n.nspname=current_schema() "
+                        "AND c.relname = ANY(CAST(:tables AS text[]))"),
+                        {"pid": pid, "tables": list(bf.TABLE_ORDER)})).all()
+                    assert finance_locks == [], finance_locks
+                    return
+                await asyncio.sleep(0.01)
+    await asyncio.wait_for(observe(), 3)
+
+
+async def test_restore_waits_for_financial_lock_before_any_financial_table_lock(dbs, client, monkeypatch):
+    from app.services.financial_lock_service import acquire_financial_lock
+    await seed(dbs.engines["src"], seed_rows())
+    data = await download(client)
+    token = (await preview(client, data)).json()["confirm_token"]
+    pid_ready = asyncio.get_running_loop().create_future()
+    original = svc.acquire_financial_lock
+
+    async def capture_pid(session):
+        pid = (await session.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one()
+        pid_ready.set_result(pid)
+        await original(session)
+    monkeypatch.setattr(svc, "acquire_financial_lock", capture_pid)
+    async with dbs.session("tgt") as holder:
+        await acquire_financial_lock(holder)
+        holder_pid = (await holder.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one()
+        task = asyncio.create_task(restore(client, data, token))
+        try:
+            pid = await asyncio.wait_for(pid_ready, 3)
+            await assert_waiting_on_financial_lock_before_table_locks(dbs.engines["tgt"], pid, holder_pid)
+            assert not task.done()
+        finally:
+            await holder.rollback()
+            result = await asyncio.wait_for(task, 10)
+    assert result.status_code == 200, result.text
+    assert await raw_tables(dbs.engines["tgt"]) == await raw_tables(dbs.engines["src"])

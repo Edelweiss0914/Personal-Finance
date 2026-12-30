@@ -79,9 +79,9 @@ def session_headers(csrf: str, **extra) -> dict:
     return {"Origin": ORIGIN, "X-CSRF-Token": csrf, **extra}
 
 
-async def seq_values(engine) -> dict:
+async def seq_values(engine, source_revision="0016") -> dict:
     """테이블별 (시퀀스 last_value, is_called, 시퀀스 relfilenode). 테이블 relfilenode 는 TRUNCATE 가 바꾸므로 제외."""
-    st = await seq_state(engine)
+    st = await seq_state(engine, source_revision=source_revision)
     return {t: (v[0], v[1], v[3]) for t, v in st.items()}
 
 
@@ -91,7 +91,7 @@ async def revisions(engine) -> list:
 
 
 async def world(engine, *, limits: bool = True) -> dict:
-    """삭제 시험의 '변경 없음' 비교용 전체 상태: 20표 전체 열, 시퀀스, 인증 3표, 리비전.
+    """삭제 시험의 '변경 없음' 비교용 전체 상태: 21표 전체 열, 시퀀스, 인증 3표, 리비전.
     limits=False 는 소유자 세션 시험용: 인증 API 호출 자체가 owner_auth_limits(요청 한도 카운터)를 갱신하므로 그 표만 뺀다."""
     auth = await auth_rows(engine)
     if not limits:
@@ -217,7 +217,8 @@ async def test_preview_is_read_only_and_reports_all_twenty_counts(dbs, client):
     r = await key_preview(client)
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.text
     j = r.json()
-    assert j["status"] == "ok" and set(j["tables"]) == set(bf.TABLE_ORDER) and len(j["tables"]) == 20
+    assert j["status"] == "ok" and set(j["tables"]) == set(bf.TABLE_ORDER) and len(j["tables"]) == 21
+    assert j["tables"]["account_reconciliations"] == 4
     assert j["tables"] == await counts(e) and j["total_rows"] == sum(j["tables"].values()) > 20
     assert j["no_change"] is False and j["expires_in_seconds"] > 0 and j["confirm_token"]
     assert log.writes() == [] and await world(e) == before
@@ -233,9 +234,9 @@ async def test_normal_reset_empties_all_twenty_and_preserves_auth_revision_and_s
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.text
     j = r.json()
     assert j["status"] == "cleared" and j["tables"] == n and j["total_rows"] == sum(n.values())
-    assert all(v == 0 for v in (await counts(e)).values()) and len(await counts(e)) == 20
+    assert all(v == 0 for v in (await counts(e)).values()) and len(await counts(e)) == 21
     after = await world(e)
-    assert after["auth"] == before["auth"] and after["rev"] == before["rev"] == ["0015"] and after["seq"] == before["seq"]
+    assert after["auth"] == before["auth"] and after["rev"] == before["rev"] == ["0016"] and after["seq"] == before["seq"]
     # 삭제 뒤 새 행은 이어진 번호를 받는다(번호 재사용 없음).
     async with e.connect() as c:
         nxt = (await c.execute(sa.text("SELECT nextval(pg_get_serial_sequence('\"categories\"', 'id'))"))).scalar_one()
@@ -389,7 +390,7 @@ async def test_failure_after_actual_truncate_rolls_back_exactly(dbs, client, mon
     assert "reset_truncated" in seen and ("in_txn_count", 0) in seen, seen
     d = r.json()["detail"]
     assert r.status_code == 500 and d["code"] == "reset_failed" and "SECRET" not in r.text and "변경된 내용은 없습니다" in d["message"], r.text
-    assert await world(e) == before                                                  # 20표 전체 열·시퀀스·인증·리비전 모두 그대로
+    assert await world(e) == before                                                  # 21표 전체 열·시퀀스·인증·리비전 모두 그대로
     tok2 = (await key_preview(client)).json()["confirm_token"]                       # 같은 상태에서 새 미리보기로 정상 삭제 가능
     assert (await key_reset(client, tok2)).status_code == 200
 
@@ -673,33 +674,96 @@ async def test_reset_token_from_before_restore_cannot_clear_the_restored_ledger(
     assert await world(dbs.engines["src"]) == before
 
 
-# ── 기존 0014 DB(명세서 기준 열 없음)의 reset 지원 / 인증 없는 0013 은 거절 ────────────────────────────
-
-async def test_reset_works_on_0014_db_using_its_real_columns_and_preserves_auth_and_revision(monkeypatch):
+@pytest.mark.parametrize("old", ["0013", "0014", "0015"])
+async def test_reset_rejects_old_db_without_changing_ledger_auth_sequences_or_revision(monkeypatch, old):
     monkeypatch.setattr(config_module.settings, "OWNER_AUTH_ENABLED", False)
-    async with _open_dbs("0014", "0014") as d, _with_client(d, monkeypatch) as c:
+    async with _open_dbs(old, old) as d, _with_client(d, monkeypatch) as c:
         e = d.engines["src"]
-        await seed(e, seed_rows(bulk=3), legacy_statements=True)
-        await seed_auth(e)
-        auth_before, rev_before, seq_before = await auth_rows(e), await revisions(e), await seq_values(e)
-        n = {t: len(v) for t, v in (await legacy_tables(e)).items()}
-        pv = await key_preview(c)
-        assert pv.status_code == 200 and pv.json()["tables"] == n and pv.json()["total_rows"] > 20, pv.text
-        r = await key_reset(c, pv.json()["confirm_token"])
-        assert r.status_code == 200 and r.json()["status"] == "cleared" and r.json()["tables"] == n, r.text
-        assert all(v == 0 for v in (await counts(e)).values())
-        assert await auth_rows(e) == auth_before and await revisions(e) == rev_before == ["0014"] and await seq_values(e) == seq_before
-
-
-async def test_reset_is_not_opened_for_0013_without_auth_tables(monkeypatch):
-    monkeypatch.setattr(config_module.settings, "OWNER_AUTH_ENABLED", False)
-    async with _open_dbs("0013", "0013") as d, _with_client(d, monkeypatch) as c:
-        e = d.engines["src"]
-        await seed(e, seed_rows(bulk=3), legacy_statements=True)
-        before = {"rows": await legacy_tables(e), "seq": await seq_values(e), "rev": await revisions(e)}
+        await seed(e, seed_rows(bulk=3), legacy_statements=old != "0015", source_revision=old)
+        if old != "0013":
+            await seed_auth(e)
+        async def snapshot():
+            return {"rows": await legacy_tables(e, old), "seq": await seq_values(e, source_revision=old),
+                    "auth": await auth_rows(e) if old != "0013" else None, "rev": await revisions(e)}
+        before = await snapshot()
         r = await key_preview(c)
         assert r.status_code == 409 and code_of(r) in ("unsupported_structure", "schema_mismatch"), r.text
-        forged = rs().make_token("pg:finance_backup_test:x", "m", rev="0013")           # 0013 용 토큰을 만들어도 받아 주지 않는다
+        forged = rs().make_token("pg:finance_backup_test:x", "m", rev=old)
         r = await key_reset(c, forged)
         assert r.status_code == 400 and code_of(r) == "bad_token", r.text
-        assert {"rows": await legacy_tables(e), "seq": await seq_values(e), "rev": await revisions(e)} == before
+        assert await snapshot() == before
+
+
+async def test_reset_waits_for_financial_lock_before_any_financial_table_lock(dbs, client, monkeypatch):
+    from app.services.financial_lock_service import acquire_financial_lock
+    from tests.test_backup_postgresql import assert_waiting_on_financial_lock_before_table_locks
+    await seeded(dbs)
+    engine = dbs.engines["src"]
+    before = await world(engine)
+    token = (await key_preview(client)).json()["confirm_token"]
+    pid_ready = asyncio.get_running_loop().create_future()
+    original = rs().acquire_financial_lock
+
+    async def capture_pid(session):
+        pid_ready.set_result((await session.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one())
+        await original(session)
+    monkeypatch.setattr(rs(), "acquire_financial_lock", capture_pid)
+    async with dbs.session("src") as holder:
+        await acquire_financial_lock(holder)
+        holder_pid = (await holder.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one()
+        task = asyncio.create_task(key_reset(client, token))
+        try:
+            pid = await asyncio.wait_for(pid_ready, 3)
+            await assert_waiting_on_financial_lock_before_table_locks(engine, pid, holder_pid)
+            assert not task.done()
+        finally:
+            await holder.rollback()
+            result = await asyncio.wait_for(task, 10)
+    assert result.status_code == 200, result.text
+    after = await world(engine)
+    assert all(not rows for rows in after["rows"].values())
+    assert after["auth"] == before["auth"] and after["seq"] == before["seq"] and after["rev"] == before["rev"]
+
+
+async def test_restore_waits_for_reset_then_rejects_old_empty_target_token(dbs, client, monkeypatch):
+    from tests.test_backup_postgresql import assert_waiting_on_financial_lock_before_table_locks
+    await seed(dbs.engines["src"], seed_rows())
+    data = await download(client)
+    old_restore_token = (await preview(client, data)).json()["confirm_token"]
+    await seed(dbs.engines["tgt"], seed_rows())
+    await seed_auth(dbs.engines["tgt"], "b")
+    engine = dbs.engines["tgt"]
+    auth_before = await auth_rows(engine)
+    reset_token = (await key_preview(client, "tgt")).json()["confirm_token"]
+    locked = asyncio.get_running_loop().create_future()
+    restore_pid = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+    original = bs_service.acquire_financial_lock
+
+    async def hold_reset(name, conn=None):
+        if name == "reset_locked":
+            locked.set_result((await conn.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one())
+            await release.wait()
+
+    async def capture_restore(session):
+        restore_pid.set_result((await session.execute(sa.text("SELECT pg_backend_pid()"))).scalar_one())
+        await original(session)
+    monkeypatch.setattr(rs(), "_checkpoint", hold_reset)
+    monkeypatch.setattr(bs_service, "acquire_financial_lock", capture_restore)
+    reset_task = asyncio.create_task(key_reset(client, reset_token, "tgt"))
+    restore_task = None
+    try:
+        holder_pid = await asyncio.wait_for(locked, 3)
+        restore_task = asyncio.create_task(restore(client, data, old_restore_token))
+        pid = await asyncio.wait_for(restore_pid, 3)
+        await assert_waiting_on_financial_lock_before_table_locks(engine, pid, holder_pid)
+        assert not restore_task.done()
+    finally:
+        release.set()
+        reset_result = await asyncio.wait_for(reset_task, 10)
+        restore_result = await asyncio.wait_for(restore_task, 10) if restore_task is not None else None
+    assert reset_result.status_code == 200, reset_result.text
+    assert restore_result is not None
+    assert restore_result.status_code == 409 and code_of(restore_result) == "state_changed", restore_result.text
+    assert all(n == 0 for n in (await counts(engine)).values())
+    assert await auth_rows(engine) == auth_before

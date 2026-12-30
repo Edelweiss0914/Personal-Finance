@@ -63,13 +63,13 @@ class JunitChecks(unittest.TestCase):
 
     def test_all_pg_modules_are_required(self):
         cases = ''.join(f'<testcase classname="tests.{name}.TestCase" name="works"/>' for name in CHECKER.REQUIRED_PG_MODULES)
-        self.assertEqual(CHECKER.validate_report(self.report(f'<testsuite>{cases}</testsuite>'), require_pg=True), 5)
+        self.assertEqual(CHECKER.validate_report(self.report(f'<testsuite>{cases}</testsuite>'), require_pg=True), len(CHECKER.REQUIRED_PG_MODULES))
         with self.assertRaises(ValueError):
             CHECKER.validate_report(self.report('<testsuite><testcase classname="tests.test_backup_postgresql"/></testsuite>'), require_pg=True)
 
     def test_pg_file_attribute_and_prefixed_path_are_supported(self):
         cases = ''.join(f'<testcase classname="TestClass" file="backend/tests/{name}.py"/>' for name in CHECKER.REQUIRED_PG_MODULES)
-        self.assertEqual(CHECKER.validate_report(self.report(f'<testsuite>{cases}</testsuite>'), require_pg=True), 5)
+        self.assertEqual(CHECKER.validate_report(self.report(f'<testsuite>{cases}</testsuite>'), require_pg=True), len(CHECKER.REQUIRED_PG_MODULES))
 
     def test_similar_module_name_cannot_satisfy_pg_requirement(self):
         cases = ''.join(f'<testcase classname="tests.{name}_fake"/>' for name in CHECKER.REQUIRED_PG_MODULES)

@@ -175,6 +175,7 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
     { title: '계좌명', dataIndex: 'name', key: 'name', render: (v: string) => <Text strong>{v}</Text> },
     { title: '종류', dataIndex: 'kind', key: 'kind', render: (v: string) => <Tag>{KIND_LABELS[v] ?? v}</Tag> },
     { title: '잔액', dataIndex: 'balance', key: 'balance', align: 'right' as const, render: (v: number) => fmt(v) },
+    { title: '조정 누계', dataIndex: 'reconciliation_adjustment_total', key: 'adjustment_total', align: 'right' as const, render: (v: number | undefined) => fmt(v ?? 0) },
     { title: '개설일', dataIndex: 'opening_date', key: 'opening_date' },
     {
       title: '자유 사용 가능액', dataIndex: 'include_in_spendable', key: 'include_in_spendable',
@@ -296,8 +297,20 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
               </Form.Item>
             </>
           )}
-          <Form.Item name="opening_balance" label="초기 잔액 (원)" initialValue={0}>
-            <InputNumber style={{ width: '100%' }} />
+          <Form.Item
+            name="opening_balance"
+            label="초기 잔액 (원)"
+            initialValue={0}
+            extra={
+              editTarget?.has_reconciliation_adjustments
+                ? '조정 내역이 있어 초기 잔액을 변경할 수 없습니다. 잔액 기록을 보존하기 위해 개설 잔액은 그대로 유지됩니다.'
+                : undefined
+            }
+          >
+            <InputNumber
+              style={{ width: '100%' }}
+              disabled={submitting || !!editTarget?.has_reconciliation_adjustments}
+            />
           </Form.Item>
           <Form.Item
             name="include_in_spendable"

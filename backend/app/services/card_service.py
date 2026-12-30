@@ -711,6 +711,7 @@ async def add_statement_item(db: AsyncSession, statement_id: int, transaction_id
 
 async def record_payment(db: AsyncSession, statement_id: int, data: StatementPaymentCreate) -> CardStatementRead:
     try:
+        await transaction_service.acquire_financial_lock(db)
         return await _record_payment(db, statement_id, data)
     except BaseException:
         await db.rollback()

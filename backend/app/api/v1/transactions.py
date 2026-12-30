@@ -33,6 +33,7 @@ async def create_transaction(data: TransactionCreate, response: Response, db: As
 
 @router.patch("/transactions/{tx_id}", response_model=TransactionRead)
 async def update_transaction(tx_id: int, data: TransactionUpdate, db: AsyncSession = Depends(get_db)):
+    await transaction_service.acquire_financial_lock(db)
     tx = await transaction_service.get_transaction(db, tx_id)
     if not tx:
         raise HTTPException(status_code=404, detail="Transaction not found")

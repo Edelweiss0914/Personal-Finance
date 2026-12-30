@@ -115,7 +115,7 @@ async def preview_backup(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.post("/reset-preview")
 async def reset_preview(db: AsyncSession = Depends(get_db)):
-    """전체 장부 삭제 미리보기. 쓰지 않으며 20개 테이블 건수와 삭제 전용 확인 토큰을 돌려준다."""
+    """전체 장부 삭제 미리보기. 쓰지 않으며 현재 금융 테이블 건수와 삭제 전용 확인 토큰을 돌려준다."""
     try:
         result = await ledger_reset_service.preview_reset(db)
     except BackupError as e:

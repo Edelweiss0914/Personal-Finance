@@ -12,6 +12,10 @@ export interface ApiAccount {
   balance: number;
   /** D031: 자유 사용 가능액에 포함할 계좌. 서버 기본 false, 카드 계좌는 true로 저장할 수 없다(422). */
   include_in_spendable?: boolean;
+  /** A0016: 대조 조정 누계 (수입·지출이 아니며 구 응답에서는 생략될 수 있음) */
+  reconciliation_adjustment_total?: number;
+  /** A0016: 이 계좌에 조정 내역이 하나 이상 존재하면 true */
+  has_reconciliation_adjustments?: boolean;
 }
 
 export interface ApiCategory {

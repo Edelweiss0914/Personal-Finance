@@ -37,6 +37,8 @@ class AccountRead(BaseModel):
     note: str | None
     include_in_spendable: bool = False
     created_at: datetime
-    balance: int  # computed from ledger
+    balance: int
+    reconciliation_adjustment_total: int = 0
+    has_reconciliation_adjustments: bool = False
 
     model_config = {"from_attributes": True}

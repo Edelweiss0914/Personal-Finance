@@ -22,7 +22,7 @@ TRICKY = ["n:", "s:", "", " ", "  앞뒤 공백 ", "=1+1", "+cmd|' /C calc'!A0",
 
 
 def sample_rows() -> dict[str, list[tuple]]:
-    """모든 테이블이 비어 있지 않은 최소 합성 자료(참조·자체참조 포함)."""
+    """0015의 모든 테이블이 비어 있지 않은 합성 자료; 새 대조 이력은 빈 상태(참조·자체참조 포함)."""
     t = {n: [] for n in bf.TABLE_ORDER}
     created = NOW
     t["categories"] = [(1, "식비", "expense", True, True, 0), (4, TRICKY[3], "expense", False, False, 2)]
@@ -92,10 +92,10 @@ def _expect(zbytes: bytes, code: str):
     return ei.value
 
 
-# ── 계약: 20개 테이블·열·순서 ────────────────────────────────────────────────────────────────────
+# ── 계약: 21개 테이블·열·순서 ────────────────────────────────────────────────────────────────────
 
-async def test_contract_has_exactly_20_tables_and_all_model_columns():
-    assert len(bf.TABLE_ORDER) == 20 and set(bf.TABLE_ORDER) == set(bf.TABLES)
+async def test_contract_has_exactly_21_tables_and_all_model_columns():
+    assert len(bf.TABLE_ORDER) == 21 and set(bf.TABLE_ORDER) == set(bf.TABLES)
     from app.core.database import Base
     assert set(bf.TABLE_ORDER) == set(Base.metadata.tables)           # 모델의 모든 테이블이 대상(누락·추가 없음)
     for n, spec in bf.TABLES.items():
@@ -142,15 +142,15 @@ async def test_cells_use_null_and_string_prefixes_and_fixed_formats(good):
     assert ",s:s:," in tx and ",s:," in tx                      # 문자열 "s:" 는 s:s:, 빈 문자열은 s:, NULL 은 n:
     row = bf.encode_cell(bf.TABLES["categories"].cols[1], "=1+1")
     assert row == "s:=1+1"                                      # 수식처럼 보이는 문자열은 항상 s: 로 시작
-    assert json.loads(f["manifest.json"])["format_version"] == 1 and json.loads(f["manifest.json"])["schema_revision"] == "0015"
+    assert json.loads(f["manifest.json"])["format_version"] == 1 and json.loads(f["manifest.json"])["schema_revision"] == "0016"
     # naive 열은 시간대를 붙이지 않는다
     assert ",2026-12-04T01:02:03.000004\r\n" in f["purpose_funds.csv"].decode()
 
 
-async def test_zip_has_manifest_and_20_csv_even_if_empty():
+async def test_zip_has_manifest_and_21_csv_even_if_empty():
     z = bf.build_backup_zip({n: [] for n in bf.TABLE_ORDER}, NOW)
     f = _files(z)
-    assert len(f) == 21 and "manifest.json" in f
+    assert len(f) == 22 and "manifest.json" in f
     assert f["accounts.csv"].decode().count("\n") == 1                       # 헤더만
     assert bf.read_backup(z).counts == {n: 0 for n in bf.TABLE_ORDER}
 
@@ -436,13 +436,13 @@ async def test_token_is_bound_to_file_signature_and_expiry(good, api_key):
         config_module.settings.API_KEY = api_key
 
 
-# ── 호환 계약(CSV FORMAT 1 / 새 장부 schema 0015, 0013 ZIP 읽기 호환, DB 0015 명시 허용) ─────────────
+# ── 호환 계약(CSV FORMAT 1 / 새 장부 schema 0016, 0013/0015 ZIP 읽기 호환, DB 0016만 허용) ─────────────
 
 async def test_format_and_ledger_schema_contract_unchanged_and_db_revisions_explicit():
-    assert bf.FORMAT_VERSION == 1 and bf.SCHEMA_REVISION == "0015" and bf.LEGACY_SCHEMA_REVISION == "0013"
-    assert bf.ACCEPTED_DB_REVISIONS == ("0013", "0014", "0015")          # 구형 DB(명세서 기준 열 없음)도 0013 계약으로 지원
-    assert bf.LEGACY_DB_REVISIONS == ("0013", "0014") and bf.RESET_DB_REVISIONS == ("0014", "0015")   # 인증 없는 0013 은 reset 제외
-    assert len(bf.TABLE_ORDER) == 20
+    assert bf.FORMAT_VERSION == 1 and bf.SCHEMA_REVISION == "0016" and bf.LEGACY_SCHEMA_REVISION == "0013"
+    assert bf.ACCEPTED_DB_REVISIONS == ("0016",)
+    assert bf.RESET_DB_REVISIONS == ("0016",)
+    assert len(bf.TABLE_ORDER) == 21
 
 
 async def test_auth_state_is_outside_ledger_metadata_table_order_and_zip():
@@ -453,9 +453,9 @@ async def test_auth_state_is_outside_ledger_metadata_table_order_and_zip():
     assert not auth & set(Base.metadata.tables) and not auth & set(bf.TABLE_ORDER) and not auth & set(bf.TABLES)
     z = bf.build_backup_zip(sample_rows(), NOW)
     names = set(_files(z))
-    assert len(names) == 21 and not any(a in n for a in auth for n in names)
+    assert len(names) == 22 and not any(a in n for a in auth for n in names)
     m = json.loads(_files(z)["manifest.json"])
-    assert m["format_version"] == 1 and m["schema_revision"] == "0015" and {e["name"] for e in m["tables"]} == set(bf.TABLE_ORDER)
+    assert m["format_version"] == 1 and m["schema_revision"] == "0016" and {e["name"] for e in m["tables"]} == set(bf.TABLE_ORDER)
 
 
 async def test_zip_with_auth_table_entry_or_db_revision_label_is_rejected(good):
@@ -464,7 +464,7 @@ async def test_zip_with_auth_table_entry_or_db_revision_label_is_rejected(good):
     _expect(_zip(files), "bad_zip")
     files = _files(good)
     m = json.loads(files["manifest.json"])
-    m["schema_revision"] = "0014"                       # 장부 계약 버전은 0013(구형 읽기)·0015 만 허용(DB 리비전과 분리)
+    m["schema_revision"] = "0014"                       # 장부 계약은 0013/0015/0016; 인증 전용 0014는 ZIP 버전이 아님
     files["manifest.json"] = json.dumps(m).encode()
     _expect(_zip(files), "unsupported_version")
 
@@ -486,11 +486,11 @@ def test_legacy_0013_zip_is_read_and_statement_basis_filled_from_card():
     assert parsed.counts == bf.read_backup(bf.build_backup_zip(rows, NOW)).counts
 
 
-def test_new_0015_zip_roundtrips_statement_basis_exactly():
+def test_new_0016_zip_roundtrips_statement_basis_exactly():
     rows = sample_rows()
     rows["card_statements"] = [rows["card_statements"][0][:-3] + (1, 3, False)]    # 카드 현재 설정과 다른 저장 기준
     parsed = bf.read_backup(bf.build_backup_zip(rows, NOW))
-    assert parsed.source_revision == "0015" and parsed.rows["card_statements"] == rows["card_statements"]
+    assert parsed.source_revision == "0016" and parsed.rows["card_statements"] == rows["card_statements"]
 
 
 def test_legacy_zip_with_new_columns_or_new_zip_with_legacy_columns_is_rejected():

@@ -1,3 +1,4 @@
+from app.services.financial_lock_service import acquire_financial_lock
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,6 +80,7 @@ async def get_period(period_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.post("/{period_id}/close", response_model=BudgetPeriodRead)
 async def close_period(period_id: int, db: AsyncSession = Depends(get_db)):
+    await acquire_financial_lock(db)
     period = await budget_service.get_period(db, period_id)
     if not period:
         raise HTTPException(status_code=404, detail="예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")
@@ -113,6 +115,7 @@ class AllocationCreate(BaseModel):
 
 @router.post("/{period_id}/allocations", response_model=BudgetPeriodRead, status_code=201)
 async def add_allocation(period_id: int, data: AllocationCreate, db: AsyncSession = Depends(get_db)):
+    await acquire_financial_lock(db)
     period = await budget_service.get_period(db, period_id)
     if not period:
         raise HTTPException(status_code=404, detail="예산 기간을 찾을 수 없습니다. 삭제되었거나 잘못된 기간입니다.")

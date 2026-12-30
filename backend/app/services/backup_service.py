@@ -1,8 +1,8 @@
 """CSV 백업 내보내기·미리보기·복원 서비스.
 
-- 내보내기: PostgreSQL 읽기 전용 REPEATABLE READ 트랜잭션 하나에서 20개 테이블을 같은 시점으로 읽는다.
+- 내보내기: PostgreSQL 읽기 전용 REPEATABLE READ 트랜잭션 하나에서 21개 테이블을 같은 시점으로 읽는다.
 - 미리보기: 쓰지 않는다(PostgreSQL 에서는 읽기 전용 트랜잭션). 서명된 확인 토큰을 돌려준다.
-- 복원: 단일 트랜잭션, 20개 테이블에 SHARE ROW EXCLUSIVE 잠금(일반 쓰기와 다른 복원을 모두 막음) 후
+- 복원: 단일 트랜잭션, 21개 테이블에 SHARE ROW EXCLUSIVE 잠금(일반 쓰기와 다른 복원을 모두 막음) 후
   스키마·빈 상태·미리보기 표식을 다시 검사하고, 명시 ID 로 테이블 단위 INSERT, 시퀀스 RESTART(트랜잭션
   안에서 롤백됨), 커밋 전 정규화 비교. 하나라도 실패하면 전부 롤백.
 오류에는 파일 본문·행 값·키·토큰을 넣지 않는다.
@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.services import backup_format as bf
+from app.services.financial_lock_service import acquire_financial_lock
 from app.services.backup_format import BackupError, TABLE_ORDER, TABLES
 
 TOKEN_TTL_SECONDS = 600
@@ -60,9 +61,7 @@ def _legacy_rev(rev: str) -> bool:
 
 
 async def _check_schema(conn) -> str:
-    """DB 리비전은 정확히 하나이며 0013/0014/0015(명시 허용)여야 한다. 리비전별 실제 열 구성을 정확히 검사한다:
-    0013/0014 는 card_statements 에 기준 3열이 없어야 하고 0015 는 있어야 한다. 인증 3개 테이블(ZIP 대상 아님)은
-    0014 이상에서 존재·열을 확인한다(0013 은 인증 없음). 그 밖(알 수 없는 리비전·복수 head)은 거절. 검사한 리비전을 돌려준다."""
+    """Require schema0016, exact financial columns and existing auth tables."""
     def inspect_all(sync_conn):
         insp = sa.inspect(sync_conn)
         if not insp.has_table("alembic_version"):
@@ -74,7 +73,7 @@ async def _check_schema(conn) -> str:
 
     rev, cols, auth = await conn.run_sync(inspect_all)
     if not rev or len(rev) != 1 or rev[0] not in bf.ACCEPTED_DB_REVISIONS:
-        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0013/0014/0015 와 다릅니다. 변경된 내용은 없습니다.", 409)
+        raise BackupError("schema_mismatch", "DB 스키마 리비전이 백업 형식이 지원하는 0016 과 다릅니다. 변경된 내용은 없습니다.", 409)
     legacy = _legacy_rev(rev[0])
     for t in TABLE_ORDER:
         if cols[t] != set(bf._spec_for(t, legacy).names):
@@ -238,10 +237,9 @@ def _not_empty_error(counts: dict[str, int]) -> BackupError:
 
 
 def _check_contract(parsed: bf.ParsedBackup, db_rev: str) -> None:
-    """0015 계약 파일(명세서 계좌 기준 포함)은 그 열이 없는 0013/0014 DB 에 넣을 수 없다(기준을 조용히 버리지 않는다).
-    0013 계약 파일은 0013/0014/0015 어느 DB 에도 읽어 넣을 수 있다(0015 는 이관 표시와 함께)."""
-    if _legacy_rev(db_rev) and parsed.source_revision != bf.LEGACY_SCHEMA_REVISION:
-        raise BackupError("schema_mismatch", "이 백업 파일은 명세서 계좌 기준(0015)을 담고 있어, 그 열이 없는 이 DB(0013/0014)에는 복원할 수 없습니다. 변경된 내용은 없습니다.", 409)
+    """Baseline A restores normalized supported archives only into schema0016."""
+    if db_rev != "0016" or parsed.source_revision not in bf.INPUT_SCHEMA_REVISIONS:
+        raise BackupError("schema_mismatch", "지원하지 않는 DB 또는 백업 리비전입니다. 변경된 내용은 없습니다.", 409)
 
 
 async def preview_backup(db: AsyncSession, data: bytes) -> dict:
@@ -333,6 +331,8 @@ async def restore_backup(db: AsyncSession, data: bytes, token: str) -> dict:
         conn = await _snapshot_conn(db, read_only_snapshot=False)
         _require_pg(conn, "복원")
         try:
+            await acquire_financial_lock(db)
+            await _check_schema(conn)
             await conn.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
             await conn.execute(sa.text(
                 "LOCK TABLE " + ", ".join(_q(t) for t in TABLE_ORDER) + " IN SHARE ROW EXCLUSIVE MODE"
@@ -359,10 +359,19 @@ async def restore_backup(db: AsyncSession, data: bytes, token: str) -> dict:
                 if not target_rows[t]:
                     continue
                 cols = ", ".join(_q(c) for c in bf._spec_for(t, legacy).names)
-                await conn.execute(
-                    sa.text(f"INSERT INTO {_q(t)} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{_q(t)}, CAST(:rows AS jsonb))"),
-                    {"rows": _json_rows(t, target_rows[t], legacy)},
-                )
+                batches = [target_rows[t]]
+                if t == "account_reconciliations":
+                    kind_idx = TABLES[t].names.index("kind")
+                    batches = [
+                        [r for r in target_rows[t] if r[kind_idx] != "reverse"],
+                        [r for r in target_rows[t] if r[kind_idx] == "reverse"],
+                    ]
+                for batch in batches:
+                    if batch:
+                        await conn.execute(
+                            sa.text(f"INSERT INTO {_q(t)} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{_q(t)}, CAST(:rows AS jsonb))"),
+                            {"rows": _json_rows(t, batch, legacy)},
+                        )
             await _checkpoint("restore_inserted")
             await _restart_sequences(conn, parsed)
             await _verify_restored(conn, parsed, legacy)

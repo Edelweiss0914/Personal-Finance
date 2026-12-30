@@ -431,9 +431,11 @@ async def tables_of(engine) -> set:
 
 
 async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guarded():
+    old_tables = set(bf.TABLE_ORDER) - {"account_reconciliations"}
+    assert len(old_tables) == 20
     async with _open_dbs("0013", "0013") as d:
         e = d.engines["src"]
-        assert await tables_of(e) == set(bf.TABLE_ORDER) | {"alembic_version"}           # 0013 에는 인증 테이블이 없다
+        assert await tables_of(e) == old_tables | {"alembic_version"}           # 0013 에는 인증 테이블이 없다
         await seed(e, seed_rows(bulk=50), legacy_statements=True)   # 0013 DB 에는 명세서 기준 열이 없다
         before = await legacy_tables(e)
         before_counts = {t: len(v) for t, v in before.items()}
@@ -442,7 +444,7 @@ async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guard
             await c.run_sync(lambda sc: _alembic_upgrade(sc, "0014"))                    # 실제 0013 → 0014
         async with e.connect() as c:
             assert (await c.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == ["0014"]
-        assert await tables_of(e) == set(bf.TABLE_ORDER) | AUTH_TABLES | {"alembic_version"}
+        assert await tables_of(e) == old_tables | AUTH_TABLES | {"alembic_version"}
         assert await legacy_tables(e) == before                                             # 장부 자료 열·행·ID 그대로
         for t in AUTH_TABLES:
             assert await scalar(e, f'SELECT count(*) FROM "{t}"') == 0
@@ -472,18 +474,19 @@ async def test_real_upgrade_0013_to_0014_preserves_ledger_and_downgrade_is_guard
             await c.execute(sa.text("DELETE FROM owner_auth_contexts"))
         async with e.begin() as c:
             await c.run_sync(lambda sc: _alembic_downgrade(sc, "0013"))
-        assert await tables_of(e) == set(bf.TABLE_ORDER) | {"alembic_version"} and await legacy_tables(e) == before
+        assert await tables_of(e) == old_tables | {"alembic_version"} and await legacy_tables(e) == before
         async with e.begin() as c:
             await c.run_sync(lambda sc: _alembic_upgrade(sc, "head"))
         assert await tables_of(e) >= AUTH_TABLES and await legacy_tables(e) == before
 
 
-async def test_head_is_0015_with_single_head_and_chain_0013_0014_0015():
+async def test_head_is_0016_with_single_head_and_chain_0013_0014_0015_0016():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0015"]
+    assert script.get_heads() == ["0016"]
+    assert script.get_revision("0016").down_revision == "0015"
     assert script.get_revision("0015").down_revision == "0014"
     assert script.get_revision("0014").down_revision == "0013"

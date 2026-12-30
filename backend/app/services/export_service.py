@@ -8,6 +8,7 @@ from app.models.budget import (
     BudgetCorrectionEvent, BudgetCorrectionOperation,
 )
 from app.models.purchase import PurchaseGoal
+from app.models.account_reconciliation import AccountReconciliation
 from app.services.account_service import get_balance
 from app.services.budget_correction_service import event_dict
 
@@ -112,6 +113,26 @@ async def export_all(db: AsyncSession) -> dict:
         for g in pg_result.scalars().all()
     ]
 
+    # Account reconciliations
+    rec_result = await db.execute(
+        select(AccountReconciliation).order_by(AccountReconciliation.id.asc())
+    )
+    reconciliations_data = [
+        {
+            "id": r.id,
+            "account_id": r.account_id,
+            "kind": r.kind,
+            "observed_balance": r.observed_balance,
+            "book_balance_before": r.book_balance_before,
+            "delta": r.delta,
+            "reason": r.reason,
+            "request_key": r.request_key,
+            "reverses_id": r.reverses_id,
+            "created_at": str(r.created_at),
+        }
+        for r in rec_result.scalars().all()
+    ]
+
     return {
         "exported_at": str(__import__("datetime").datetime.now(__import__("datetime").timezone.utc)),
         "accounts": accounts_data,
@@ -120,6 +141,7 @@ async def export_all(db: AsyncSession) -> dict:
         "budget_corrections": corrections_data,
         "budget_correction_entries": entries_data,
         "purchase_goals": goals_data,
+        "account_reconciliations": reconciliations_data,
     }
 
 
