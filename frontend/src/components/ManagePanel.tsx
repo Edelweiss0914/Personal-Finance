@@ -10,6 +10,7 @@ import { CardsManager } from './manage/CardsManager';
 import { SubscriptionsManager } from './manage/SubscriptionsManager';
 import { PurchaseGoalsManager } from './manage/PurchaseGoalsManager';
 import { BackupsManager } from './manage/BackupsManager';
+import { ObligationsManager } from './manage/ObligationsManager';
 
 interface Props {
   onChanged?: () => void | Promise<unknown>;
@@ -33,6 +34,7 @@ export function ManagePanel({ onChanged }: Props) {
     { key: 'cards',         label: '카드',       children: <CardsManager key={rk('cards')} onChanged={onChanged} /> },
     { key: 'subscriptions', label: '구독',       children: <SubscriptionsManager key={rk('subscriptions')} onChanged={onChanged} /> },
     { key: 'purchase-goals',label: '구매 목표',  children: <PurchaseGoalsManager key={rk('purchase-goals')} onChanged={onChanged} /> },
+    { key: 'obligations',   label: '의무',       children: <ObligationsManager key={rk('obligations')} onChanged={onChanged} /> },
     { key: 'backups',       label: '백업·복원',  children: <BackupsManager
       onRestored={() => { setRestoreVersion(v => v + 1); return onChanged?.(); }}
       onLedgerReset={() => { setRestoreVersion(v => v + 1); return onChanged?.(); }}
