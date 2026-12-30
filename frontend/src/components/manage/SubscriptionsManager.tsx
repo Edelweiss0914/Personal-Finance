@@ -7,6 +7,7 @@ import {
   linkPaymentPlan, unlinkPaymentPlan, getAllTransactions,
 } from '../../api';
 import { ApiError } from '../../api/client';
+import RecurringPlansBuilder from './RecurringPlansBuilder';
 import type { ApiPaymentPlan, ApiSubscription, ApiTransaction, PaymentPlanState } from '../../api/types';
 
 function fmt(n: number) { return n.toLocaleString('ko-KR') + '원'; }
@@ -235,10 +236,17 @@ function PaymentPlansSection({ subs, onChanged }: { subs: ApiSubscription[]; onC
           <strong>납부 예정</strong>
           {asOf && <span style={{ marginLeft: 8, color: '#888' }}>기준일 {asOf}</span>}
         </div>
-        <Button type="primary" icon={<PlusCircle size={14} />} onClick={openCreate}>납부 예정 추가</Button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <RecurringPlansBuilder subs={subs} onRefresh={async () => {
+            const ok = await load();
+            await onChanged?.();
+            if (!ok) throw new Error('refresh failed');
+          }} />
+          <Button type="primary" icon={<PlusCircle size={14} />} onClick={openCreate}>납부 예정 추가</Button>
+        </div>
       </div>
       <div style={{ color: '#888', fontSize: 12, marginBottom: 8 }}>
-        표시용 예정입니다. 장부·예산·합계에는 반영되지 않으며 날짜는 자동으로 옮기거나 다음 회차를 만들지 않습니다.
+        표시용 예정입니다. 장부·예산·합계에는 반영되지 않으며 날짜는 자동으로 옮기지 않습니다. 정기 회차는 미리보기 후 선택한 예정만 생성합니다.
         ‘미납(거래 미연결)’은 기한이 지났는데 연결된 거래가 없다는 표시이며 실제 은행 미납을 뜻하지 않습니다.
       </div>
       {loadError && (
