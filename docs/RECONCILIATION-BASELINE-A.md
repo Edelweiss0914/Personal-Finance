@@ -9,6 +9,7 @@ This is the read-compatible baseline for a later reconciliation feature, not the
 - Account responses add `reconciliation_adjustment_total` and `has_reconciliation_adjustments`. The UI displays the total without adding it again; opening balance editing is blocked after adjustment history, including zero-net reversed history.
 - GET `/api/v1/accounts/{id}/reconciliations`: newest IDs first, limit1..200(default50), optional before_id and request_key. Archived accounts can be read.
 - Existing account changes use the shared financial lock and re-read cached objects. Opening balance changes are rejected after adjust/reverse history; kind changes after any history. Other settings and no-op values remain supported.
+- Backup/reset confirmation screens include reconciliation row counts and deletion notices.
 - Backup/export/reset understand all reconciliation fields. Restores validate reversal account/kind/sign/order, safe integer ranges, duplicates and supported account kinds while preserving archived history.
 
 No reconciliation preview/create/reverse POST, PATCH or DELETE API or adjustment-writing UI is included. Synthetic tests insert fixture rows directly to prove this baseline can read data that the later B version will create.

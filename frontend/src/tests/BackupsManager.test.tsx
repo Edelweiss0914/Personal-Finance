@@ -1640,3 +1640,23 @@ describe('BackupsManager 전체 장부 삭제', () => {
     expect(m.resetLedger).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe('0016 reconciliation backup visibility', () => {
+  it('shows reconciliation rows in restore preview without writing', async () => {
+    await renderSettled(<BackupsManager />);
+    await previewed(zip(), mkPreview({schema_revision:'0016', tables:{...mkTables(), account_reconciliations:3}, total_rows:3}));
+    const row=within(screen.getByTestId('backup-preview')).getByText('계좌 대조·조정 이력').closest('tr')!;
+    expect(row).toHaveTextContent('3건');
+    expect(m.restoreBackup).not.toHaveBeenCalled();
+  });
+  it('shows reconciliation rows in reset preview before any deletion', async () => {
+    await renderSettled(<BackupsManager />);
+    m.previewLedgerReset.mockResolvedValueOnce({status:'ok',tables:{...mkTables(),account_reconciliations:2},total_rows:2,no_change:false,confirm_token:'synthetic-only',expires_in_seconds:600,message:'preview'});
+    fireEvent.click(screen.getByRole('button',{name:/삭제 대상 건수 확인/}));
+    const preview=await screen.findByTestId('ledger-reset-preview');
+    const row=within(preview).getByText('계좌 대조·조정 이력').closest('tr')!;
+    expect(row).toHaveTextContent('2건');
+    expect(m.resetLedger).not.toHaveBeenCalled();
+  });
+});

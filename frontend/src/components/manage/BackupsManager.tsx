@@ -15,6 +15,7 @@ const TABLE_LABELS: Record<string, string> = {
   budget_correction_events: '예산 정정 이벤트', budget_correction_entries: '예산 정정 항목',
   subscriptions: '구독', payment_plans: '납부 예정', purchase_goals: '구매 목표',
   purpose_funds: '목적자금', obligations: '납부 의무', ingestion_events: '알림 수신 이벤트',
+  account_reconciliations: '계좌 대조·조정 이력',
 };
 
 const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -489,7 +490,7 @@ export function BackupsManager({ onRestored, onLedgerReset }: {
         <Text strong>1. 백업 내려받기</Text>
         <div style={{ margin: '6px 0 8px' }}>
           <Text type="secondary">
-            전체 장부(20종)를 ZIP 파일 하나로 내려받습니다. 이 파일은 편집용이 아니며 민감한 재무정보를 담고 있으므로 비공개로 보관하세요.
+            전체 장부(대조·조정 이력 포함)를 ZIP 파일 하나로 내려받습니다. 이 파일은 편집용이 아니며 민감한 재무정보를 담고 있으므로 비공개로 보관하세요.
           </Text>
         </div>
         <Button onClick={handleDownload} disabled={downloading} loading={downloading}>백업 ZIP 내려받기</Button>
@@ -585,7 +586,7 @@ export function BackupsManager({ onRestored, onLedgerReset }: {
         <Text strong type="danger">3. 전체 장부 삭제 (위험)</Text>
         <div style={{ margin: '6px 0 8px' }}>
           <Text type="secondary">
-            계좌·카드·카테고리·거래·예산·목표·구독·알림 수신 기록 등 장부 20종을 모두 삭제합니다. 되돌릴 수 없습니다.
+            계좌·카드·카테고리·거래·예산·목표·구독·알림 수신·대조 이력 등 장부 자료를 모두 삭제합니다. 되돌릴 수 없습니다.
             이메일 인증·설정·백업 설정·DB 구조는 그대로 남습니다.
             삭제 전에 위 "1. 백업 내려받기"로 내려받은 백업을 따로 안전하게 보관해 두세요.
             삭제하는 동안에는 알림 전달(휴대폰 알림 수신)을 잠시 멈춰 두는 것을 권장합니다.
@@ -677,7 +678,7 @@ function ResetPreviewView({ preview }: { preview: LedgerResetPreview }) {
       <div>총 <Text strong>{preview.total_rows}건</Text> · 아직 아무것도 삭제되지 않았습니다. 약 {minutes}분 안에 진행해야 합니다.</div>
       {preview.no_change && (
         <div style={{ marginTop: 6 }}>
-          <Alert type="info" showIcon title="삭제할 장부 데이터가 없습니다." description="20종 항목이 모두 0건이라 삭제 단계는 열리지 않습니다." />
+          <Alert type="info" showIcon title="삭제할 장부 데이터가 없습니다." description="장부 항목이 모두 0건이라 삭제 단계는 열리지 않습니다." />
         </div>
       )}
       <table style={{ marginTop: 8, borderCollapse: 'collapse', fontSize: 13 }}>
@@ -721,7 +722,7 @@ function PreviewView({ preview }: { preview: BackupPreview }) {
           <Alert
             type="info"
             showIcon
-            title="이 백업은 20종 항목이 모두 0건입니다."
+            title="이 백업은 장부 항목이 모두 0건입니다."
             description="복원해도 장부에 바뀌는 내용이 없습니다(결과는 '변경 없음'으로 끝납니다)."
           />
         </div>
