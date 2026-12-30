@@ -17,7 +17,8 @@ import type {
 } from './types';
 
 // Accounts
-export const getAccounts = () => api.get<ApiAccount[]>('/accounts');
+export const getAccounts = (opts?: { includeInactive?: boolean }) =>
+  api.get<ApiAccount[]>(opts?.includeInactive ? '/accounts?include_inactive=true' : '/accounts');
 export const createAccount = (body: AccountCreate) => api.post<ApiAccount>('/accounts', body);
 export const updateAccount = (id: number, body: AccountUpdate) =>
   api.patch<ApiAccount>(`/accounts/${id}`, body);

@@ -26,8 +26,9 @@ async def create_account(db: AsyncSession, data: AccountCreate) -> Account:
     return account
 
 
-async def list_accounts(db: AsyncSession) -> list[Account]:
-    result = await db.execute(select(Account).where(Account.active == True))
+async def list_accounts(db: AsyncSession, include_inactive: bool = False) -> list[Account]:
+    stmt = select(Account) if include_inactive else select(Account).where(Account.active == True)
+    result = await db.execute(stmt)
     return list(result.scalars().all())
 
 

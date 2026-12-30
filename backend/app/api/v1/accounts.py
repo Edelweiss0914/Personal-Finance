@@ -8,8 +8,8 @@ router = APIRouter(prefix="/accounts", tags=["accounts"])
 
 
 @router.get("", response_model=list[AccountRead])
-async def list_accounts(db: AsyncSession = Depends(get_db)):
-    accounts = await account_service.list_accounts(db)
+async def list_accounts(include_inactive: bool = False, db: AsyncSession = Depends(get_db)):
+    accounts = await account_service.list_accounts(db, include_inactive=include_inactive)
     result = []
     for acc in accounts:
         balance = await account_service.get_balance(db, acc.id)

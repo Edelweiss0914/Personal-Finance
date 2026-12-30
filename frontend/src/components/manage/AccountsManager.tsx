@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
 
@@ -50,6 +50,8 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
   const [savedPending, setSavedPending] = useState(false);
   const [notifyFailed, setNotifyFailed] = useState(false);
 
+  const [includeInactive, setIncludeInactive] = useState(false);
+
   const mutatingRef = useRef(false);
   const loadSeqRef = useRef(0);
 
@@ -57,11 +59,11 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
   // 카드 계좌는 포함할 수 없다: 편집은 저장된 종류, 추가는 지금 고른 종류로 판단한다.
   const isCard = editTarget ? editTarget.kind === 'card' : watchedKind === 'card';
 
-  async function load(afterSave = false): Promise<boolean> {
+  const load = useCallback(async (afterSave = false): Promise<boolean> => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const data = await getAccounts();
+      const data = await getAccounts(includeInactive ? { includeInactive: true } : undefined);
       if (seq !== loadSeqRef.current) return false;
       setAccounts(data);
       setLoaded(true);
@@ -77,9 +79,9 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }
+  }, [includeInactive]);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [load]);
 
   async function notifyParent() {
     try {
@@ -103,7 +105,7 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
   }
 
   function openEdit(a: ApiAccount) {
-    if (!loaded || submitting || savedPending) return;
+    if (!a.active || !loaded || submitting || savedPending) return;
     setEditTarget(a);
     setSaveError(null);
     form.setFieldsValue({
@@ -145,7 +147,8 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
     }
   }
 
-  async function handleDeactivate(a: ApiAccount) {
+  async function handleSetActive(a: ApiAccount, active: boolean) {
+    if (a.active === active) return;
     if (mutatingRef.current || savedPending || !loaded || loading || loadError) return;
     mutatingRef.current = true;
     setSubmitting(true);
@@ -153,12 +156,12 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
     setLoadError(null);
     setNotifyFailed(false);
     try {
-      await updateAccount(a.id, { active: false });
+      await updateAccount(a.id, { active });
       setSavedPending(true);
       await load(true);
       await notifyParent();
     } catch {
-      setLoadError('비활성화하지 못했습니다. 잠시 후 다시 시도하세요.');
+      setLoadError(active ? '재활성화하지 못했습니다. 잠시 후 다시 시도하세요.' : '비활성화하지 못했습니다. 잠시 후 다시 시도하세요.');
     } finally {
       mutatingRef.current = false;
       setSubmitting(false);
@@ -178,13 +181,17 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
       render: (v: boolean | undefined) => v ? <Tag color="blue">포함</Tag> : <Text type="secondary">-</Text>,
     },
     {
+      title: '상태', key: 'status',
+      render: (_: unknown, record: ApiAccount) => record.active ? <Tag color="green">활성</Tag> : <Tag>보관</Tag>,
+    },
+    {
       title: '', key: 'actions',
-      render: (_: unknown, record: ApiAccount) => (
+      render: (_: unknown, record: ApiAccount) => record.active ? (
         <span style={{ display: 'flex', gap: 8 }}>
           <Button size="small" disabled={editBlocked} onClick={() => openEdit(record)}>편집</Button>
           <Popconfirm
             title="계좌를 비활성화하시겠습니까?"
-            onConfirm={() => handleDeactivate(record)}
+            onConfirm={() => handleSetActive(record, false)}
             okText="비활성화"
             cancelText="취소"
             disabled={editBlocked}
@@ -192,6 +199,22 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
             <Button size="small" danger disabled={editBlocked}>비활성화</Button>
           </Popconfirm>
         </span>
+      ) : (
+        <Popconfirm
+          title={
+            <span>
+              계좌를 재활성화하시겠습니까?<br />
+              기존 거래 내역과 잔액은 그대로 유지됩니다.<br />
+              저장된 자유 사용 가능액 포함 설정({record.include_in_spendable ? '포함' : '미포함'})이 다시 적용됩니다.
+            </span>
+          }
+          onConfirm={() => handleSetActive(record, true)}
+          okText="재활성화"
+          cancelText="취소"
+          disabled={editBlocked}
+        >
+          <Button size="small" disabled={editBlocked}>재활성화</Button>
+        </Popconfirm>
       ),
     },
   ];
@@ -204,7 +227,14 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
             <Info size={13} /> 도움말
           </span>
         </Tooltip>
-        <Button type="primary" icon={<PlusCircle size={14} />} disabled={blocked} onClick={openCreate}>계좌 추가</Button>
+        <span style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+          <Checkbox
+            checked={includeInactive}
+            disabled={submitting || savedPending}
+            onChange={e => setIncludeInactive(e.target.checked)}
+          >보관 계좌 포함</Checkbox>
+          <Button type="primary" icon={<PlusCircle size={14} />} disabled={blocked} onClick={openCreate}>계좌 추가</Button>
+        </span>
       </div>
       {loadError && (
         <Alert
