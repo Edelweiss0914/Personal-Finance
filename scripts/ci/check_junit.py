@@ -10,6 +10,7 @@ REQUIRED_PG_MODULES = (
     'test_backup_postgresql', 'test_budget_recovery_postgresql',
     'test_card_management_postgresql', 'test_ledger_reset_postgresql',
     'test_owner_auth_postgresql', 'test_reconciliation_baseline_postgresql',
+    'test_schema0016_probe_postgresql',
 )
 
 
