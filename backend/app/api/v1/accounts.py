@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query, Path
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.schemas.account import AccountCreate, AccountRead, AccountUpdate
-from app.schemas.reconciliation import ReconciliationRead
-from app.services import account_service
+from app.schemas.reconciliation import (
+    ReconciliationRead, ReconciliationCreate, ReconciliationPreview, ReconciliationPreviewRequest,
+)
+from app.services import account_service, reconciliation_service
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
@@ -85,3 +88,36 @@ async def list_reconciliations(
         raise HTTPException(status_code=404, detail="Account not found")
     recs = await account_service.list_reconciliations(db, account_id, limit, before_id, request_key)
     return recs
+
+
+
+@router.post("/{account_id}/reconciliations/preview", response_model=ReconciliationPreview)
+async def preview_reconciliation(
+    account_id: Annotated[int, Path(gt=0, le=2147483647)],
+    data: ReconciliationPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await reconciliation_service.preview_reconciliation(db, account_id, data)
+    except reconciliation_service.NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except reconciliation_service.ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except reconciliation_service.InvalidError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/{account_id}/reconciliations", response_model=ReconciliationRead, status_code=201)
+async def create_reconciliation(
+    account_id: Annotated[int, Path(gt=0, le=2147483647)],
+    data: ReconciliationCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await reconciliation_service.create_reconciliation(db, account_id, data)
+    except reconciliation_service.NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except reconciliation_service.ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except reconciliation_service.InvalidError as e:
+        raise HTTPException(status_code=422, detail=str(e))

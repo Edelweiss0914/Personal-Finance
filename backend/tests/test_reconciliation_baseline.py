@@ -96,7 +96,7 @@ async def test_reversal_offsets_only_adjustment_and_preserves_snapshot(client, d
     assert await old_rows(db_session) == before
 
 
-async def test_history_pagination_filter_validation_and_no_write_routes(client, db_session):
+async def test_history_pagination_filter_validation_and_no_mutation_routes(client, db_session):
     await seed_financial_rows(db_session)
     ids = [(await history(db_session, "check", delta=0, key=f"check-{i}")).id for i in range(52)]
     default = await client.get(f"{BASE}/1/reconciliations")
@@ -110,8 +110,9 @@ async def test_history_pagination_filter_validation_and_no_write_routes(client, 
     for params in ({"limit": 0}, {"limit": 201}, {"before_id": 0}, {"before_id": -1}):
         assert (await client.get(f"{BASE}/1/reconciliations", params=params)).status_code == 422
     assert (await client.get(f"{BASE}/99999/reconciliations")).status_code == 404
-    for path in ("", "/preview", "/reverse"):
-        assert (await client.post(f"{BASE}/1/reconciliations{path}", json={})).status_code in (404, 405)
+    for path in ("", "/preview"):
+        assert (await client.post(f"{BASE}/1/reconciliations{path}", json={})).status_code == 422
+    assert (await client.post(f"{BASE}/1/reconciliations/reverse", json={})).status_code in (404, 405)
     for method in (client.patch, client.delete):
         assert (await method(f"{BASE}/1/reconciliations/{ids[0]}")).status_code in (404, 405)
     await client.patch(f"{BASE}/1", json={"active": False})
