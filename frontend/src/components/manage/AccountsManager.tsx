@@ -1,3 +1,4 @@
+import { ReconciliationsModal } from './ReconciliationsModal';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag, Tooltip, Typography } from 'antd';
 import { Info, PlusCircle } from 'lucide-react';
@@ -43,6 +44,7 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [reconciliationAccount, setReconciliationAccount] = useState<ApiAccount | null>(null);
   const [editTarget, setEditTarget] = useState<ApiAccount | null>(null);
   const [form] = Form.useForm<AccountCreate & { name: string }>();
   const [submitting, setSubmitting] = useState(false);
@@ -172,6 +174,11 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
   const editBlocked = !loaded || blocked;
 
   const columns = [
+    { title: '대조', key: 'reconciliation', render: (_: unknown, record: ApiAccount) => (
+      <Button size="small" disabled={blocked} onClick={() => setReconciliationAccount(record)}>
+        {record.active && record.kind !== 'card' ? '잔액 대조' : '대조 이력'}
+      </Button>
+    ) },
     { title: '계좌명', dataIndex: 'name', key: 'name', render: (v: string) => <Text strong>{v}</Text> },
     { title: '종류', dataIndex: 'kind', key: 'kind', render: (v: string) => <Tag>{KIND_LABELS[v] ?? v}</Tag> },
     { title: '잔액', dataIndex: 'balance', key: 'balance', align: 'right' as const, render: (v: number) => fmt(v) },
@@ -257,6 +264,11 @@ export function AccountsManager({ onChanged }: { onChanged?: () => void | Promis
       )}
       <Table size="small" loading={loading} dataSource={accounts.map(a => ({ ...a, key: a.id }))} columns={columns} pagination={false} />
 
+      {reconciliationAccount && <ReconciliationsModal key={reconciliationAccount.id} account={reconciliationAccount}
+        onClose={() => setReconciliationAccount(null)} onChanged={async () => {
+          if (!await load(true)) throw new Error('계좌 조회 갱신 실패');
+          await onChanged?.();
+        }} />}
       <Modal
         open={modalOpen}
         title={editTarget ? '계좌 편집' : '계좌 추가'}

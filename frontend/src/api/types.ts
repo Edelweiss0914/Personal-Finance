@@ -693,3 +693,42 @@ export interface ApiUsageRecoveryResult {
   /** 같은 요청 키·같은 입력의 재전송이면 처음 영수증이다(다시 적용하지 않음). */
   replayed?: boolean;
 }
+
+
+
+// A0016 — Reconciliation types
+
+export interface ApiReconciliation {
+  id: number;
+  account_id: number;
+  kind: 'check' | 'adjust' | 'reverse';
+  observed_balance: number | null;
+  book_balance_before: number;
+  delta: number;
+  reason: string;
+  request_key: string;
+  reverses_id: number | null;
+  created_at: string;
+}
+
+export interface ReconciliationPreviewRequest {
+  kind: 'check' | 'adjust' | 'reverse';
+  observed_balance: number | null;
+  reverses_id: number | null;
+}
+
+export interface ReconciliationCreate extends ReconciliationPreviewRequest {
+  expected_balance: number;
+  reason: string;
+  request_key: string;
+}
+
+export interface ApiReconciliationPreview {
+  kind: 'check' | 'adjust' | 'reverse';
+  current_balance: number;
+  observed_balance: number | null;
+  difference: number | null;
+  delta: number;
+  balance_after: number;
+  reverses_id: number | null;
+}

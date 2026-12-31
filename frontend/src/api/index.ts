@@ -325,3 +325,33 @@ export const getUsageRecovery = (periodId: number, offset = 0, limit = 100) =>
   api.get<ApiUsageRecoveryList>(`/budget-periods/${periodId}/usage-recovery?offset=${offset}&limit=${limit}`);
 export const applyUsageRecovery = (periodId: number, items: { transaction_id: number; amount: number }[], requestKey?: string) =>
   api.post<ApiUsageRecoveryResult>(`/budget-periods/${periodId}/usage-recovery`, { items, request_key: requestKey });
+
+
+
+import type { ApiReconciliation, ApiReconciliationPreview, ReconciliationCreate, ReconciliationPreviewRequest } from './types';
+
+export async function getReconciliations(
+  accountId: number,
+  opts?: { limit?: number; before_id?: number; request_key?: string },
+): Promise<ApiReconciliation[]> {
+  const p = new URLSearchParams();
+  if (opts?.limit != null) p.set('limit', String(opts.limit));
+  if (opts?.before_id != null) p.set('before_id', String(opts.before_id));
+  if (opts?.request_key != null) p.set('request_key', opts.request_key);
+  const qs = p.toString();
+  return api.get<ApiReconciliation[]>(`/accounts/${accountId}/reconciliations${qs ? `?${qs}` : ''}`);
+}
+
+export async function previewReconciliation(
+  accountId: number,
+  body: ReconciliationPreviewRequest,
+): Promise<ApiReconciliationPreview> {
+  return api.post<ApiReconciliationPreview>(`/accounts/${accountId}/reconciliations/preview`, body);
+}
+
+export async function createReconciliation(
+  accountId: number,
+  body: ReconciliationCreate,
+): Promise<ApiReconciliation> {
+  return api.post<ApiReconciliation>(`/accounts/${accountId}/reconciliations`, body);
+}
